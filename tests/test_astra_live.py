@@ -17,7 +17,12 @@ from fifi.core.memory import UserMemoryStore
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
 from fifi.events import ActionEvent, EventBus, ResponseEvent, TranscriptEvent
-from fifi.live.gemini_live import GeminiLiveAgent, build_astra_system_prompt, to_gemini_tool_schema
+from fifi.live.gemini_live import (
+    GeminiLiveAgent,
+    build_astra_system_prompt,
+    encode_realtime_audio,
+    to_gemini_tool_schema,
+)
 from fifi.tools.astra_harness import (
     AstraHarness,
     ViewportCapture,
@@ -33,7 +38,7 @@ def test_fifi_config_load_reads_gemini_key_and_keeps_gestures_off_by_default(
     assert cfg_default.gestures.enabled is False
     assert cfg_default.overlay.expanded_by_default is False
     assert cfg_default.live.api_key == ""
-    assert cfg_default.live.model == "gemini-4-live"
+    assert cfg_default.live.model == "gemini-3.1-flash-live-preview"
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -278,9 +283,17 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     assert clicks == [(640, 360)]
     assert any(
         "realtimeInput" in pkt
-        and pkt["realtimeInput"]["mediaChunks"][0]["mimeType"] == "image/jpeg"
+        and "video" in pkt["realtimeInput"]
+        and pkt["realtimeInput"]["video"]["mimeType"] == "image/jpeg"
         for pkt in sent_packets
     )
+    assert all(
+        "mediaChunks" not in pkt.get("realtimeInput", {})
+        for pkt in sent_packets
+    )
+    # Modern realtimeInput.audio payload uses explicit `audio` key (not mediaChunks).
+    audio_pkt = json.loads(encode_realtime_audio(b"\x01\x00" * 160, 16000))
+    assert audio_pkt["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
     assert any(
         "toolResponse" in pkt
         and pkt["toolResponse"]["functionResponses"][0]["name"] == "click_screen"
@@ -292,6 +305,13 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     # 24 kHz PCM upsampled 2x to 48 kHz and interrupted stops playback event cleanly.
     assert pushed_audio and pushed_audio[0].size == 480
     assert stop_events[-1].is_set() is True
+
+    # Multiple output chunks advance audio_tail_at cleanly without compounding 0.15s per chunk.
+    pcm_test = (np.ones(240, dtype=np.int16) * 2000).tobytes()
+    for _ in range(10):
+        agent._enqueue_audio_output(pcm_test)
+    assert 0.14 <= (agent._speaking_until - agent._audio_tail_at) <= 0.16
+    agent._interrupt_playback()
 
     # App boots lean Astra Live mode cleanly when live.api_key is populated.
     cfg = FifiConfig(

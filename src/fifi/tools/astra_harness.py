@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote_plus
 
-from PIL import Image
+from PIL import Image, ImageGrab
 
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import SafetyConfig
@@ -177,50 +177,55 @@ def capture_viewport_screenshot(
     if w <= 0 or h <= 0:
         return None
 
+    img: Image.Image | None = None
     with _dpi_aware_context():
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         desktop_dc = user32.GetDC(0)
-        if not desktop_dc:
-            return None
-        mem_dc = 0
-        bmp = 0
-        old_obj = 0
-        try:
-            mem_dc = gdi32.CreateCompatibleDC(desktop_dc)
-            bmp = gdi32.CreateCompatibleBitmap(desktop_dc, w, h)
-            if not mem_dc or not bmp:
-                return None
-            old_obj = gdi32.SelectObject(mem_dc, bmp)
-            # SRCCOPY (0x00CC0020) | CAPTUREBLT (0x40000000); HUD uses WDA_EXCLUDEFROMCAPTURE.
-            if not gdi32.BitBlt(mem_dc, 0, 0, w, h, desktop_dc, ox, oy, 0x40CC0020):
-                return None
-            bmi = _BITMAPINFO()
-            bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-            bmi.bmiHeader.biWidth = w
-            bmi.bmiHeader.biHeight = -h  # Top-down DIB
-            bmi.bmiHeader.biPlanes = 1
-            bmi.bmiHeader.biBitCount = 32
-            bmi.bmiHeader.biCompression = 0  # BI_RGB
-            buf = ctypes.create_string_buffer(w * h * 4)
-            copied = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
-            if copied <= 0:
-                return None
-            img = Image.frombuffer("RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1).convert("RGB")
-        except Exception:
-            return None
-        finally:
-            with contextlib.suppress(Exception):
-                if old_obj and mem_dc:
-                    gdi32.SelectObject(mem_dc, old_obj)
-            with contextlib.suppress(Exception):
-                if bmp:
-                    gdi32.DeleteObject(bmp)
-            with contextlib.suppress(Exception):
-                if mem_dc:
-                    gdi32.DeleteDC(mem_dc)
-            with contextlib.suppress(Exception):
-                user32.ReleaseDC(0, desktop_dc)
+        if desktop_dc:
+            mem_dc = 0
+            bmp = 0
+            old_obj = 0
+            try:
+                mem_dc = gdi32.CreateCompatibleDC(desktop_dc)
+                bmp = gdi32.CreateCompatibleBitmap(desktop_dc, w, h)
+                if mem_dc and bmp:
+                    old_obj = gdi32.SelectObject(mem_dc, bmp)
+                    # SRCCOPY (0x00CC0020) | CAPTUREBLT (0x40000000); HUD uses capture exclusion.
+                    if gdi32.BitBlt(mem_dc, 0, 0, w, h, desktop_dc, ox, oy, 0x40CC0020):
+                        bmi = _BITMAPINFO()
+                        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                        bmi.bmiHeader.biWidth = w
+                        bmi.bmiHeader.biHeight = -h  # Top-down DIB
+                        bmi.bmiHeader.biPlanes = 1
+                        bmi.bmiHeader.biBitCount = 32
+                        bmi.bmiHeader.biCompression = 0  # BI_RGB
+                        buf = ctypes.create_string_buffer(w * h * 4)
+                        if gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0) > 0:
+                            img = Image.frombuffer(
+                                "RGBA", (w, h), buf.raw, "raw", "BGRA", 0, 1
+                            ).convert("RGB")
+            except Exception:
+                img = None
+            finally:
+                with contextlib.suppress(Exception):
+                    if old_obj and mem_dc:
+                        gdi32.SelectObject(mem_dc, old_obj)
+                with contextlib.suppress(Exception):
+                    if bmp:
+                        gdi32.DeleteObject(bmp)
+                with contextlib.suppress(Exception):
+                    if mem_dc:
+                        gdi32.DeleteDC(mem_dc)
+                with contextlib.suppress(Exception):
+                    user32.ReleaseDC(0, desktop_dc)
+
+    if img is None:
+        with contextlib.suppress(Exception):
+            img = ImageGrab.grab(all_screens=True).convert("RGB")
+            w, h = img.size
+    if img is None:
+        return None
 
     if w > max_width:
         target_h = max(1, round(h * (max_width / float(w))))

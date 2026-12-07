@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -1601,6 +1602,11 @@ class OverlayWindow(QWidget):
             ws_ex_topmost = 0x00000008
             style = user32.GetWindowLongW(hwnd, gwl_exstyle)
             user32.SetWindowLongW(hwnd, gwl_exstyle, style | ws_ex_noactivate | ws_ex_topmost)
+            if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+                # Exclude HUD from GDI screenshots so Gemini sees unobstructed apps/tabs cleanly.
+                wda_excludefromcapture = 0x00000011
+                with contextlib.suppress(Exception):
+                    user32.SetWindowDisplayAffinity(hwnd, wda_excludefromcapture)
         except Exception:
             pass
 

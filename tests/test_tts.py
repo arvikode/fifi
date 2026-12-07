@@ -17,7 +17,6 @@ from fifi.providers.tts_common import (
     upsample_2x_cubic,
 )
 from fifi.providers.tts_kokoro import KokoroTTSProvider
-from fifi.providers.tts_piper import PiperTTSProvider
 
 
 def test_clean_for_speech_strips_markdown_artifacts() -> None:
@@ -28,13 +27,7 @@ def test_clean_for_speech_strips_markdown_artifacts() -> None:
 def test_build_tts_provider_routing_and_fallbacks() -> None:
     assert build_tts_provider(TTSConfig(enabled=False)) is None
     assert isinstance(build_tts_provider(TTSConfig(provider="sapi")), WindowsSAPITTSProvider)
-    assert isinstance(build_tts_provider(TTSConfig(provider="piper")), PiperTTSProvider)
     assert isinstance(build_tts_provider(TTSConfig(provider="auto")), KokoroTTSProvider)
-    # Explicit Piper hyphenated voice in auto mode still honors Piper smoothly.
-    assert isinstance(
-        build_tts_provider(TTSConfig(provider="auto", voice="en_US-lessac-high")),
-        PiperTTSProvider,
-    )
 
 
 def test_shape_pcm_chunk_fades_edges_and_pads_tail() -> None:

@@ -50,6 +50,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     run_p.add_argument(
+        "--local",
+        action="store_true",
+        help="Force local Ollama + Whisper mode even when GEMINI_API_KEY is configured.",
+    )
+    run_p.add_argument(
         "--headless",
         action="store_true",
         help="Run audio and responder without showing the desktop overlay (testing only).",
@@ -105,11 +110,8 @@ def _cmd_doctor(config: FifiConfig) -> int:
     finally:
         llm.close()
     print(f"LLM endpoint ({config.llm.base_url}): {'OK' if llm_ok else 'OFFLINE / UNREACHABLE'}")
-    stt_target = (
-        config.stt.audio_model if config.stt.provider == "gemma4" else config.stt.model_size
-    )
     print(
-        f"Configured STT: {config.stt.provider} ({stt_target}, "
+        f"Configured STT: {config.stt.provider} ({config.stt.model_size}, "
         f"{config.stt.device}/{config.stt.compute_type})"
     )
     print(
@@ -222,13 +224,10 @@ def main(argv: list[str] | None = None) -> int:
             mode: Literal["wake_word", "continuous", "push_to_talk"] = args.mode
             config.audio.activation_mode = mode
         if args.model_size is not None:
-            chosen = str(args.model_size).strip()
-            if chosen.lower().startswith("gemma"):
-                config.stt.provider = "gemma4"
-                config.stt.audio_model = chosen
-            else:
-                config.stt.provider = "faster_whisper"
-                config.stt.model_size = chosen
+            config.stt.provider = "faster_whisper"
+            config.stt.model_size = str(args.model_size).strip()
+        if args.local:
+            config.live.enabled = False
         if args.debug:
             debug_mode = True
         headless = bool(args.headless)

@@ -175,6 +175,11 @@ class CallbackAudioPlayer:
     def sample_rate(self) -> int:
         return self._sample_rate
 
+    @property
+    def has_queued_audio(self) -> bool:
+        with self._lock:
+            return bool(self._bufs) and not self._stop_event.is_set()
+
     def start(self) -> None:
         """Open default system stereo 48 kHz output (or mono fallback if needed)."""
         if self._stream is not None:

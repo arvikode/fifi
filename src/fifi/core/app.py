@@ -42,15 +42,14 @@ from fifi.events import (
     TranscriptEvent,
     WakeDetectedEvent,
 )
+from fifi.live import GeminiLiveAgent
 from fifi.providers.base import ChatMessage
 from fifi.providers.llm_openai import OpenAICompatibleLLMProvider
-from fifi.providers.stt_ollama import GemmaAudioSTTProvider
 from fifi.providers.stt_whisper import FasterWhisperSTTProvider
 from fifi.providers.tts import build_tts_provider
 from fifi.providers.tts_kokoro import KokoroTTSProvider
-from fifi.providers.tts_piper import PiperTTSProvider
 from fifi.providers.wake_phrase import SileroVADGate
-from fifi.providers.wakeword_oww import OpenWakeWordProvider
+from fifi.tools.astra_harness import AstraHarness
 from fifi.tools.browser import BrowserController
 from fifi.tools.mcp_bridge import MCPToolBridge
 from fifi.tools.screen import ScreenAwarenessEngine
@@ -95,6 +94,7 @@ class FifiDesktopApp:
         self._recorder = SessionRecorder(enabled=self._debug)
         self._overlay: OverlayWindow | None = None
         self._memory = UserMemoryStore(path=config.memory_path)
+        self._use_astra_live = bool(config.live.enabled and config.live.api_key.strip())
         pref_browser = self._memory.snapshot().preferences.get("browser", "").lower()
         browser_channel = "msedge" if "edge" in pref_browser else "chrome"
         self._mcp_bridge: MCPToolBridge | None = (
@@ -102,7 +102,9 @@ class FifiDesktopApp:
         )
         use_pw_mcp = bool(self._mcp_bridge is not None and self._mcp_bridge.playwright_enabled)
         self._browser: BrowserController | None = (
-            None if use_pw_mcp else BrowserController(preferred_channel=browser_channel)
+            None
+            if (use_pw_mcp or self._use_astra_live)
+            else BrowserController(preferred_channel=browser_channel)
         )
         self._screen = ScreenAwarenessEngine(
             browser_reader=(
@@ -118,18 +120,7 @@ class FifiDesktopApp:
         self._audio_meter = WindowsAudioMeter()
         self._speaker_verifier = SpeakerVerifier()
         self._whisper_stt = FasterWhisperSTTProvider(config.stt)
-        self._stt: GemmaAudioSTTProvider | FasterWhisperSTTProvider = (
-            GemmaAudioSTTProvider(
-                config.stt,
-                base_url=config.llm.base_url,
-                num_ctx=config.llm.num_ctx,
-                keep_alive=config.llm.keep_alive,
-                context_fn=self._build_stt_screen_context,
-                fallback_stt=self._whisper_stt,
-            )
-            if config.stt.provider == "gemma4"
-            else self._whisper_stt
-        )
+        self._stt: FasterWhisperSTTProvider = self._whisper_stt
         self._llm = OpenAICompatibleLLMProvider(config.llm)
         self._deep_llm = OpenAICompatibleLLMProvider(config.deep_llm)
         filler_delay_sec = (
@@ -148,20 +139,39 @@ class FifiDesktopApp:
             progress_filler_delay_sec=filler_delay_sec,
             mcp_bridge=self._mcp_bridge,
         )
-        self._tts = build_tts_provider(config.tts)
+        self._tts = None if self._use_astra_live else build_tts_provider(config.tts)
         self._vad_gate = SileroVADGate(threshold=config.audio.vad_threshold)
-        self._wake_word = (
-            OpenWakeWordProvider(
-                wake_word=config.audio.wake_word,
-                model_path=config.audio.wake_model_path,
-            )
-            if config.audio.wake_engine == "openwakeword"
-            else None
-        )
+        self._wake_word = None
         self._mic = MicStream(
             sample_rate=config.audio.sample_rate,
             chunk_samples=config.audio.chunk_samples,
             device_index=config.audio.device_index,
+        )
+        self._astra_harness: AstraHarness | None = (
+            AstraHarness(
+                mcp_bridge=self._mcp_bridge,
+                safety=config.safety,
+                memory=self._memory,
+                notes=self._responder._notes,
+                audio_meter=self._audio_meter,
+                search_engine=config.mcp.search_engine,
+            )
+            if self._use_astra_live
+            else None
+        )
+        self._live_agent: GeminiLiveAgent | None = (
+            GeminiLiveAgent(
+                live_config=config.live,
+                audio_config=config.audio,
+                harness=self._astra_harness,
+                bus=self._bus,
+                log=self._log,
+                recorder=self._recorder,
+                memory=self._memory,
+                mic=self._mic,
+            )
+            if self._use_astra_live and self._astra_harness is not None
+            else None
         )
         self._pipeline = VoicePipeline(
             config=config.audio,
@@ -373,14 +383,22 @@ class FifiDesktopApp:
             lambda ev: self._handle_error(overlay, ev),
         )
 
-        overlay.trigger_listen_requested.connect(self._pipeline.trigger_listen)
+        if self._live_agent is not None:
+            overlay.trigger_listen_requested.connect(self._live_agent.trigger_listen)
+            tray.listen_requested.connect(self._live_agent.trigger_listen)
+            tray.toggle_mute_requested.connect(
+                lambda: self._live_agent.set_muted(not self._live_agent.muted)
+                if self._live_agent is not None
+                else None
+            )
+        else:
+            overlay.trigger_listen_requested.connect(self._pipeline.trigger_listen)
+            tray.listen_requested.connect(self._pipeline.trigger_listen)
+            tray.toggle_mute_requested.connect(
+                lambda: self._pipeline.set_muted(not self._pipeline.muted)
+            )
         overlay.mode_selected.connect(lambda m: self._set_mode(overlay, m))
         overlay.gestures_toggled.connect(lambda on: self._set_gestures_enabled(overlay, on))
-
-        tray.listen_requested.connect(self._pipeline.trigger_listen)
-        tray.toggle_mute_requested.connect(
-            lambda: self._pipeline.set_muted(not self._pipeline.muted)
-        )
         tray.toggle_gestures_requested.connect(
             lambda: self._set_gestures_enabled(overlay, not self._gesture_pipeline.enabled)
         )
@@ -394,11 +412,33 @@ class FifiDesktopApp:
         tray.quit_requested.connect(_on_quit)
 
         self._log.log(
-            "[FIFI] Warming voice, local brain, TTS & desktop controls before showing UI..."
+            f"[FIFI] Starting Astra Live mode ({self._config.live.model})..."
+            if self._live_agent is not None
+            else "[FIFI] Warming voice, local brain, TTS & desktop controls before showing UI..."
         )
         voice_error: list[Exception] = []
 
         def _warmup_voice_models() -> None:
+            if self._live_agent is not None:
+                try:
+                    devices = list_input_devices()
+                    selected = next(
+                        (
+                            d
+                            for d in devices
+                            if (
+                                d.index == self._config.audio.device_index
+                                if self._config.audio.device_index is not None
+                                else d.is_default
+                            )
+                        ),
+                        None,
+                    )
+                    if selected is not None:
+                        self._log.log(f"[FIFI] Microphone: [{selected.index}] {selected.name}")
+                except Exception as exc:
+                    voice_error.append(exc)
+                return
             try:
                 devices = list_input_devices()
                 selected = next(
@@ -418,11 +458,7 @@ class FifiDesktopApp:
                 else:
                     self._log.log("[FIFI] Warning: no default microphone found.")
 
-                stt_name = (
-                    f"Gemma Audio ({self._config.stt.audio_model})"
-                    if self._config.stt.provider == "gemma4"
-                    else f"Whisper ({self._config.stt.model_size})"
-                )
+                stt_name = f"Whisper ({self._config.stt.model_size})"
                 self._log.log(f"[FIFI] Loading Silero VAD + {stt_name}...")
                 self._vad_gate.ensure_loaded()
                 self._stt.ensure_loaded()
@@ -430,8 +466,6 @@ class FifiDesktopApp:
                     np.zeros(8000, dtype=np.float32),
                     sample_rate=self._config.audio.sample_rate,
                 )
-                if self._wake_word is not None:
-                    self._wake_word.ensure_loaded()
                 if self._config.audio.speaker_verify_enabled:
                     with contextlib.suppress(Exception):
                         self._speaker_verifier.ensure_loaded()
@@ -445,6 +479,8 @@ class FifiDesktopApp:
                 voice_error.append(exc)
 
         def _warmup_llm() -> None:
+            if self._live_agent is not None:
+                return
             if self._llm.healthcheck():
                 self._log.log(f"[FIFI] Warming local LLM ({self._config.llm.model})...")
                 with contextlib.suppress(Exception):
@@ -457,15 +493,20 @@ class FifiDesktopApp:
                 )
 
         def _warmup_tts() -> None:
-            if isinstance(self._tts, (KokoroTTSProvider, PiperTTSProvider)):
+            if self._live_agent is not None:
+                return
+            if isinstance(self._tts, KokoroTTSProvider):
                 try:
                     self._tts.warmup_fillers()
-                    engine = "Kokoro-82M" if isinstance(self._tts, KokoroTTSProvider) else "Piper"
-                    self._log.log(f"[FIFI] Natural TTS ready ({engine}: {self._config.tts.voice}).")
+                    self._log.log(
+                        f"[FIFI] Natural TTS ready (Kokoro-82M: {self._config.tts.voice})."
+                    )
                 except Exception as exc:
                     self._log.log(f"[FIFI] Primary TTS warmup note ({exc}); fallback ready.")
 
         def _warmup_mcp() -> None:
+            if self._live_agent is not None:
+                return
             if self._mcp_bridge is not None and self._mcp_bridge.windows_enabled:
                 if self._mcp_bridge.ensure_started("windows"):
                     self._log.log("[FIFI] Windows-MCP desktop server ready.")
@@ -498,12 +539,13 @@ class FifiDesktopApp:
             tray.hide()
             return 0
 
-        self._worker_thread = threading.Thread(
-            target=self._response_worker,
-            name="fifi-responder",
-            daemon=True,
-        )
-        self._worker_thread.start()
+        if self._live_agent is None:
+            self._worker_thread = threading.Thread(
+                target=self._response_worker,
+                name="fifi-responder",
+                daemon=True,
+            )
+            self._worker_thread.start()
 
         if voice_error:
             exc = voice_error[0]
@@ -513,9 +555,12 @@ class FifiDesktopApp:
             overlay.error_signal.emit("startup", str(exc))
         else:
             try:
-                self._screen.start()
                 self._mic.start()
-                self._pipeline.start()
+                if self._live_agent is not None:
+                    self._live_agent.start()
+                else:
+                    self._screen.start()
+                    self._pipeline.start()
                 if not headless:
                     self._gesture_pipeline.start()
             except Exception as exc:
@@ -525,32 +570,46 @@ class FifiDesktopApp:
                 overlay.error_signal.emit("startup", str(exc))
             else:
                 if not headless:
-                    tray.setToolTip("Fifi Hands-Free Agent — Ready")
+                    tray.setToolTip(
+                        "Fifi Astra Live — Ready"
+                        if self._live_agent is not None
+                        else "Fifi Hands-Free Agent — Ready"
+                    )
                     overlay.show()
                     with contextlib.suppress(Exception):
-                        self._screen.register_own_hwnd(int(overlay.winId()))
+                        own_hwnd = int(overlay.winId())
+                        self._screen.register_own_hwnd(own_hwnd)
+                        if self._astra_harness is not None:
+                            self._astra_harness.register_own_hwnd(own_hwnd)
                     self._log.log(f"[FIFI] Overlay shown & ready. Session log: {self._log.path}")
                 else:
                     self._log.log(f"[FIFI] Headless voice mode ready. Log: {self._log.path}")
                 ready_hint = (
-                    "Ready — speak anytime"
-                    if self._config.audio.activation_mode == "continuous"
-                    else f'Say "{wake_label}"'
+                    f"Astra live ({self._config.live.model}) — speak anytime"
+                    if self._live_agent is not None
+                    else (
+                        "Ready — speak anytime"
+                        if self._config.audio.activation_mode == "continuous"
+                        else f'Say "{wake_label}"'
+                    )
                 )
                 overlay.state_signal.emit(AgentState.IDLE, ready_hint)
-                self._log.log("[FIFI] Ready! Say 'Hey Fifi' (or press Ctrl+Shift+Space).")
+                self._log.log("[FIFI] Ready! Speak anytime (or press Ctrl+Shift+Space).")
 
         try:
             return int(app.exec())
         finally:
             self._overlay = None
             self._prompt_queue.put(None)
+            if self._live_agent is not None:
+                self._live_agent.stop()
             if self._tts is not None:
                 self._tts.stop()
             self._gesture_pipeline.stop()
             self._log_gesture_session_summary()
-            self._pipeline.stop()
-            self._screen.stop()
+            if self._live_agent is None:
+                self._pipeline.stop()
+                self._screen.stop()
             self._mic.stop()
             if self._browser is not None:
                 self._browser.close()
@@ -913,6 +972,8 @@ class FifiDesktopApp:
         self._log.log(f"[FIFI] Hand gestures: {'ON' if enabled else 'OFF'}")
 
     def _is_gesture_priority(self) -> bool:
+        if self._live_agent is not None and self._live_agent._is_speaking_output():
+            return True
         with self._barge_lock:
             tts_active = self._active_tts_queue is not None
         if self._pipeline._speaking or tts_active:
@@ -1109,6 +1170,12 @@ class FifiDesktopApp:
             return
         if ev.gesture != "open_palm":
             return
+        if self._live_agent is not None and self._live_agent._is_speaking_output():
+            self._live_agent.interrupt_and_pause()
+            self._bus.publish(
+                ActionEvent("gesture_stop", ev.gesture, "Stopped speaking via open palm.")
+            )
+            return
         with self._barge_lock:
             tts_active = self._active_tts_queue is not None
         if self._pipeline._speaking or tts_active:
@@ -1147,17 +1214,13 @@ class FifiDesktopApp:
         if mode_name not in _MODES:
             return
         next_mode: Literal["wake_word", "continuous", "push_to_talk"] = mode_name
-        if (
-            next_mode == "wake_word"
-            and self._config.audio.wake_engine == "openwakeword"
-            and self._wake_word is None
-        ):
-            self._wake_word = OpenWakeWordProvider(
-                wake_word=self._config.audio.wake_word,
-                model_path=self._config.audio.wake_model_path,
-            )
-            self._wake_word.ensure_loaded()
-            self._pipeline._wake_word = self._wake_word
+        if self._live_agent is not None:
+            if self._live_agent.muted:
+                self._live_agent.set_muted(False)
+            self._live_agent.set_activation_mode(next_mode)
+            overlay.set_mode_label(next_mode)
+            self._log.log(f"[FIFI] Astra Live mode switched to: {next_mode}")
+            return
         if self._pipeline.muted:
             self._pipeline.set_muted(False)
         self._pipeline.set_activation_mode(next_mode)
@@ -1180,6 +1243,8 @@ class FifiDesktopApp:
 
     def _handle_transcript(self, overlay: OverlayWindow, ev: TranscriptEvent) -> None:
         overlay.transcript_signal.emit(ev.text, ev.is_final, ev.latency_ms)
+        if self._live_agent is not None:
+            return
         if ev.is_final:
             self._log.log(f"[FIFI HEARD | {ev.latency_ms:.0f} ms] {ev.text}")
             snap = self._screen.latest()

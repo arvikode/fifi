@@ -76,7 +76,7 @@ class _ScriptedPalmDetector:
 
 def test_gesture_config_defaults_enabled_on_c_drive() -> None:
     cfg = FifiConfig()
-    assert cfg.gestures.enabled is True
+    assert cfg.gestures.enabled is False
     assert cfg.gestures.fps == 8.0
     assert cfg.gestures.confirm_frames == 2
     assert default_gesture_cache_dir().name == "gestures"

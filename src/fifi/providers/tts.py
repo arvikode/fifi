@@ -8,7 +8,6 @@ from fifi.config import TTSConfig
 from fifi.providers.base import TTSProvider
 from fifi.providers.tts_common import WindowsSAPITTSProvider
 from fifi.providers.tts_kokoro import KokoroTTSProvider
-from fifi.providers.tts_piper import PiperTTSProvider
 
 
 def _kokoro_installed() -> bool:
@@ -16,16 +15,9 @@ def _kokoro_installed() -> bool:
 
 
 def build_tts_provider(config: TTSConfig) -> TTSProvider | None:
-    """Construct the configured local TTS provider, or None when disabled."""
+    """Construct the configured local offline TTS provider, or None when disabled."""
     if not config.enabled:
         return None
-    if config.provider == "sapi":
+    if config.provider == "sapi" or not _kokoro_installed():
         return WindowsSAPITTSProvider()
-    if config.provider == "piper":
-        return PiperTTSProvider(config)
-    if config.provider == "kokoro":
-        return KokoroTTSProvider(config, fallback=PiperTTSProvider(config))
-    # Auto prefers Kokoro-82M natural voice on CPU when available, falling back to Piper -> SAPI.
-    if _kokoro_installed() and "-" not in config.voice.strip():
-        return KokoroTTSProvider(config, fallback=PiperTTSProvider(config))
-    return PiperTTSProvider(config)
+    return KokoroTTSProvider(config, fallback=WindowsSAPITTSProvider())

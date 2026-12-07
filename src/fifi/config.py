@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,11 +38,30 @@ def _default_deep_llm() -> LLMConfig:
     )
 
 
-class STTConfig(BaseModel):
-    """Settings for local speech-to-text."""
+class GeminiLiveConfig(BaseModel):
+    """Settings for real-time Project Astra Gemini Live voice and screen vision."""
 
-    provider: Literal["gemma4", "faster_whisper"] = "faster_whisper"
-    audio_model: str = "gemma4:e2b"
+    enabled: bool = True
+    api_key: str = ""
+    model: str = "gemini-4-live"
+    fallback_models: list[str] = Field(
+        default_factory=lambda: [
+            "gemini-3.8-live",
+            "gemini-3.1-flash-live-preview",
+            "gemini-2.5-flash-native-audio-latest",
+        ]
+    )
+    vision_model: str = "gemini-3.6-flash"
+    voice_name: str = "Aoede"
+    stream_vision_fps: float = Field(default=1.0, gt=0.1, le=2.0)
+    vision_max_width: int = Field(default=1024, ge=480, le=1920)
+    vision_jpeg_quality: int = Field(default=75, ge=40, le=95)
+
+
+class STTConfig(BaseModel):
+    """Settings for local offline speech-to-text fallback."""
+
+    provider: Literal["faster_whisper"] = "faster_whisper"
     model_size: str = "small.en"
     device: str = "cpu"
     compute_type: str = "int8"
@@ -55,12 +75,11 @@ class STTConfig(BaseModel):
 
 
 class TTSConfig(BaseModel):
-    """Settings for local low-latency text-to-speech playback and natural fillers."""
+    """Settings for local low-latency offline text-to-speech playback."""
 
     enabled: bool = True
-    provider: Literal["kokoro", "piper", "sapi", "auto"] = "auto"
+    provider: Literal["kokoro", "sapi", "auto"] = "auto"
     voice: str = "af_heart+af_bella"
-    piper_voice: str = "en_US-lessac-high"
     kokoro_model_file: str = "kokoro-v1.0.onnx"
     length_scale: float = Field(default=0.98, ge=0.5, le=2.0)
     fillers_enabled: bool = True
@@ -103,13 +122,13 @@ class OverlayConfig(BaseModel):
     margin_px: int = Field(default=16, ge=0)
     transcript_hold_sec: float = Field(default=8.0, ge=0.5)
     opacity: float = Field(default=0.96, ge=0.2, le=1.0)
-    expanded_by_default: bool = True
+    expanded_by_default: bool = False
 
 
 class GestureConfig(BaseModel):
     """Settings for toggleable CPU-only 2-hand webcam gesture controls (0 MB VRAM)."""
 
-    enabled: bool = True
+    enabled: bool = False
     camera_index: int = Field(default=0, ge=0)
     num_hands: int = Field(default=2, ge=1, le=2)
     fps: float = Field(default=8.0, gt=0.5, le=30.0)
@@ -181,6 +200,7 @@ class FifiConfig(BaseSettings):
         extra="ignore",
     )
 
+    live: GeminiLiveConfig = Field(default_factory=GeminiLiveConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     deep_llm: LLMConfig = Field(default_factory=_default_deep_llm)
     stt: STTConfig = Field(default_factory=STTConfig)
@@ -202,4 +222,17 @@ class FifiConfig(BaseSettings):
             raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 yaml_data = raw
-        return cls(**yaml_data)
+        cfg = cls(**yaml_data)
+        if not cfg.live.api_key:
+            env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if not env_key:
+                env_file = Path(".env")
+                if env_file.is_file():
+                    for ln in env_file.read_text(encoding="utf-8").splitlines():
+                        s = ln.strip()
+                        if s.startswith("GEMINI_API_KEY="):
+                            env_key = s.split("=", 1)[1].strip().strip("\"'")
+                            break
+            if env_key:
+                cfg.live.api_key = env_key
+        return cfg

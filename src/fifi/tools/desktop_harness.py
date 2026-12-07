@@ -7,8 +7,9 @@ import ctypes
 import math
 import re
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 _BUTTON_ALIASES: dict[str, tuple[str, ...]] = {
@@ -435,6 +436,33 @@ def close_window_by_hwnd(hwnd: int) -> bool:
     return False
 
 
+_PRE_WINDOW_RECTS_LOCK = threading.Lock()
+_PRE_WINDOW_RECTS: dict[int, tuple[int, int, int, int]] = {}
+
+
+@contextlib.contextmanager
+def _dpi_aware_context() -> Iterator[None]:
+    """Run Win32 rect/move calls in Per-Monitor V2 DPI context so 125%+ scaling stays exact."""
+    if sys.platform != "win32":
+        yield
+        return
+    prev_ctx: Any = None
+    user32: Any = None
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        prev_ctx = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        prev_ctx = None
+    try:
+        yield
+    finally:
+        if prev_ctx and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.SetThreadDpiAwarenessContext(prev_ctx)
+
+
 def _find_target_window_hwnd(name_hint: str) -> tuple[int, str]:
     """Find best visible top-level HWND matching `name_hint` (or active non-Fifi window)."""
     if sys.platform != "win32":
@@ -443,10 +471,17 @@ def _find_target_window_hwnd(name_hint: str) -> tuple[int, str]:
     try:
         import win32gui
 
+        skip_shell = {
+            "fifi",
+            "program manager",
+            "windows input experience",
+            "microsoft text input application",
+            "search",
+        }
         if not needle or needle in {"active", "current", "this", "window", "current window", "it"}:
             fg = win32gui.GetForegroundWindow()
             fg_title = (win32gui.GetWindowText(fg) or "").strip() if fg else ""
-            if fg and fg_title and fg_title != "Fifi":
+            if fg and fg_title and fg_title.lower() not in skip_shell:
                 return int(fg), fg_title
 
             top_windows: list[tuple[int, str]] = []
@@ -459,8 +494,10 @@ def _find_target_window_hwnd(name_hint: str) -> tuple[int, str]:
                 ):
                     return True
                 title = (win32gui.GetWindowText(hwnd) or "").strip()
-                if title and title != "Fifi":
-                    top_windows.append((int(hwnd), title))
+                if title and title.lower() not in skip_shell:
+                    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                    if (right - left) >= 120 and (bottom - top) >= 80:
+                        top_windows.append((int(hwnd), title))
                 return True
 
             win32gui.EnumWindows(_top_cb, None)
@@ -586,6 +623,11 @@ def _is_window_maximized(hwnd: int) -> bool:
 
 def control_desktop_window(target: str, action: str) -> str:
     """Maximize, minimize, restore, fullscreen, or snap a Windows app window reliably."""
+    with _dpi_aware_context():
+        return _control_desktop_window_impl(target, action)
+
+
+def _control_desktop_window_impl(target: str, action: str) -> str:
     if sys.platform != "win32":
         return "Window controls are supported on Windows desktop only."
 
@@ -593,7 +635,14 @@ def control_desktop_window(target: str, action: str) -> str:
     alias_map = {
         "full_screen": "fullscreen",
         "unmaximize": "restore",
+        "unmaximise": "restore",
         "normal": "restore",
+        "normal_size": "restore",
+        "original": "restore",
+        "original_size": "restore",
+        "original_window_size": "restore",
+        "restore_size": "restore",
+        "default": "restore",
         "exit_fullscreen": "restore",
         "exit_full_screen": "restore",
         "left": "snap_left",
@@ -607,7 +656,9 @@ def control_desktop_window(target: str, action: str) -> str:
         return f"I couldn't find an open window matching {label}."
 
     if act == "shrink":
-        act = "restore" if _is_window_maximized(hwnd) else "minimize"
+        with _PRE_WINDOW_RECTS_LOCK:
+            has_saved_rect = hwnd in _PRE_WINDOW_RECTS
+        act = "restore" if (_is_window_maximized(hwnd) or has_saved_rect) else "minimize"
 
     fallback_label = title.split(" - ")[-1][:32] or "the window"
     short_label = target.strip() or fallback_label
@@ -639,6 +690,18 @@ def control_desktop_window(target: str, action: str) -> str:
         )
         wx, wy, wr, wb = mon_info["Work"]
         mx, my, mr, mb = mon_info["Monitor"]
+
+        if act in {"fullscreen", "maximize", "snap_left", "snap_right"}:
+            pre_rect = win32gui.GetWindowRect(hwnd)
+            not_covering = (pre_rect[2] - pre_rect[0]) < (wr - wx) - 4 or (
+                pre_rect[3] - pre_rect[1]
+            ) < (wb - wy) - 4
+            if not _is_window_maximized(hwnd) and not win32gui.IsIconic(hwnd) and not_covering:
+                with _PRE_WINDOW_RECTS_LOCK:
+                    if hwnd not in _PRE_WINDOW_RECTS:
+                        if len(_PRE_WINDOW_RECTS) >= 32:
+                            _PRE_WINDOW_RECTS.pop(next(iter(_PRE_WINDOW_RECTS)))
+                        _PRE_WINDOW_RECTS[hwnd] = pre_rect
 
         if act == "fullscreen":
             low_title = title.lower()
@@ -694,7 +757,7 @@ def control_desktop_window(target: str, action: str) -> str:
 
         if act == "restore":
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-            if (bottom - top) >= (mb - my) - 4 and any(
+            if (bottom - top) >= (mb - my) - 4 and (right - left) >= (mr - mx) - 4 and any(
                 b in title.lower() for b in ("chrome", "edge", "firefox", "brave")
             ):
                 with contextlib.suppress(Exception):
@@ -703,8 +766,61 @@ def control_desktop_window(target: str, action: str) -> str:
                     with auto.UIAutomationInitializerInThread():
                         ctrl = auto.ControlFromHandle(hwnd)
                         if ctrl is not None:
-                            ctrl.SendKeys("{F11}", waitTime=0.05)
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                            ctrl.SendKeys("{F11}", waitTime=0.06)
+                time.sleep(0.16)
+
+            if _is_window_maximized(hwnd) or win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                time.sleep(0.08)
+
+            if _is_window_maximized(hwnd):
+                with contextlib.suppress(Exception):
+                    import uiautomation as auto
+
+                    with auto.UIAutomationInitializerInThread():
+                        ctrl = auto.ControlFromHandle(hwnd)
+                        wp_fn = getattr(ctrl, "GetWindowPattern", None) if ctrl else None
+                        wp = wp_fn() if callable(wp_fn) else None
+                        if wp is not None:
+                            wp.SetWindowVisualState(auto.WindowVisualState.Normal)
+                            time.sleep(0.08)
+
+            if _is_window_maximized(hwnd):
+                with contextlib.suppress(Exception):
+                    win32gui.PostMessage(hwnd, win32con.WM_SYSCOMMAND, win32con.SC_RESTORE, 0)
+                    win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
+                    time.sleep(0.08)
+
+            if _is_window_maximized(hwnd):
+                with contextlib.suppress(Exception):
+                    import uiautomation as auto
+
+                    with auto.UIAutomationInitializerInThread():
+                        ctrl = auto.ControlFromHandle(hwnd)
+                        if ctrl is not None:
+                            ctrl.SendKeys("{ALT} r", waitTime=0.06)
+                            time.sleep(0.08)
+
+            with _PRE_WINDOW_RECTS_LOCK:
+                saved_rect = _PRE_WINDOW_RECTS.pop(hwnd, None)
+
+            if not _is_window_maximized(hwnd):
+                if saved_rect is not None:
+                    sl, st, sr, sb = saved_rect
+                    sw, sh = sr - sl, sb - st
+                    if sw >= 120 and sh >= 80:
+                        win32gui.MoveWindow(hwnd, sl, st, sw, sh, True)
+                else:
+                    cur_l, cur_t, cur_r, cur_b = win32gui.GetWindowRect(hwnd)
+                    still_huge = (cur_r - cur_l) >= (wr - wx) * 0.94 and (cur_b - cur_t) >= (
+                        wb - wy
+                    ) * 0.94
+                    if still_huge:
+                        norm_w = min(1160, max(540, int((wr - wx) * 0.68)))
+                        norm_h = min(780, max(420, int((wb - wy) * 0.72)))
+                        nx = wx + max(0, ((wr - wx) - norm_w) // 2)
+                        ny = wy + max(0, ((wb - wy) - norm_h) // 2)
+                        win32gui.MoveWindow(hwnd, nx, ny, norm_w, norm_h, True)
             return f"Restored {short_label}."
 
         if act in {"snap_left", "snap_right"}:

@@ -690,9 +690,11 @@ _WINDOW_MAX_MIN_RE = re.compile(
     re.IGNORECASE,
 )
 _WINDOW_STATE_PUT_RE = re.compile(
-    r"^(?:put|make|set)\s+(?:the\s+|my\s+)?(.+?)\s+(?:in(?:to)?\s+|on\s+)?(?:a\s+)?"
+    r"^(?:put|make|set|bring)\s+(?:the\s+|my\s+)?(.+?)\s+"
+    r"(?:(?:back\s+)?(?:in(?:to)?|to|on)\s+)?(?:its\s+|a\s+|the\s+)?"
     r"(full\s*screen|fullscreen|maximized?|maximised?|minimized?|minimised?|"
-    r"normal(?:\s+size)?|left\s+half|right\s+half)(?:\s+mode)?[.!?]*$",
+    r"(?:original|normal|default|regular)(?:\s+window)?(?:\s+size)?|"
+    r"left\s+half|right\s+half)(?:\s+(?:mode|state))?[.!?]*$",
     re.IGNORECASE,
 )
 _FULLSCREEN_CMD_RE = re.compile(
@@ -1462,15 +1464,33 @@ class FifiResponder:
                         raw_action = f"snap_{m4.group(2).lower()}"
         if not raw_action:
             return None
-        target = _clean_action_target(raw_target) if raw_target else ""
+        cleaned_raw = re.sub(
+            r"(?:^|\b)(?:back\s+)?to\s+(?:its\s+|the\s+)?"
+            r"(?:original|normal|default|regular|previous|small(?:er)?)"
+            r"(?:\s+window)?(?:\s+(?:size|state|mode))?\s*$",
+            "",
+            raw_target,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned_raw = re.sub(r"(?:^|\s)\bback\s*$", "", cleaned_raw, flags=re.IGNORECASE).strip()
+        target = _clean_action_target(cleaned_raw) if cleaned_raw else ""
         active_aliases = {
             "this",
             "the",
+            "that",
             "current",
             "it",
+            "active",
+            "screen",
             "window",
             "current window",
             "this window",
+            "active window",
+            "size",
+            "window size",
+            "original size",
+            "original window size",
+            "normal size",
         }
         if target.lower() in active_aliases:
             target = ""

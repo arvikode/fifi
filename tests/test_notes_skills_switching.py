@@ -428,5 +428,23 @@ def test_unrequested_notes_blocked_complaints_exit_and_compound_close_and_shrink
         # 5) "shrink the calculator" routes cleanly to window shrink control.
         resp.answer("shrink the calculator")
         assert win_calls[-1] == ("calculator", "shrink")
+
+        # 6) Natural "restore ... to original window size" variants resolve clean targets.
+        win_calls.clear()
+        for phrase in (
+            "restore to original window size",
+            "restore the calculator to original window size",
+            "restore it back to normal size",
+            "bring calculator back to original size",
+            "put calculator back to original size",
+        ):
+            resp.answer(phrase)
+        assert win_calls == [
+            ("", "restore"),
+            ("calculator", "restore"),
+            ("", "restore"),
+            ("calculator", "restore"),
+            ("calculator", "restore"),
+        ]
     finally:
         bridge.close()

@@ -840,3 +840,92 @@ def test_desktop_harness_name_over_ordinal_calc_verify_and_tools(
     five_press = resp.answer("Can you press five now")
     assert five_press.model == "local-screen"
     assert clicked == ["five"]
+
+
+def test_control_desktop_window_restore_exact_saved_rect_and_uia_fallback(
+    monkeypatch: object,
+) -> None:
+    import sys
+    from typing import Any
+
+    mp: Any = monkeypatch
+
+    if sys.platform != "win32":
+        return
+
+    from fifi.tools import desktop_harness as dh
+
+    state = {
+        "rect": (120, 90, 820, 610),
+        "zoomed": False,
+        "sw_restore_breaks": True,
+        "moved": [],
+        "sc_restore_sent": False,
+    }
+
+    class _FakeWin32Gui:
+        @staticmethod
+        def GetWindowRect(_hwnd: int) -> tuple[int, int, int, int]:
+            return state["rect"]  # type: ignore[return-value]
+
+        @staticmethod
+        def IsIconic(_hwnd: int) -> bool:
+            return False
+
+        @staticmethod
+        def ShowWindow(_hwnd: int, cmd: int) -> None:
+            if cmd == 3:  # SW_MAXIMIZE / SHOWMAXIMIZED
+                state["zoomed"] = True
+                state["rect"] = (0, 0, 1920, 1040)
+            elif cmd == 9 and not state["sw_restore_breaks"]:  # SW_RESTORE
+                state["zoomed"] = False
+
+        @staticmethod
+        def PostMessage(_hwnd: int, _msg: int, wparam: int, _lparam: int) -> None:
+            if wparam == 0xF120:  # SC_RESTORE
+                state["sc_restore_sent"] = True
+                state["zoomed"] = False
+                state["rect"] = (240, 240, 1600, 960)
+
+        @staticmethod
+        def MoveWindow(_hwnd: int, x: int, y: int, w: int, h: int, _rep: bool) -> None:
+            state["rect"] = (x, y, x + w, y + h)
+            state["moved"].append((x, y, w, h))  # type: ignore[attr-defined]
+
+    class _FakeWin32Con:
+        SW_MINIMIZE = 6
+        SW_MAXIMIZE = 3
+        SW_RESTORE = 9
+        SW_SHOWMAXIMIZED = 3
+        SW_SHOWNORMAL = 1
+        WM_SYSCOMMAND = 0x0112
+        SC_RESTORE = 0xF120
+        MONITOR_DEFAULTTONEAREST = 2
+
+    class _FakeWin32Api:
+        @staticmethod
+        def MonitorFromWindow(_hwnd: int, _flags: int) -> int:
+            return 1
+
+        @staticmethod
+        def GetMonitorInfo(_mon: int) -> dict[str, tuple[int, int, int, int]]:
+            return {"Work": (0, 0, 1920, 1040), "Monitor": (0, 0, 1920, 1080)}
+
+    mp.setitem(sys.modules, "win32gui", _FakeWin32Gui)
+    mp.setitem(sys.modules, "win32con", _FakeWin32Con)
+    mp.setitem(sys.modules, "win32api", _FakeWin32Api)
+    mp.setattr(dh, "_find_target_window_hwnd", lambda _t: (777, "Calculator"))
+    mp.setattr(dh, "_focus_hwnd", lambda _h: None)
+    mp.setattr(dh, "_is_window_maximized", lambda _h: bool(state["zoomed"]))
+    with dh._PRE_WINDOW_RECTS_LOCK:
+        dh._PRE_WINDOW_RECTS.clear()
+
+    max_msg = dh.control_desktop_window("calculator", "maximize")
+    assert "Maximized" in max_msg
+    assert state["zoomed"] is True
+    res_msg = dh.control_desktop_window("calculator", "original_window_size")
+    assert "Restored" in res_msg
+    assert state["zoomed"] is False
+    assert state["sc_restore_sent"] is True
+    # Exact pre-maximize original rect (120, 90, 700x520) was restored!
+    assert state["rect"] == (120, 90, 820, 610)

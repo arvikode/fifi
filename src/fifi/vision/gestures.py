@@ -27,12 +27,16 @@ _GESTURE_MODEL_URL = (
 )
 _GESTURE_MODEL_FILENAME = "gesture_recognizer.task"
 _VK_MEDIA_PLAY_PAUSE = 0xB3
+_VK_LWIN = 0x5B
+_VK_TAB = 0x09
+_VK_D = 0x44
 _KEYEVENTF_KEYUP = 0x0002
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_RIGHTDOWN = 0x0008
 _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_HWHEEL = 0x01000
 
 # Canonical 21-point MediaPipe hand skeleton topology (thumb, fingers, palm knuckles).
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
@@ -60,15 +64,36 @@ HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
 )
 
 GESTURE_GUIDE: tuple[tuple[str, str, str], ...] = (
-    ("Open Palm (either hand)", "Stop Fifi speaking / Pause or Play media", "open_palm"),
-    ("Point Index Finger", "Move mouse cursor smoothly across screen", "point_move"),
     (
-        "Pinch (Thumb + Index)",
-        "Left click at cursor (single hand, or point with one hand and pinch with the other)",
-        "pinch_click",
+        "1-Finger Aim + Forward Push",
+        "Point 1 finger to move cursor; push toward camera for Left Click",
+        "left_click",
     ),
-    ("Victory / Peace (2 fingers)", "Right click at cursor position", "right_click"),
-    ("Thumb Up / Thumb Down", "Scroll up / down (or Prev / Next YouTube Short)", "scroll"),
+    (
+        "2-Finger Forward Push",
+        "Push 2 extended fingers toward camera for Right Click",
+        "right_click",
+    ),
+    (
+        "1-Finger Swipes (U / D / L / R)",
+        "Swipe up, down, left, or right with 1 finger to scroll",
+        "scroll",
+    ),
+    (
+        "Pinch / Unpinch (Thumb + Index)",
+        "Spread open to Maximize active window; pinch shut to Restore",
+        "window_zoom",
+    ),
+    (
+        "2-Finger Swipes (Synaptics)",
+        "Up: All Apps (Win+Tab) | Down: Desktop (Win+D) | L/R: Switch Apps",
+        "app_switch",
+    ),
+    (
+        "Open Palm (either hand)",
+        "Stop Fifi speaking immediately / Pause or Play media",
+        "open_palm",
+    ),
 )
 
 
@@ -100,6 +125,47 @@ def compute_pinch_ratio(landmarks: tuple[tuple[float, float], ...]) -> float:
     return tip_dist / max(scale, 0.05)
 
 
+def compute_palm_scale(landmarks: tuple[tuple[float, float], ...]) -> float:
+    """Estimate normalized apparent palm size from wrist-MCP (`0->9`) & knuckle span (`5->17`)."""
+    if len(landmarks) < 18:
+        return 0.1
+    spine = math.hypot(landmarks[9][0] - landmarks[0][0], landmarks[9][1] - landmarks[0][1])
+    width = math.hypot(landmarks[17][0] - landmarks[5][0], landmarks[17][1] - landmarks[5][1])
+    return max(0.03, 0.5 * (spine + width))
+
+
+def extended_fingers(landmarks: tuple[tuple[float, float], ...]) -> tuple[bool, bool, bool, bool]:
+    """Return `(index, middle, ring, pinky)` extension booleans via wrist-radial geometry."""
+    if len(landmarks) < 21:
+        return False, False, False, False
+    wx, wy = landmarks[0]
+    flags: list[bool] = []
+    for mcp_i, pip_i, tip_i in ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)):
+        d_tip = math.hypot(landmarks[tip_i][0] - wx, landmarks[tip_i][1] - wy)
+        d_pip = math.hypot(landmarks[pip_i][0] - wx, landmarks[pip_i][1] - wy)
+        d_mcp = math.hypot(landmarks[mcp_i][0] - wx, landmarks[mcp_i][1] - wy)
+        flags.append(d_tip > d_pip * 1.09 and d_tip > d_mcp * 1.18)
+    return flags[0], flags[1], flags[2], flags[3]
+
+
+def is_clenched_fist(landmarks: tuple[tuple[float, float], ...], gesture: str = "") -> bool:
+    """Return True for a clenched/resting fist so resting hands never click or minimize."""
+    if len(landmarks) < 21:
+        return gesture == "Closed_Fist"
+    ext = extended_fingers(landmarks)
+    ext_count = sum(ext)
+    if gesture == "Closed_Fist" and ext_count <= 1:
+        return True
+    if ext_count == 0:
+        wx, wy = landmarks[0]
+        d_idx_tip = math.hypot(landmarks[8][0] - wx, landmarks[8][1] - wy)
+        d_idx_pip = math.hypot(landmarks[6][0] - wx, landmarks[6][1] - wy)
+        # Distinguish tight closed fist from an arched OK/pinch loop reaching toward thumb tip.
+        if d_idx_tip <= d_idx_pip * 1.10:
+            return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class HandTrack:
     """Per-hand 21-point landmarks, handedness, pose classification, and pinch state."""
@@ -110,6 +176,7 @@ class HandTrack:
     landmarks: tuple[tuple[float, float], ...] = ()
     pinch_ratio: float = 1.0
     is_pinching: bool = False
+    landmarks_z: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,10 +234,19 @@ def _build_health_hint(
 ) -> str:
     action_labels = {
         "open_palm": f"Open Palm confirmed ({confidence:.0%})",
-        "pinch_click": "Left click (pinch)",
-        "right_click": f"Right click ({confidence:.0%})",
-        "scroll_up": f"Scrolling up ({confidence:.0%})",
-        "scroll_down": f"Scrolling down ({confidence:.0%})",
+        "left_click": "Left click (1-finger push)",
+        "pinch_click": "Left click",
+        "right_click": "Right click (2-finger push)",
+        "scroll_up": "Scroll up (1-finger swipe)",
+        "scroll_down": "Scroll down (1-finger swipe)",
+        "scroll_left": "Scroll left (1-finger swipe)",
+        "scroll_right": "Scroll right (1-finger swipe)",
+        "window_maximize": "Maximize window (unpinch)",
+        "window_restore": "Restore window (pinch)",
+        "task_view": "All Apps view (2-finger up)",
+        "show_desktop": "Show Desktop (2-finger down)",
+        "app_switch_prev": "Previous app (2-finger left)",
+        "app_switch_next": "Next app (2-finger right)",
         "point_move": f"Cursor active ({hand_count}h)",
     }
     if active_action and active_action in action_labels:
@@ -267,16 +343,57 @@ def perform_mouse_click(button: Literal["left", "right"] = "left") -> bool:
         return False
 
 
-def perform_mouse_scroll(direction: Literal["up", "down"], delta: int = 360) -> bool:
-    """Scroll the window under the cursor (works across Chrome, YouTube Shorts, Explorer)."""
+def perform_mouse_scroll(
+    direction: Literal["up", "down", "left", "right"], delta: int = 360
+) -> bool:
+    """Scroll vertically or horizontally in the active window under the cursor."""
     if sys.platform != "win32":
         return False
     try:
-        amount = abs(int(delta)) if direction == "up" else -abs(int(delta))
-        ctypes.windll.user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, amount, 0)
+        user32 = ctypes.windll.user32
+        if direction in {"left", "right"}:
+            amount = abs(int(delta)) if direction == "right" else -abs(int(delta))
+            user32.mouse_event(_MOUSEEVENTF_HWHEEL, 0, 0, amount, 0)
+        else:
+            amount = abs(int(delta)) if direction == "up" else -abs(int(delta))
+            user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, amount, 0)
         return True
     except Exception:
         return False
+
+
+def perform_window_gesture(action: str) -> str:
+    """Execute Synaptics-style window maximize/restore/task-view/desktop/app-switch gestures."""
+    if sys.platform != "win32":
+        return f"Simulated {action} gesture (non-Windows)."
+    try:
+        from fifi.tools.desktop_harness import control_desktop_window, cycle_desktop_window
+
+        if action == "window_maximize":
+            return control_desktop_window("", "maximize")
+        if action == "window_restore":
+            return control_desktop_window("", "restore")
+        if action == "app_switch_prev":
+            return cycle_desktop_window("prev")
+        if action == "app_switch_next":
+            return cycle_desktop_window("next")
+        if action == "task_view":
+            user32 = ctypes.windll.user32
+            user32.keybd_event(_VK_LWIN, 0, 0, 0)
+            user32.keybd_event(_VK_TAB, 0, 0, 0)
+            user32.keybd_event(_VK_TAB, 0, _KEYEVENTF_KEYUP, 0)
+            user32.keybd_event(_VK_LWIN, 0, _KEYEVENTF_KEYUP, 0)
+            return "Opened All Apps Task View."
+        if action == "show_desktop":
+            user32 = ctypes.windll.user32
+            user32.keybd_event(_VK_LWIN, 0, 0, 0)
+            user32.keybd_event(_VK_D, 0, 0, 0)
+            user32.keybd_event(_VK_D, 0, _KEYEVENTF_KEYUP, 0)
+            user32.keybd_event(_VK_LWIN, 0, _KEYEVENTF_KEYUP, 0)
+            return "Toggled Show Desktop."
+    except Exception as exc:
+        return f"Window gesture failed: {exc}"
+    return f"Unknown window gesture '{action}'."
 
 
 def _draw_single_skeleton_cv(
@@ -573,6 +690,7 @@ class MediaPipeOpenPalmDetector:
             pts = tuple(
                 (float(getattr(pt, "x", 0.0)), float(getattr(pt, "y", 0.0))) for pt in hand_lm
             )
+            pts_z = tuple(float(getattr(pt, "z", 0.0)) for pt in hand_lm)
             cat_name = ""
             cat_score = 0.0
             if idx < len(raw_gestures) and raw_gestures[idx]:
@@ -585,8 +703,15 @@ class MediaPipeOpenPalmDetector:
             if idx < len(raw_handedness) and raw_handedness[idx]:
                 handed = str(getattr(raw_handedness[idx][0], "category_name", "") or "")
 
+            clenched = is_clenched_fist(pts, cat_name)
+            ext_count = sum(extended_fingers(pts)) if len(pts) >= 21 else 4
             pinch_r = compute_pinch_ratio(pts)
-            exclude_pinch = cat_name in {"Closed_Fist", "Thumb_Up", "Thumb_Down", "Open_Palm"}
+            exclude_pinch = clenched or cat_name in {
+                "Closed_Fist",
+                "Thumb_Up",
+                "Thumb_Down",
+                "Open_Palm",
+            }
             pinching = (not exclude_pinch) and pinch_r <= self._config.pinch_ratio_threshold
 
             tracks.append(
@@ -597,9 +722,10 @@ class MediaPipeOpenPalmDetector:
                     landmarks=pts,
                     pinch_ratio=pinch_r,
                     is_pinching=pinching,
+                    landmarks_z=pts_z,
                 )
             )
-            if cat_name == "Open_Palm":
+            if cat_name == "Open_Palm" and not clenched and ext_count >= 3:
                 if cat_score >= self._config.min_confidence:
                     any_open_palm = True
                     best_open_palm_score = max(best_open_palm_score, cat_score)
@@ -701,12 +827,12 @@ class GesturePipeline:
         self._thread: threading.Thread | None = None
         self._streak = 0
         self._cooldown_until = 0.0
-        self._pinch_streak = 0
-        self._victory_streak = 0
-        self._scroll_up_streak = 0
-        self._scroll_down_streak = 0
         self._click_cooldown_until = 0.0
         self._scroll_cooldown_until = 0.0
+        self._window_cooldown_until = 0.0
+        self._app_switch_cooldown_until = 0.0
+        self._motion_history: list[tuple[float, float, float, float, float, str]] = []
+        self._pinch_history: list[tuple[float, float]] = []
         self._smooth_cursor: tuple[float, float] | None = None
         self._last_pointer_at = -1000.0
         self._last_hand_seen_sec = -1000.0
@@ -729,14 +855,15 @@ class GesturePipeline:
         if self._enabled:
             self._detector.ensure_loaded()
 
+    def _reset_kinematics(self) -> None:
+        self._motion_history.clear()
+        self._pinch_history.clear()
+
     def set_enabled(self, enabled: bool) -> None:
         """Toggle webcam capture and CPU gesture inference on/off cleanly."""
         self._enabled = bool(enabled)
         self._streak = 0
-        self._pinch_streak = 0
-        self._victory_streak = 0
-        self._scroll_up_streak = 0
-        self._scroll_down_streak = 0
+        self._reset_kinematics()
         self._smooth_cursor = None
         if not self._enabled:
             self._camera.release()
@@ -835,138 +962,251 @@ class GesturePipeline:
         clamped = max(0.16, min(0.84, raw))
         return (clamped - 0.16) / 0.68
 
+    @staticmethod
+    def _finger_mode(hand: HandTrack) -> str:
+        """Classify active hand into `two_finger`, `one_finger`, or `` cleanly."""
+        if len(hand.landmarks) < 21:
+            return ""
+        idx_ext, mid_ext, ring_ext, pnk_ext = extended_fingers(hand.landmarks)
+        if (idx_ext and mid_ext and not ring_ext and not pnk_ext) or (
+            hand.gesture == "Victory" and hand.confidence >= 0.50 and not ring_ext and not pnk_ext
+        ):
+            return "two_finger"
+        if idx_ext and not mid_ext and not ring_ext and not pnk_ext and not hand.is_pinching:
+            return "one_finger"
+        return ""
+
     def _evaluate_secondary_gestures(
         self, obs: GestureObservation, now_sec: float
     ) -> tuple[list[GestureEvent], tuple[float, float] | None, str]:
-        """Process 2-hand cursor movement, pinch/victory clicks, and thumb scrolls."""
+        """Process Synaptics swipes, pinch/unpinch zoom, camera-push clicks, & cursor aim."""
         tracks = obs.hands or (
             (HandTrack(landmarks=obs.landmarks, gesture=obs.gesture, confidence=obs.confidence),)
             if obs.landmarks
             else ()
         )
+        active_hands = [
+            h
+            for h in tracks
+            if len(h.landmarks) >= 21 and not is_clenched_fist(h.landmarks, h.gesture)
+        ]
+        if not active_hands:
+            # Clenched or absent hands cleanly reset kinematics and never click/minimize.
+            self._reset_kinematics()
+            return [], None, ""
+
         events: list[GestureEvent] = []
         cursor_out: tuple[float, float] | None = None
         action = ""
 
-        # 1) Cursor aiming via Pointing_Up (stays steady if a pinch is tightening to click).
-        pointer_hand = next(
-            (h for h in tracks if h.gesture == "Pointing_Up" and h.confidence >= 0.45),
-            None,
+        # Choose the hand in an active 1/2-finger pose first; else fall back to primary hand.
+        primary = next((h for h in active_hands if self._finger_mode(h)), active_hands[0])
+        pts = primary.landmarks
+        pts_z = primary.landmarks_z
+        ext = extended_fingers(pts)
+        mode = self._finger_mode(primary)
+        cur_ratio = (
+            primary.pinch_ratio
+            if primary.pinch_ratio != 1.0
+            else compute_pinch_ratio(pts)
         )
-        if self._config.pointer_enabled and pointer_hand and len(pointer_hand.landmarks) > 8:
-            tip = pointer_hand.landmarks[8]
-            freeze = len(tracks) == 1 and pointer_hand.pinch_ratio < 0.52
-            if not freeze:
-                tx = self._map_comfort_zone(tip[0])
-                ty = self._map_comfort_zone(tip[1])
-                if self._smooth_cursor is None or (now_sec - self._last_pointer_at) > 0.8:
-                    sx, sy = tx, ty
-                else:
-                    alpha = 0.42
-                    px, py = self._smooth_cursor
-                    sx = alpha * tx + (1.0 - alpha) * px
-                    sy = alpha * ty + (1.0 - alpha) * py
-                self._smooth_cursor = (sx, sy)
-                self._last_pointer_at = now_sec
-            cursor_out = self._smooth_cursor
-            if cursor_out is not None and self._on_cursor_move is not None:
-                with contextlib.suppress(Exception):
-                    self._on_cursor_move(cursor_out[0], cursor_out[1])
-            action = "point_move"
 
-        # 2) Left click on Pinch (works single-hand OR 2-hand: one aims, other pinches!).
-        pinch_hand = next((h for h in tracks if h.is_pinching), None)
-        if self._config.pointer_enabled and pinch_hand is not None:
-            self._pinch_streak += 1
-            if self._pinch_streak >= 2 and now_sec >= self._click_cooldown_until:
-                self._pinch_streak = 0
-                self._click_cooldown_until = now_sec + self._config.click_cooldown_sec
-                cx, cy = self._smooth_cursor or (0.0, 0.0)
-                events.append(
-                    GestureEvent(
-                        gesture="pinch_click",
-                        confidence=round(max(0.5, 1.0 - pinch_hand.pinch_ratio), 3),
-                        hand=pinch_hand.handedness,
-                        x=round(cx, 4),
-                        y=round(cy, 4),
+        # 1) Single-hand dynamic Pinch (Restore) & Unpinch (Maximize) transitions.
+        if mode != "two_finger":
+            self._pinch_history = [
+                (ts, r) for ts, r in self._pinch_history if (now_sec - ts) <= 0.65
+            ]
+            if now_sec >= self._window_cooldown_until and len(self._pinch_history) >= 1:
+                min_prev = min(r for _ts, r in self._pinch_history)
+                max_prev = max(r for _ts, r in self._pinch_history)
+                if (
+                    ext[0]
+                    and min_prev <= 0.42
+                    and cur_ratio >= 0.85
+                    and (cur_ratio - min_prev) >= 0.43
+                ):
+                    self._pinch_history.clear()
+                    self._motion_history.clear()
+                    self._window_cooldown_until = (
+                        now_sec + self._config.window_gesture_cooldown_sec
+                    )
+                    events.append(
+                        GestureEvent(
+                            gesture="window_maximize",
+                            confidence=round(min(1.0, cur_ratio), 3),
+                            hand=primary.handedness,
+                        )
+                    )
+                    return events, self._smooth_cursor, "window_maximize"
+                if (
+                    max_prev >= 0.78
+                    and cur_ratio <= self._config.pinch_ratio_threshold
+                    and (max_prev - cur_ratio) >= 0.40
+                ):
+                    self._pinch_history.clear()
+                    self._motion_history.clear()
+                    self._window_cooldown_until = (
+                        now_sec + self._config.window_gesture_cooldown_sec
+                    )
+                    events.append(
+                        GestureEvent(
+                            gesture="window_restore",
+                            confidence=round(max(0.5, 1.0 - cur_ratio), 3),
+                            hand=primary.handedness,
+                        )
+                    )
+                    return events, self._smooth_cursor, "window_restore"
+            self._pinch_history.append((now_sec, cur_ratio))
+        else:
+            self._pinch_history.clear()
+
+        if not mode:
+            self._motion_history.clear()
+            return events, None, action
+
+        # 2) Track 1-finger or 2-finger anchor + apparent scale / depth over a 0.50s window.
+        if mode == "one_finger":
+            ax, ay = pts[8]
+            az = pts_z[8] if len(pts_z) > 8 else 0.0
+        else:
+            ax = 0.5 * (pts[8][0] + pts[12][0])
+            ay = 0.5 * (pts[8][1] + pts[12][1])
+            az = 0.5 * (pts_z[8] + pts_z[12]) if len(pts_z) > 12 else 0.0
+        cur_scale = compute_palm_scale(pts)
+
+        self._motion_history = [
+            item
+            for item in self._motion_history
+            if (now_sec - item[0]) <= 0.50 and item[5] == mode
+        ]
+        baseline = [item for item in self._motion_history if 0.08 <= (now_sec - item[0]) <= 0.45]
+
+        # 2a) Forward camera push -> Left Click (1 finger) or Right Click (2 fingers).
+        max_scale_ratio = 1.0
+        clicked_here = False
+        if baseline:
+            max_scale_ratio = max(cur_scale / max(item[3], 0.03) for item in baseline)
+            push_match = any(
+                math.hypot(ax - bx, ay - by) <= 0.075
+                and (
+                    (cur_scale / max(bs, 0.03)) >= self._config.push_scale_threshold
+                    or (
+                        len(pts_z) > 8
+                        and (az - bz) <= -0.045
+                        and (cur_scale / max(bs, 0.03)) >= 1.04
                     )
                 )
-                action = "pinch_click"
-        else:
-            self._pinch_streak = 0
-
-        # 3) Right click on Victory / Peace.
-        vic_hand = next(
-            (h for h in tracks if h.gesture == "Victory" and h.confidence >= 0.55),
-            None,
-        )
-        if self._config.pointer_enabled and vic_hand is not None:
-            self._victory_streak += 1
+                for _bt, bx, by, bs, bz, _bm in baseline
+            )
             if (
-                self._victory_streak >= self._config.confirm_frames
+                push_match
+                and self._config.pointer_enabled
                 and now_sec >= self._click_cooldown_until
             ):
-                self._victory_streak = 0
-                self._click_cooldown_until = now_sec + max(0.75, self._config.click_cooldown_sec)
+                self._click_cooldown_until = now_sec + self._config.click_cooldown_sec
+                self._motion_history.clear()
                 cx, cy = self._smooth_cursor or (0.0, 0.0)
+                ev_name = "left_click" if mode == "one_finger" else "right_click"
                 events.append(
                     GestureEvent(
-                        gesture="right_click",
-                        confidence=round(vic_hand.confidence, 3),
-                        hand=vic_hand.handedness,
+                        gesture=ev_name,
+                        confidence=round(min(0.99, 0.6 + 0.25 * (max_scale_ratio - 1.0)), 3),
+                        hand=primary.handedness,
                         x=round(cx, 4),
                         y=round(cy, 4),
                     )
                 )
-                action = "right_click"
-        else:
-            self._victory_streak = 0
+                action = ev_name
+                clicked_here = True
 
-        # 4) Scroll Up / Down on Thumb_Up / Thumb_Down (repeatable while held smoothly).
-        scroll_thresh = max(0.48, self._config.min_confidence - 0.06)
-        up_hand = next(
-            (h for h in tracks if h.gesture == "Thumb_Up" and h.confidence >= scroll_thresh),
-            None,
-        )
-        dn_hand = next(
-            (h for h in tracks if h.gesture == "Thumb_Down" and h.confidence >= scroll_thresh),
-            None,
-        )
-        if self._config.scroll_enabled and up_hand is not None:
-            self._scroll_up_streak += 1
-            self._scroll_down_streak = 0
-            if (
-                self._scroll_up_streak >= self._config.confirm_frames
-                and now_sec >= self._scroll_cooldown_until
-            ):
-                self._scroll_cooldown_until = now_sec + self._config.scroll_cooldown_sec
-                events.append(
-                    GestureEvent(
-                        gesture="scroll_up",
-                        confidence=round(up_hand.confidence, 3),
-                        hand=up_hand.handedness,
+        # 2b) Fast directional swipe -> Scroll (1-finger) or Synaptics App/Desktop (2-finger).
+        swiped_here = False
+        if not clicked_here and baseline:
+            swipe_dir = ""
+            best_mag = 0.0
+            for _bt, bx, by, bs, _bz, _bm in baseline:
+                if (cur_scale / max(bs, 0.03)) >= 1.12:
+                    continue
+                dx = ax - bx
+                dy = ay - by
+                adx, ady = abs(dx), abs(dy)
+                if max(adx, ady) < self._config.swipe_distance_threshold:
+                    continue
+                if adx >= ady * 1.7 and adx > best_mag:
+                    best_mag = adx
+                    swipe_dir = "left" if dx < 0 else "right"
+                elif ady >= adx * 1.7 and ady > best_mag:
+                    best_mag = ady
+                    swipe_dir = "up" if dy < 0 else "down"
+
+            if swipe_dir:
+                if (
+                    mode == "one_finger"
+                    and self._config.scroll_enabled
+                    and now_sec >= self._scroll_cooldown_until
+                ):
+                    self._scroll_cooldown_until = now_sec + self._config.scroll_cooldown_sec
+                    self._motion_history.clear()
+                    ev_name = f"scroll_{swipe_dir}"
+                    events.append(
+                        GestureEvent(
+                            gesture=ev_name,
+                            confidence=0.9,
+                            hand=primary.handedness,
+                        )
                     )
-                )
-                action = "scroll_up"
-        elif self._config.scroll_enabled and dn_hand is not None:
-            self._scroll_down_streak += 1
-            self._scroll_up_streak = 0
-            if (
-                self._scroll_down_streak >= self._config.confirm_frames
-                and now_sec >= self._scroll_cooldown_until
-            ):
-                self._scroll_cooldown_until = now_sec + self._config.scroll_cooldown_sec
-                events.append(
-                    GestureEvent(
-                        gesture="scroll_down",
-                        confidence=round(dn_hand.confidence, 3),
-                        hand=dn_hand.handedness,
+                    action = ev_name
+                    swiped_here = True
+                elif mode == "two_finger" and now_sec >= self._app_switch_cooldown_until:
+                    self._app_switch_cooldown_until = (
+                        now_sec + self._config.app_switch_cooldown_sec
                     )
-                )
-                action = "scroll_down"
-        else:
-            self._scroll_up_streak = 0
-            self._scroll_down_streak = 0
+                    self._motion_history.clear()
+                    synaptics_map = {
+                        "up": "task_view",
+                        "down": "show_desktop",
+                        "left": "app_switch_prev",
+                        "right": "app_switch_next",
+                    }
+                    ev_name = synaptics_map[swipe_dir]
+                    events.append(
+                        GestureEvent(
+                            gesture=ev_name,
+                            confidence=0.92,
+                            hand=primary.handedness,
+                        )
+                    )
+                    action = ev_name
+                    swiped_here = True
+
+        if not clicked_here and not swiped_here:
+            self._motion_history.append((now_sec, ax, ay, cur_scale, az, mode))
+
+        # 2c) Gentle 1-finger pointing smoothly moves desktop cursor (frozen during push/swipe).
+        if (
+            self._config.pointer_enabled
+            and mode == "one_finger"
+            and not clicked_here
+            and not swiped_here
+            and max_scale_ratio < 1.09
+        ):
+            tx = self._map_comfort_zone(ax)
+            ty = self._map_comfort_zone(ay)
+            if self._smooth_cursor is None or (now_sec - self._last_pointer_at) > 0.8:
+                sx, sy = tx, ty
+            else:
+                alpha = 0.42
+                px, py = self._smooth_cursor
+                sx = alpha * tx + (1.0 - alpha) * px
+                sy = alpha * ty + (1.0 - alpha) * py
+            self._smooth_cursor = (sx, sy)
+            self._last_pointer_at = now_sec
+            cursor_out = self._smooth_cursor
+            if self._on_cursor_move is not None:
+                with contextlib.suppress(Exception):
+                    self._on_cursor_move(sx, sy)
+            if not action:
+                action = "point_move"
 
         return events, cursor_out, action
 

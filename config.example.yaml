@@ -1,0 +1,122 @@
+# Fifi Configuration Example
+# Copy to config.yaml to customize locally. All models and caches stay on C:\ by default.
+
+# Unified local Voice + Reflex tier: Gemma 4 E2B fits cleanly on 4 GB VRAM with num_ctx <= 4096.
+llm:
+  provider: openai_compatible
+  base_url: http://127.0.0.1:11434/v1
+  model: gemma4:e2b        # Or qwen2.5:3b if using Whisper STT
+  api_key: ollama
+  temperature: 0.2
+  max_tokens: 256
+  num_ctx: 4096          # Keep identical across audio & chat so Ollama never reloads
+  keep_alive: 10m        # Keep model warm while active; unload cleanly when idle
+  think: false
+  timeout_seconds: 20.0
+
+# Deep Reasoning / Vision tier: Gemma 4 E2B think=True fits 100% GPU with 0 ms model swap.
+deep_llm:
+  provider: openai_compatible
+  base_url: http://127.0.0.1:11434/v1
+  model: gemma4:e2b
+  api_key: ollama
+  temperature: 0.2
+  max_tokens: 768
+  num_ctx: 4096
+  keep_alive: 10m
+  think: true
+  timeout_seconds: 35.0
+
+stt:
+  provider: faster_whisper  # faster_whisper (accurate CPU ASR) | gemma4 (experimental audio LLM)
+  audio_model: gemma4:e2b
+  model_size: small.en      # 100% accurate on Fifi wake & arithmetic without LLM hallucinations
+  device: cpu               # Keeps Quadro T2000 4 GB VRAM free exclusively for the LLM
+  compute_type: int8
+  cpu_threads: 6
+  language: en
+  beam_size: 1
+  vad_filter: true
+  initial_prompt: null
+  hotwords: "Fifi, Hey Fifi"
+
+tts:
+  enabled: true
+  provider: auto                  # auto = Kokoro-82M (natural CPU) -> Piper -> Windows SAPI
+  voice: af_heart+af_bella        # Smooth blended conversational voice (or af_heart, af_bella)
+  piper_voice: en_US-lessac-high  # High-quality Piper fallback (or ultra-fast provider: piper)
+  kokoro_model_file: kokoro-v1.0.onnx  # FP32 is ~7x faster than int8 on Intel AVX2 CPUs
+  length_scale: 0.98              # Natural speaking pace (played via 48 kHz callback stereo)
+  fillers_enabled: true           # Contextual human spoken cues when thinking/acting > 0.65s
+  filler_delay_ms: 650
+
+audio:
+  sample_rate: 16000
+  chunk_samples: 640     # 40 ms frames for instant UI voice reactivity
+  device_index: null     # null = default Windows microphone
+  wake_engine: phrase_vad      # phrase_vad ("Hey Fifi" / "Fifi") | openwakeword (custom .onnx)
+  wake_word: hey_fifi
+  wake_phrases:
+    - hey fifi
+    - fifi
+  wake_model_path: null
+  wake_threshold: 0.45
+  vad_threshold: 0.42
+  activation_mode: continuous   # wake_word | continuous | push_to_talk
+  speech_rms_threshold: 0.0021  # Sensitive enough for quiet laptop mics (~0.0023 RMS); Silero VAD rescues soft frames
+  barge_in_enabled: true        # Interrupt Fifi mid-reply automatically the moment you talk
+  barge_in_rms_threshold: 0.0075  # Noise-aware floor lets normal speech (~0.008+ RMS) interrupt cleanly
+  silence_timeout_sec: 1.25     # Comfortable patient pause so quiet/slow speech isn't cut off
+  extended_silence_timeout_sec: 2.6  # Waits patiently if you hesitate mid-sentence
+  max_utterance_sec: 18.0
+  followup_window_sec: 10.0     # Stay awake briefly after a reply without repeating "Hey Fifi"
+  interim_interval_sec: 0.0     # Avoid CPU lock contention while speaking; pause-check still previews
+  pre_roll_sec: 0.60
+  wake_chime: true             # Soft 120 ms tone when "Hey Fifi" triggers listening
+  speaker_verify_enabled: true # Learn your voice & reject song vocals/other speakers
+  speaker_verify_threshold: 0.40
+  speaker_verify_mode: when_media_playing  # always | when_media_playing | off
+
+overlay:
+  anchor: top_center     # top_center | bottom_center
+  margin_px: 16
+  transcript_hold_sec: 8.0
+  opacity: 0.96
+  expanded_by_default: true   # Opens Gemini-Live scrollable conversation view on launch
+
+gestures:
+  enabled: true                 # CPU-only 2-hand gesture controls (0 MB VRAM)
+  camera_index: 0
+  num_hands: 2                  # Track both hands simultaneously
+  fps: 8.0
+  adaptive_fps: true            # Context-aware: 12 FPS when speaking/playing/hand active, 4 FPS idle
+  idle_fps: 4.0
+  priority_fps: 12.0
+  min_confidence: 0.58
+  near_miss_confidence: 0.32
+  confirm_frames: 2
+  cooldown_sec: 1.6
+  pointer_enabled: true         # Point Index = smooth cursor; Pinch = Left Click; Victory = Right Click
+  scroll_enabled: true          # Thumb Up / Thumb Down = scroll up/down (or Shorts next/prev)
+  pinch_ratio_threshold: 0.38
+  click_cooldown_sec: 0.65
+  scroll_cooldown_sec: 0.45
+  low_light_luma: 35.0
+
+mcp:
+  enabled: true
+  playwright_enabled: true    # Official @playwright/mcp for web/Chrome via ARIA snapshots
+  windows_enabled: true       # Windows-MCP for native Windows UIA snapshots & actions
+  playwright_browser: chrome
+  playwright_cdp_url: http://127.0.0.1:9222  # Reuse existing Chrome if CDP 9222 is active
+  playwright_use_extension: false            # Set true with Playwright MCP Chrome extension
+  playwright_window_mode: fullscreen         # fullscreen | maximized | normal
+  playwright_headless: false
+  search_engine: duckduckgo                  # duckduckgo | google | bing (avoids Google bot CAPTCHAs)
+  snapshot_max_chars: 1800    # Keep snapshots compact inside num_ctx=4096
+
+safety:
+  allow_delete: false    # Default locked; toggleable in overlay/config when file tools are enabled
+  confirm_destructive: true
+
+debug: false             # true = record .wav clips + before/after screenshots for inspection

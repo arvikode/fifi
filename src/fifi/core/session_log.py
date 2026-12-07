@@ -1,0 +1,52 @@
+"""Thread-safe console + workspace session logger for zero-friction debugging."""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime
+from pathlib import Path
+
+
+def default_session_log_path() -> Path:
+    """Place rolling session logs inside workspace `logs/` so agents can inspect directly."""
+    return Path("logs") / "fifi_session.log"
+
+
+class SessionLogger:
+    """Tees timestamped runtime diagnostics to stdout and a rolling local log file."""
+
+    def __init__(self, path: Path | None = None, max_bytes: int = 512_000) -> None:
+        self._path = path or default_session_log_path()
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._initialized = False
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def start_session(self) -> None:
+        """Rotate oversized logs if needed and record a fresh session header."""
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            if self._path.exists() and self._path.stat().st_size > self._max_bytes:
+                tail = self._path.read_text(encoding="utf-8", errors="replace")[-128_000:]
+                self._path.write_text(tail, encoding="utf-8")
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            header = f"\n=== Fifi Session Started {stamp} ===\n"
+            with self._path.open("a", encoding="utf-8") as fh:
+                fh.write(header)
+            self._initialized = True
+
+    def log(self, message: str, *, also_stdout: bool = True) -> None:
+        """Write a timestamped line to the session log and optionally stdout."""
+        stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        line = f"[{stamp}] {message}"
+        with self._lock:
+            if not self._initialized:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                self._initialized = True
+            with self._path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        if also_stdout:
+            print(message, flush=True)

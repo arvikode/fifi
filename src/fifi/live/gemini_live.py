@@ -16,6 +16,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from fifi.audio.capture import MicStream, compute_rms, play_wake_chime
+from fifi.audio.noise import FirstOrderHighPass
+from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import AudioConfig, GeminiLiveConfig
 from fifi.core.memory import UserMemoryStore
 from fifi.core.recorder import SessionRecorder
@@ -113,21 +115,22 @@ def build_astra_system_prompt(memory: UserMemoryStore | None = None) -> str:
         "coordinates (x=0 left..1000 right, y=0 top..1000 bottom) along with a "
         "[VIEWPORT RIGHT NOW] / [OPEN WINDOWS IN BACKGROUND] stamp. Strictly distinguish what is "
         "actually visible in the current scrolled viewport vs apps sitting behind Chrome.\n"
-        "3. CLICK, SCROLL, TYPE, PAUSE DIRECTLY: When asked to play/click a visible song, video, "
-        "tile, button, or link, look directly at its thumbnail/title in the latest viewport image "
-        "and call click_screen(x, y, label=...) accurately. Never say something isn't there\n"
-        "without calling inspect_screen() first if your screenshot might be stale.\n"
-        "4. ALWAYS SUBMIT SEARCHES: For YouTube searches call\n"
-        "browser_action(action='search_youtube', value=query) or type_text(..., press_enter=True). "
-        "For Pause/Resume/Mute music or video, "
-        "always call media_control(action='pause'|'play'|'mute').\n"
-        "5. NEVER CUT OFF THOUGHTS: If the user says only 'Fifi' and pauses briefly, give at most "
+        "3. ACT FIRST, SPEAK SECOND: Never claim you clicked, paused, switched, or opened\n"
+        "anything without executing the tool in the same turn. For YouTube controls, use\n"
+        "`press_hotkey('t')` for Cinema/Theater mode, `'f'` for fullscreen, and\n"
+        "`media_control(action='pause'|'play'|'mute')` — never use `'play_pause'` when told\n"
+        "to pause.\n"
+        "4. CHECK OPEN APPS BEFORE WEB SEARCH: When asked to go to, switch to, or open an app\n"
+        "(`Antigravity`, `Chrome`, `Paint`, `Calculator`), call `window_control(action='switch',\n"
+        "app_name=...)` or `list_open` first. Never web-search an app name unless told to search\n"
+        "the web. Reuse existing Chrome (`window_control(open, 'chrome')` / `browser_action`).\n"
+        "5. PAINT & DRAGGING: Pick a tool/shape via `click_screen`, then call `drag_screen(\n"
+        "start_x, start_y, end_x, end_y, label=...)` to draw shapes/strokes or drag sliders.\n"
+        "6. NEVER CUT OFF THOUGHTS: If the user says only 'Fifi' and pauses briefly, give at most\n"
         "a micro 'Yes?' or 'Mm?' — never speak long greetings while they are mid-thought.\n"
-        "6. STRICT HONESTY & SAFETY: Never claim you clicked, opened, played, paused, or scrolled "
-        "anything unless your tool call executed and succeeded in this turn. Never bypass CAPTCHAs "
-        "or 'I am not a robot' gates — stop immediately and tell the user to solve it in Chrome.\n"
-        "7. OBSERVE -> ACT -> VERIFY: If a screen action fails or misses, look at the fresh "
-        "post-tool screenshot and adapt cleanly."
+        "7. STRICT HONESTY & SAFETY: If a click/action fails or screen is unchanged in the\n"
+        "post-tool screenshot, adapt instead of pretending it worked. Never bypass CAPTCHAs\n"
+        "or 'I am not a robot' gates — stop and tell the user to solve it in Chrome."
     ).strip()
 
 
@@ -145,6 +148,7 @@ class GeminiLiveAgent:
         recorder: SessionRecorder,
         memory: UserMemoryStore | None = None,
         mic: MicStream | None = None,
+        audio_meter: WindowsAudioMeter | None = None,
         tools: Sequence[ToolDefinition] | None = None,
         playback_factory: Callable[[int, threading.Event], CallbackAudioPlayer] | None = None,
     ) -> None:
@@ -156,6 +160,7 @@ class GeminiLiveAgent:
         self._recorder = recorder
         self._memory = memory
         self._mic = mic
+        self._audio_meter = audio_meter
         self._tools = list(tools) if tools is not None else astra_tool_definitions()
         self._playback_factory = playback_factory or (
             lambda sr, stop_evt: CallbackAudioPlayer(
@@ -388,7 +393,10 @@ class GeminiLiveAgent:
                     return
                 last_level_emit = 0.0
                 barge_streak = 0
-                barge_gate = max(self._audio_cfg.barge_in_rms_threshold * 1.9, 0.015)
+                hp = FirstOrderHighPass(
+                    sample_rate=self._audio_cfg.sample_rate, cutoff_hz=85.0
+                )
+                agc_env = 0.0
                 logged_mic_active = False
                 try:
                     while not self._stop_event.is_set() and not session_done.is_set():
@@ -402,13 +410,23 @@ class GeminiLiveAgent:
                         rms = compute_rms(chunk)
                         is_speaking_now = self._is_speaking_output()
                         likely_user_voice = rms >= self._audio_cfg.speech_rms_threshold
+                        zero_frame = False
 
                         if is_speaking_now:
+                            spk_peak = 0.0
+                            if self._audio_meter is not None:
+                                with contextlib.suppress(Exception):
+                                    spk_peak = float(self._audio_meter.peak_level())
+                            barge_gate = max(
+                                0.036,
+                                self._audio_cfg.barge_in_rms_threshold * 4.5,
+                                spk_peak * 0.25,
+                            )
                             if rms >= barge_gate:
                                 barge_streak += 1
                             else:
                                 barge_streak = 0
-                            if barge_streak >= 2:
+                            if barge_streak >= 3:
                                 self._log.log(
                                     "[FIFI BARGE-IN] Vocal interruption — stopping speech."
                                 )
@@ -420,7 +438,7 @@ class GeminiLiveAgent:
                             else:
                                 # Zero out audio during output so speaker bleed won't barge in.
                                 likely_user_voice = False
-                                chunk = np.zeros_like(chunk)
+                                zero_frame = True
 
                         if likely_user_voice:
                             self._last_speech_at = now
@@ -440,9 +458,21 @@ class GeminiLiveAgent:
                             self._activation_mode == "push_to_talk"
                             and not self._push_to_talk_active.is_set()
                         ):
-                            chunk = np.zeros_like(chunk)
+                            zero_frame = True
 
-                        pcm16 = chunk.astype("<i2", copy=False).tobytes()
+                        if zero_frame:
+                            pcm16 = np.zeros(chunk.size, dtype="<i2").tobytes()
+                        else:
+                            hp_f32 = hp.process_int16(chunk)
+                            frame_peak = float(np.max(np.abs(hp_f32)))
+                            agc_env = (
+                                (0.4 * frame_peak + 0.6 * agc_env)
+                                if frame_peak > agc_env
+                                else (0.94 * agc_env + 0.06 * frame_peak)
+                            )
+                            gain = min(8.0, 0.72 / max(agc_env, 0.09))
+                            boosted = np.clip(hp_f32 * gain, -0.96, 0.96)
+                            pcm16 = (boosted * 32767.0).astype("<i2").tobytes()
                         msg = encode_realtime_audio(pcm16, self._audio_cfg.sample_rate)
                         if send_q.full():
                             with contextlib.suppress(asyncio.QueueEmpty):
@@ -675,6 +705,16 @@ class GeminiLiveAgent:
             self._last_action_at = time.monotonic()
             if outcome.screenshot_jpeg is not None:
                 latest_jpeg = outcome.screenshot_jpeg
+                if self._recorder.enabled:
+                    shot_path = self._recorder.reserve_screenshot_path(cname)
+                    if shot_path is not None:
+                        with contextlib.suppress(OSError):
+                            shot_path.write_bytes(outcome.screenshot_jpeg)
+                            self._recorder.record_screenshot(
+                                cname,
+                                shot_path,
+                                meta={"args": cargs},
+                            )
 
             short_out = outcome.text.splitlines()[0] if outcome.text else "Done."
             self._log.log(f"[FIFI ACTION | astra:{cname}] {cargs} -> {short_out[:140]}")

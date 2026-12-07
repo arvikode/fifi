@@ -10,7 +10,6 @@ import re
 import sys
 import time
 import urllib.parse
-import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -47,6 +46,7 @@ _SM_CYVIRTUALSCREEN = 79
 _SM_CXSCREEN = 0
 _SM_CYSCREEN = 1
 
+_MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -265,7 +265,11 @@ def _perform_win32_mouse_click(px: int, py: int, *, button: str = "left", clicks
         with _dpi_aware_context():
             user32 = ctypes.windll.user32
             user32.SetCursorPos(int(px), int(py))
-            time.sleep(0.025)
+            # Relative move nudge wakes auto-hidden hover controls (e.g., YouTube player bar).
+            nudge_a = _INP(type=0, u=_U(mi=_MI(1, 0, 0, _MOUSEEVENTF_MOVE, 0, 0)))
+            nudge_b = _INP(type=0, u=_U(mi=_MI(-1, 0, 0, _MOUSEEVENTF_MOVE, 0, 0)))
+            user32.SendInput(2, (_INP * 2)(nudge_a, nudge_b), ctypes.sizeof(_INP))
+            time.sleep(0.075)
             down_flag, up_flag = (
                 (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
                 if button.lower() == "right"
@@ -273,11 +277,65 @@ def _perform_win32_mouse_click(px: int, py: int, *, button: str = "left", clicks
             )
             for _ in range(max(1, min(3, clicks))):
                 down = _INP(type=0, u=_U(mi=_MI(0, 0, 0, down_flag, 0, 0)))
+                if int(user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INP))) != 1:
+                    return False
+                time.sleep(0.045)
                 up = _INP(type=0, u=_U(mi=_MI(0, 0, 0, up_flag, 0, 0)))
-                pair = (_INP * 2)(down, up)
-                if int(user32.SendInput(2, pair, ctypes.sizeof(_INP))) != 2:
+                if int(user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INP))) != 1:
                     return False
                 time.sleep(0.04)
+        return True
+    except Exception:
+        return False
+
+
+def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
+    """Press, smoothly drag across screen coordinates, and release left button."""
+    if sys.platform != "win32":
+        return False
+
+    class _MI(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long),
+            ("dy", ctypes.c_long),
+            ("mouseData", ctypes.c_uint32),
+            ("dwFlags", ctypes.c_uint32),
+            ("time", ctypes.c_uint32),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _U(ctypes.Union):
+        _fields_ = [("mi", _MI)]
+
+    class _INP(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint32), ("u", _U)]
+
+    try:
+        with _dpi_aware_context():
+            user32 = ctypes.windll.user32
+            user32.SetCursorPos(int(sx), int(sy))
+            time.sleep(0.05)
+            down = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, 0)))
+            if int(user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INP))) != 1:
+                return False
+            time.sleep(0.04)
+            steps = 16
+            prev_x, prev_y = int(sx), int(sy)
+            for step in range(1, steps + 1):
+                cur_x = round(sx + (ex - sx) * (step / steps))
+                cur_y = round(sy + (ey - sy) * (step / steps))
+                dx = cur_x - prev_x
+                dy = cur_y - prev_y
+                if dx or dy:
+                    mv = _INP(type=0, u=_U(mi=_MI(dx, dy, 0, _MOUSEEVENTF_MOVE, 0, 0)))
+                    user32.SendInput(1, ctypes.byref(mv), ctypes.sizeof(_INP))
+                    user32.SetCursorPos(cur_x, cur_y)
+                prev_x, prev_y = cur_x, cur_y
+                time.sleep(0.012)
+            time.sleep(0.04)
+            up = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTUP, 0, 0)))
+            if int(user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INP))) != 1:
+                return False
         return True
     except Exception:
         return False
@@ -324,6 +382,59 @@ def _perform_win32_scroll(px: int, py: int, *, direction: str, amount: int) -> b
         return int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INP))) == 1
 
 
+def list_visible_windows_labeled(
+    exclude_hwnds: set[int] | None = None, limit: int = 10
+) -> list[str]:
+    """List visible uncloaked windows with process hints (e.g. `[Antigravity]`)."""
+    if sys.platform != "win32":
+        return []
+    excluded = exclude_hwnds or set()
+    try:
+        import win32api
+        import win32gui
+        import win32process
+
+        from fifi.tools.desktop_harness import _is_window_cloaked
+
+        labels: list[str] = []
+
+        def _cb(hwnd: int, _extra: object) -> bool:
+            if len(labels) >= limit:
+                return False
+            if (
+                hwnd in excluded
+                or not win32gui.IsWindowVisible(hwnd)
+                or _is_window_cloaked(int(hwnd))
+            ):
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title or title in {"Fifi", "Program Manager", "Settings"}:
+                return True
+            stem = ""
+            with contextlib.suppress(Exception):
+                _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid:
+                    handle = win32api.OpenProcess(0x1000, False, pid)
+                    try:
+                        exe = str(win32process.GetModuleFileNameEx(handle, 0))
+                        stem = exe.rsplit("\\", 1)[-1].removesuffix(".exe").strip()
+                    finally:
+                        win32api.CloseHandle(handle)
+            entry = (
+                f"{title} [{stem}]"
+                if stem and stem.lower() not in title.lower()
+                else title
+            )
+            if entry not in labels:
+                labels.append(entry)
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        return labels
+    except Exception:
+        return list_visible_windows(exclude_hwnds, limit)
+
+
 def astra_tool_definitions() -> list[ToolDefinition]:
     """Return the lean universal Astra toolset (vision-grounded desktop + browser control)."""
     return [
@@ -354,6 +465,24 @@ def astra_tool_definitions() -> list[ToolDefinition]:
                     "label": {"type": "string", "description": "Visible label/title being clicked"},
                 },
                 "required": ["x", "y", "label"],
+            },
+        ),
+        ToolDefinition(
+            name="drag_screen",
+            description=(
+                "Click and drag from [start_x, start_y] to [end_x, end_y] (0..1000) to draw "
+                "shapes/lines in Paint, move sliders, or drag selections."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "start_x": {"type": "integer", "description": "Start x 0..1000"},
+                    "start_y": {"type": "integer", "description": "Start y 0..1000"},
+                    "end_x": {"type": "integer", "description": "End x 0..1000"},
+                    "end_y": {"type": "integer", "description": "End y 0..1000"},
+                    "label": {"type": "string", "description": "What is being drawn or dragged"},
+                },
+                "required": ["start_x", "start_y", "end_x", "end_y", "label"],
             },
         ),
         ToolDefinition(
@@ -542,8 +671,9 @@ class AstraHarness:
         fg_fn: Callable[[], tuple[int, str, str, tuple[int, int, int, int]]] = (
             get_foreground_window_info
         ),
-        windows_fn: Callable[[set[int] | None, int], list[str]] = list_visible_windows,
+        windows_fn: Callable[[set[int] | None, int], list[str]] = list_visible_windows_labeled,
         click_fn: Callable[[int, int, str, int], bool] | None = None,
+        drag_fn: Callable[[int, int, int, int], bool] | None = None,
         scroll_fn: Callable[[int, int, str, int], bool] | None = None,
     ) -> None:
         self._mcp = mcp_bridge
@@ -560,6 +690,7 @@ class AstraHarness:
         self._click_fn = click_fn or (
             lambda px, py, btn, cnt: _perform_win32_mouse_click(px, py, button=btn, clicks=cnt)
         )
+        self._drag_fn = drag_fn or _perform_win32_mouse_drag
         self._scroll_fn = scroll_fn or (
             lambda px, py, dr, amt: _perform_win32_scroll(px, py, direction=dr, amount=amt)
         )
@@ -668,6 +799,25 @@ class AstraHarness:
                 if ok
                 else f"Failed to click {label or 'screen coordinates'}."
             )
+            return HarnessToolOutcome(
+                text=f"{msg}\n{summary}",
+                screenshot_jpeg=post.jpeg_bytes if post else None,
+                viewport_summary=summary,
+            )
+
+        if name == "drag_screen":
+            sx, sy, _ = self._safe_click_bounds(
+                float(params.get("start_x", 500)), float(params.get("start_y", 500))
+            )
+            ex, ey, _ = self._safe_click_bounds(
+                float(params.get("end_x", 600)), float(params.get("end_y", 600))
+            )
+            lbl = str(params.get("label") or "drag").strip()
+            ok = self._drag_fn(sx, sy, ex, ey)
+            time.sleep(0.32)
+            post = self._capture_fn()
+            summary = self.describe_viewport_and_apps()
+            msg = f"Dragged {lbl}." if ok else f"Failed to drag {lbl}."
             return HarnessToolOutcome(
                 text=f"{msg}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
@@ -891,13 +1041,35 @@ class AstraHarness:
                     screenshot_jpeg=post.jpeg_bytes if post else None,
                     viewport_summary=summary,
                 )
-            webbrowser.open(url)
-            time.sleep(0.9)
+            _hwnd, fg_title, fg_proc, _ = self._fg_fn()
+            focused_hwnd = focus_window_reliable("chrome")
+            if not focused_hwnd:
+                open_desktop_app("chrome")
+                time.sleep(0.85)
+                focus_window_reliable("chrome")
+            elif "new tab" not in fg_title.lower() and (
+                fg_proc.lower() not in _BROWSER_PROCESS_HINTS
+                or (
+                    act == "open_url"
+                    and "youtube" in url
+                    and "youtube" not in fg_title.lower()
+                )
+            ):
+                # Open cleanly inside the existing Chrome window without clobbering current tab.
+                send_desktop_hotkey("ctrl+t")
+                time.sleep(0.15)
+            time.sleep(0.10)
+            send_desktop_hotkey("ctrl+l")
+            time.sleep(0.08)
+            send_unicode_text(url, press_enter=True)
+            time.sleep(0.85)
             post = self._capture_fn()
+            summary = self.describe_viewport_and_apps()
+            host = urllib.parse.urlparse(url).netloc or url
             return HarnessToolOutcome(
-                text=f"Opened {url}.",
+                text=f"Opened {host} in Chrome.\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
-                viewport_summary=self.describe_viewport_and_apps(),
+                viewport_summary=summary,
             )
 
         if use_pw and self._mcp is not None:
@@ -983,13 +1155,15 @@ class AstraHarness:
         if act == "list_open":
             return HarnessToolOutcome(text=self.describe_viewport_and_apps())
         if act == "open":
-            if (
-                target.lower() in {"chrome", "browser", "google chrome"}
-                and self._mcp
-                and self._mcp.playwright_enabled
-            ):
-                return self._handle_browser_action("open_url", "https://www.google.com")
-            res = open_desktop_app(target or "notepad")
+            if target.lower() in {"chrome", "browser", "google chrome"}:
+                if focus_window_reliable("chrome"):
+                    res = "Focused your open Chrome window."
+                elif self._mcp and self._mcp.playwright_enabled:
+                    return self._handle_browser_action("open_url", "https://www.google.com")
+                else:
+                    res = open_desktop_app("chrome")
+            else:
+                res = open_desktop_app(target or "notepad")
         elif act == "switch":
             hwnd = focus_window_reliable(target) if target else 0
             res = (

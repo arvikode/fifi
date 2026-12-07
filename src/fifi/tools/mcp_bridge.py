@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import difflib
 import json
 import os
 import re
 import shutil
 import sys
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -90,48 +93,546 @@ def resolve_playwright_mcp_command(explicit: str | None = None) -> list[str] | N
     return None
 
 
+def _normalize_aria_node_line(line: str) -> str:
+    """Unwrap Playwright single-quoted ARIA node strings (`- 'link "..." [ref=e1]':`)."""
+    stripped = line.lstrip(" ")
+    indent = line[: len(line) - len(stripped)]
+    if stripped.startswith("- '"):
+        body = stripped[3:]
+        if body.endswith("':"):
+            body = body[:-2] + ":"
+        elif body.endswith("'"):
+            body = body[:-1]
+        return f"{indent}- {body}"
+    return line
+
+
+def _aria_node_body_text(line: str) -> str:
+    norm = _normalize_aria_node_line(line).lstrip(" ").removeprefix("- ").strip()
+    if norm.startswith("'"):
+        norm = norm[1:]
+    return norm
+
+
+_DURATION_TAIL_RE = re.compile(
+    r"\s+\d+\s+(?:hours?|minutes?|seconds?)(?:,\s*\d+\s+(?:minutes?|seconds?))*\s*$",
+    re.IGNORECASE,
+)
+_NOISE_ARIA_LABELS: tuple[str, ...] = (
+    "more actions",
+    "collaboration channels",
+    "skip navigation",
+    "keyboard shortcuts",
+    "verified",
+    "tooltip",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PlaywrightPageItem:
+    """Structured interactive item extracted from a Playwright ARIA snapshot."""
+
+    ref: str
+    title: str
+    role: str
+    href: str = ""
+    section: Literal["content", "shorts", "chrome", "ad"] = "content"
+
+
+def _is_aria_chrome_line(norm_body: str, in_chrome_region: bool) -> bool:
+    low = norm_body.lower()
+    if in_chrome_region:
+        return True
+    return low.startswith("tab ")
+
+
+def _extract_quoted_or_label(norm_body: str) -> str:
+    quoted = [str(q).strip() for q in _QUOTED_NAME_RE.findall(norm_body) if str(q).strip()]
+    if quoted:
+        return quoted[0]
+    cleaned = re.sub(r"\[[^\]]+\]", "", norm_body)
+    cleaned = re.sub(
+        r"^(?:link|button|heading|textbox|searchbox|combobox|tab|menuitem|"
+        r"checkbox|radio|option|slider|switch)\b",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return str(cleaned.strip(" :'\""))
+
+
+def _clean_item_title(raw_title: str) -> str:
+    trimmed = " ".join(raw_title.split()).strip()
+    without_dur = _DURATION_TAIL_RE.sub("", trimmed).strip()
+    return without_dur if len(without_dur) >= 3 else trimmed
+
+
+def parse_playwright_snapshot(
+    raw_or_yaml: str, *, snapshot_dir: Path | None = None
+) -> tuple[str, str, list[PlaywrightPageItem]]:
+    """Extract (url, title, ordered interactive items) cleanly from Playwright MCP output."""
+    url_m = re.search(r"^\s*-\s*Page URL:\s*(.+)$", raw_or_yaml, re.MULTILINE)
+    title_m = re.search(r"^\s*-\s*Page Title:\s*(.+)$", raw_or_yaml, re.MULTILINE)
+    page_url = url_m.group(1).strip() if url_m else ""
+    page_title = title_m.group(1).strip() if title_m else ""
+
+    extracted = _extract_playwright_yaml(raw_or_yaml, snapshot_dir=snapshot_dir)
+    aria_roots = ("- generic", "- banner", "- main", "- heading", "- link", "- button")
+    if extracted is not None:
+        yaml_text = extracted[0]
+    elif "[ref=" in raw_or_yaml or any(
+        ln.lstrip().startswith(aria_roots)
+        for ln in raw_or_yaml.splitlines()[:25]
+    ):
+        yaml_text = raw_or_yaml
+    else:
+        return page_url, page_title, []
+
+    raw_lines = [ln.rstrip() for ln in yaml_text.splitlines() if ln.strip()]
+    stack: list[tuple[int, str]] = []
+    shorts_container_indent: int | None = None
+    ad_container_indent: int | None = None
+    tablist_container_indent: int | None = None
+    items: list[PlaywrightPageItem] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for idx, raw_ln in enumerate(raw_lines):
+        norm_ln = _normalize_aria_node_line(raw_ln)
+        indent = len(norm_ln) - len(norm_ln.lstrip(" "))
+        body = _aria_node_body_text(norm_ln)
+        low = body.lower()
+
+        while stack and stack[-1][0] >= indent:
+            popped_indent, _ = stack.pop()
+            if shorts_container_indent is not None and popped_indent <= shorts_container_indent:
+                shorts_container_indent = None
+            if ad_container_indent is not None and popped_indent <= ad_container_indent:
+                ad_container_indent = None
+            if tablist_container_indent is not None and popped_indent <= tablist_container_indent:
+                tablist_container_indent = None
+
+        if low.startswith("tablist"):
+            tablist_container_indent = stack[-1][0] if stack else max(-1, indent - 2)
+        if low.startswith('heading "shorts"'):
+            shorts_container_indent = stack[-1][0] if stack else max(-1, indent - 2)
+        elif (
+            low.startswith("heading ")
+            and "shorts" not in low
+            and shorts_container_indent is not None
+            and indent <= shorts_container_indent + 2
+        ):
+            shorts_container_indent = None
+        if ": sponsored" in low or low.startswith(('link "ad:', "'link \"ad:")):
+            # Climb 2 generic levels inside ad container so sibling buttons/links are marked 'ad'.
+            ad_container_indent = stack[-2][0] if len(stack) >= 2 else (
+                stack[-1][0] if stack else max(-1, indent - 2)
+            )
+            if items:
+                # Retroactively mark any leading ad sibling button in the same card block.
+                for rev_idx in range(len(items) - 1, -1, -1):
+                    prev_it = items[rev_idx]
+                    if prev_it.role in {"Button", "Link"} and prev_it.section == "content":
+                        items[rev_idx] = PlaywrightPageItem(
+                            ref=prev_it.ref,
+                            title=prev_it.title,
+                            role=prev_it.role,
+                            href=prev_it.href,
+                            section="ad",
+                        )
+                    else:
+                        break
+
+        stack.append((indent, low))
+
+        ref_m = _REF_LINE_RE.search(norm_ln)
+        if not ref_m or "/url:" in low or "[aria-hidden]" in low:
+            continue
+
+        matched_role: str | None = None
+        for role in _INTERACTIVE_ARIA_ROLES:
+            if low.startswith(role + " ") or low.startswith(role + ":") or low == role:
+                matched_role = role
+                break
+        if matched_role is None or matched_role == "heading":
+            continue
+
+        raw_label = _extract_quoted_or_label(body)
+        low_label = raw_label.lower()
+        if not raw_label or any(noise in low_label for noise in _NOISE_ARIA_LABELS):
+            continue
+        if matched_role == "button" and low_label.startswith("go to channel "):
+            continue
+
+        href = ""
+        for look_idx in range(idx + 1, min(idx + 4, len(raw_lines))):
+            nxt = raw_lines[look_idx]
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_indent <= indent:
+                break
+            nxt_clean = nxt.strip()
+            if nxt_clean.startswith("- /url:"):
+                href = nxt_clean.removeprefix("- /url:").strip()
+                break
+
+        ancestors = [anc for _, anc in stack[:-1]]
+        in_chrome = (
+            tablist_container_indent is not None
+            or any(
+                anc.startswith(("banner", "navigation", "contentinfo", "tablist"))
+                for anc in ancestors
+            )
+        )
+        in_heading = any(anc.startswith(("heading ", "heading:")) for anc in ancestors)
+        is_ad = (
+            ad_container_indent is not None
+            or low_label.startswith("ad:")
+            or "sponsored" in low_label
+            or (": sponsored" in low)
+        )
+        if is_ad:
+            section: Literal["content", "shorts", "chrome", "ad"] = "ad"
+        elif in_chrome:
+            section = "chrome"
+        elif "/shorts/" in href.lower() or shorts_container_indent is not None:
+            section = "shorts"
+        else:
+            section = "content"
+
+        if "/watch" in href.lower():
+            item_role = "Video"
+        elif "/shorts/" in href.lower() or section == "shorts":
+            item_role = "Short"
+        elif matched_role == "link" and in_heading:
+            item_role = "HeadingLink"
+        elif matched_role == "link":
+            item_role = "Link"
+        elif matched_role == "button":
+            item_role = "Button"
+        else:
+            item_role = matched_role.title()
+
+        clean_title = _clean_item_title(raw_label)
+        dedupe_key = (ref_m.group(1), href or clean_title.lower())
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        items.append(
+            PlaywrightPageItem(
+                ref=ref_m.group(1),
+                title=clean_title,
+                role=item_role,
+                href=href,
+                section=section,
+            )
+        )
+
+    return page_url, page_title, items
+
+
+def _phonetic_fuzzy_norm(text: str) -> str:
+    """Fold repeated vowels and common Whisper consonant/vowel confusions gently."""
+    compact = "".join(re.findall(r"[a-z0-9]+", text.lower()))
+    compact = re.sub(r"([aeiou])\1+", r"\1", compact)
+    compact = compact.replace("oo", "u").replace("ou", "u").replace("v", "w").replace("q", "k")
+    return re.sub(r"(.)\1+", r"\1", compact)
+
+
+_QUERY_NOISE_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "featuring",
+        "starring",
+        "having",
+        "with",
+        "about",
+        "called",
+        "named",
+        "titled",
+        "song",
+        "video",
+        "track",
+    }
+)
+
+
+def _score_title_match(query: str, title: str) -> float:
+    q_clean = " ".join(re.findall(r"[a-z0-9]+", query.lower()))
+    t_clean = " ".join(re.findall(r"[a-z0-9]+", title.lower()))
+    if not q_clean or not t_clean:
+        return 0.0
+    if q_clean == t_clean:
+        return 1.0
+    if q_clean in t_clean:
+        return 0.94 if len(q_clean) >= 4 else 0.80
+
+    raw_q_words = q_clean.split()
+    core_q_words = [w for w in raw_q_words if w not in _QUERY_NOISE_WORDS]
+    q_words = core_q_words or raw_q_words
+    q_core = " ".join(q_words)
+    if len(q_core) >= 4 and q_core in t_clean:
+        return 0.92
+
+    t_words = t_clean.split()
+    # Token overlap + fuzzy per-word similarity handles Whisper spellings cleanly.
+    tok_scores: list[float] = []
+    for qw in q_words:
+        q_ph = _phonetic_fuzzy_norm(qw)
+        best_w = 0.0
+        for tw in t_words:
+            if qw == tw:
+                best_w = 1.0
+                break
+            if len(qw) >= 3 and len(tw) >= 3 and (qw in tw or tw in qw):
+                best_w = max(best_w, 0.86)
+            else:
+                r1 = difflib.SequenceMatcher(None, qw, tw).ratio()
+                r2 = difflib.SequenceMatcher(None, q_ph, _phonetic_fuzzy_norm(tw)).ratio()
+                best_w = max(best_w, r1, r2)
+        tok_scores.append(best_w)
+    avg_tok = sum(tok_scores) / max(1, len(tok_scores))
+
+    # Windowed compact similarity catches split/merged spoken names ("Alakalua" vs "Alaakaa Loova").
+    q_comp = _phonetic_fuzzy_norm(q_core)
+    best_win = 0.0
+    for start in range(len(t_words)):
+        for span in range(1, min(4, len(t_words) - start) + 1):
+            sub_comp = _phonetic_fuzzy_norm("".join(t_words[start : start + span]))
+            if sub_comp:
+                best_win = max(
+                    best_win,
+                    difflib.SequenceMatcher(None, q_comp, sub_comp).ratio(),
+                )
+    return max(avg_tok * 0.92, best_win)
+
+
+def match_playwright_page_item(
+    items: list[PlaywrightPageItem],
+    *,
+    query: str = "",
+    ordinal: int | None = None,
+    prefer_media: bool = True,
+) -> PlaywrightPageItem | None:
+    """Match an extracted Playwright page item by fuzzy title and/or 1-based ordinal."""
+    if not items:
+        return None
+    low_q = query.strip().lower()
+    wants_shorts = any(w in low_q for w in ("short", "shorts", "reel", "reels"))
+
+    # Separate true playable videos / heading links from channel/profile links & ads.
+    videos_and_headings = [
+        it
+        for it in items
+        if it.section == "content"
+        and it.role in {"Video", "HeadingLink"}
+        and not it.href.startswith("/@")
+    ]
+    non_channel_links = [
+        it
+        for it in items
+        if it.section == "content"
+        and it.role == "Link"
+        and not it.href.startswith("/@")
+    ]
+    primary = videos_and_headings or non_channel_links or [
+        it for it in items if it.section == "content"
+    ]
+    shorts = [it for it in items if it.section == "shorts"]
+    if wants_shorts and shorts:
+        candidates = [*shorts, *primary]
+    elif primary:
+        candidates = [*primary, *shorts] if wants_shorts else primary
+    else:
+        candidates = shorts or [it for it in items if it.section != "ad"]
+
+    if not low_q:
+        if ordinal is not None and 1 <= ordinal <= len(candidates):
+            return candidates[ordinal - 1]
+        return candidates[0] if candidates else None
+
+    search_pool = list(candidates)
+    for it in non_channel_links:
+        if it not in search_pool:
+            search_pool.append(it)
+    if not prefer_media or any(
+        w in low_q for w in ("sign in", "search", "settings", "home", "guide", "back", "next")
+    ):
+        for it in items:
+            if it not in search_pool and it.section != "ad":
+                search_pool.append(it)
+
+    scored: list[tuple[float, PlaywrightPageItem]] = []
+    for idx, it in enumerate(search_pool):
+        sc = _score_title_match(low_q, it.title)
+        if ordinal is not None and idx == ordinal - 1:
+            sc += 0.04
+        scored.append((sc, it))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    if scored and scored[0][0] >= 0.56:
+        return scored[0][1]
+    return None
+
+
 def _prune_aria_yaml_lines(
     yaml_text: str, *, max_lines: int = 55, max_chars: int = 1350
 ) -> str:
-    """Keep concise interactive ARIA refs `[ref=...]` and headings inside 4K token budgets."""
-    lines = [ln.rstrip() for ln in yaml_text.splitlines() if ln.strip()]
+    """Prioritize main page content & key controls within 4K token budgets."""
+    raw_lines = [ln.rstrip() for ln in yaml_text.splitlines() if ln.strip()]
     selected: list[str] = []
     seen: set[str] = set()
 
+    def _compact_indent(line: str) -> str:
+        norm = _normalize_aria_node_line(line)
+        stripped = norm.lstrip(" ")
+        has_indent = len(norm) > len(stripped)
+        return ("  " + stripped) if has_indent else stripped
+
     def _add(line: str) -> bool:
-        if line in seen:
+        comp = _compact_indent(line)
+        if comp in seen:
             return True
-        if "/url:" in line and len(line) > 95:
-            line = line[:92] + "..."
-        elif len(line) > 130:
-            line = line[:127] + "..."
-        next_len = sum(len(x) + 1 for x in selected) + len(line)
+        if "/url:" in comp and len(comp) > 95:
+            comp = comp[:92] + "..."
+        elif len(comp) > 130:
+            ref_m = _REF_LINE_RE.search(comp)
+            if ref_m:
+                ref_body = ref_m.group(0)[1:-1]
+                ref_tag = f'" [{ref_body}]' if '"' in comp else f" [{ref_body}]"
+                budget = max(32, 130 - len(ref_tag) - 3)
+                comp = comp[:budget].rstrip(' ":') + "..." + ref_tag
+            else:
+                comp = comp[:127] + "..."
+        next_len = sum(len(x) + 1 for x in selected) + len(comp)
         if selected and (len(selected) >= max_lines or next_len > max_chars):
             return False
-        seen.add(line)
-        selected.append(line)
+        seen.add(comp)
+        selected.append(comp)
         return True
 
-    # Pass 1: interactive controls & headings with refs first.
-    for ln in lines:
-        low = ln.lstrip("- ").lower()
+    primary_content: list[str] = []
+    heading_links: list[str] = []
+    shorts_content: list[str] = []
+    essential_chrome: list[str] = []
+    secondary_controls: list[str] = []
+    informative_other: list[str] = []
+
+    stack: list[tuple[int, str]] = []
+    tablist_root: int | None = None
+    ad_root: int | None = None
+    for idx, ln in enumerate(raw_lines):
+        norm_ln = _normalize_aria_node_line(ln)
+        indent = len(norm_ln) - len(norm_ln.lstrip(" "))
+        body = _aria_node_body_text(norm_ln)
+        low = body.lower()
+        while stack and stack[-1][0] >= indent:
+            popped_ind, _ = stack.pop()
+            if tablist_root is not None and popped_ind <= tablist_root:
+                tablist_root = None
+            if ad_root is not None and popped_ind <= ad_root:
+                ad_root = None
+        if low.startswith("tablist"):
+            tablist_root = stack[-1][0] if stack else max(-1, indent - 2)
+        if ": sponsored" in low or low.startswith('link "ad:'):
+            ad_root = (
+                stack[-2][0]
+                if len(stack) >= 2
+                else (stack[-1][0] if stack else max(-1, indent - 2))
+            )
+        stack.append((indent, low))
+
+        if "[ref=" not in norm_ln or "/url:" in low or "[aria-hidden]" in low:
+            continue
+
         is_interactive = any(
             low.startswith(role + " ") or low.startswith(role + ":")
             for role in _INTERACTIVE_ARIA_ROLES
         )
-        if is_interactive and "[ref=" in ln and not _add(ln):
-            break
+        if not is_interactive:
+            if not low.startswith("generic "):
+                informative_other.append(norm_ln)
+            continue
 
-    # Pass 2: short informative text/other refs if budget remains.
+        has_label = bool(_QUOTED_NAME_RE.search(body)) or bool(
+            re.sub(
+                r"^(?:link|button|heading|textbox|searchbox|combobox|tab|menuitem|"
+                r"checkbox|radio|option|slider|switch)\b|\[[^\]]+\]|:",
+                "",
+                body,
+                flags=re.IGNORECASE,
+            ).strip()
+        )
+        # Skip empty heading wrappers (- heading [level=3] [ref=e256]:) and unlabelled ad buttons.
+        if not has_label:
+            continue
+
+        label_low = _extract_quoted_or_label(body).lower()
+        if (
+            any(noise in label_low for noise in _NOISE_ARIA_LABELS)
+            or label_low.startswith("go to channel ")
+            or ad_root is not None
+        ):
+            secondary_controls.append(norm_ln)
+            continue
+
+        ancestors = [anc for _, anc in stack[:-1]]
+        in_chrome = _is_aria_chrome_line(
+            body,
+            tablist_root is not None
+            or any(
+                anc.startswith(("banner", "navigation", "contentinfo", "tablist"))
+                for anc in ancestors
+            ),
+        )
+        in_heading = any(anc.startswith(("heading ", "heading:")) for anc in ancestors)
+        nxt_url = ""
+        if idx + 1 < len(raw_lines):
+            nxt_s = raw_lines[idx + 1].strip()
+            if nxt_s.startswith("- /url:"):
+                nxt_url = nxt_s.removeprefix("- /url:").strip().lower()
+
+        if in_chrome:
+            if (
+                len(essential_chrome) < 5
+                or "[selected]" in low
+                or low.startswith(("combobox ", "searchbox "))
+            ):
+                essential_chrome.append(norm_ln)
+            else:
+                secondary_controls.append(norm_ln)
+        elif "/shorts/" in nxt_url or low.startswith('heading "shorts"'):
+            shorts_content.append(norm_ln)
+        elif (
+            in_heading
+            or "/watch" in nxt_url
+            or low.startswith(("heading ", "textbox ", "searchbox ", "combobox "))
+        ):
+            heading_links.append(norm_ln)
+        elif "/@" in nxt_url:
+            # Put channel profile links after primary video titles/articles.
+            secondary_controls.append(norm_ln)
+        else:
+            primary_content.append(norm_ln)
+
+    # Pass 1: Headings/video cards & inputs first, then other main content links, then search bar.
+    for ln in (*heading_links, *primary_content):
+        if not _add(ln):
+            break
+    # Pass 2: Essential search/header controls & top tabs.
     if len(selected) < max_lines:
-        for ln in lines:
-            if "[ref=" in ln and "- generic " not in ln.lower() and not _add(ln):
+        for ln in essential_chrome:
+            if not _add(ln):
+                break
+    # Pass 3: Shorts shelf, secondary tabs/chrome & informative non-generic elements.
+    if len(selected) < max_lines:
+        for ln in (*shorts_content, *secondary_controls, *informative_other):
+            if not _add(ln):
                 break
 
     if not selected:
-        selected = [ln[:130] for ln in lines[: min(25, max_lines)]]
+        selected = [_compact_indent(ln)[:130] for ln in raw_lines[: min(25, max_lines)]]
 
-    omitted = max(0, len(lines) - len(selected))
+    omitted = max(0, len(raw_lines) - len(selected))
     out = "\n".join(selected)
     if omitted > 0:
         out += f"\n... ({omitted} more lines omitted; use browser_find to search text)"
@@ -191,18 +692,19 @@ def match_aria_ref_for_target(yaml_text: str, target_query: str) -> str | None:
     best_ref: str | None = None
     best_score = -1
     for line in yaml_text.splitlines():
-        ref_m = _REF_LINE_RE.search(line)
+        norm_line = _normalize_aria_node_line(line)
+        ref_m = _REF_LINE_RE.search(norm_line)
         if not ref_m:
             continue
-        low_line = line.lower()
+        low_line = norm_line.lower()
         if "/url:" in low_line:
             continue
-        stripped = low_line.lstrip("- ")
+        stripped = _aria_node_body_text(norm_line).lower()
         is_interactive = any(
             stripped.startswith(role + " ") or stripped.startswith(role + ":")
             for role in _INTERACTIVE_ARIA_ROLES
         )
-        quoted = [q.lower().strip() for q in _QUOTED_NAME_RE.findall(line)]
+        quoted = [q.lower().strip() for q in _QUOTED_NAME_RE.findall(norm_line)]
         score = 0
         if any(q == query for q in quoted):
             score = 100 if is_interactive else 80
@@ -213,6 +715,33 @@ def match_aria_ref_for_target(yaml_text: str, target_query: str) -> str | None:
         if score > best_score:
             best_score = score
             best_ref = ref_m.group(1)
+    if best_ref is not None and best_score >= 50:
+        return best_ref
+    _u, _t, items = parse_playwright_snapshot(yaml_text)
+    matched = match_playwright_page_item(items, query=query, prefer_media=False)
+    if matched is not None:
+        return matched.ref
+    if re.search(
+        r"\b(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|"
+        r"seventh|7th|eighth|8th|ninth|9th|tenth|10th)\b",
+        query,
+    ):
+        ord_map = {
+            "first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3,
+            "fourth": 4, "4th": 4, "fifth": 5, "5th": 5, "sixth": 6, "6th": 6,
+            "seventh": 7, "7th": 7, "eighth": 8, "8th": 8, "ninth": 9, "9th": 9,
+            "tenth": 10, "10th": 10,
+        }
+        ord_val = next(
+            (ord_map[w] for w in re.findall(r"[a-z0-9]+", query.lower()) if w in ord_map),
+            None,
+        )
+        if ord_val is not None:
+            ord_item = match_playwright_page_item(
+                items, query="", ordinal=ord_val, prefer_media=True
+            )
+            if ord_item is not None:
+                return ord_item.ref
     return best_ref
 
 
@@ -585,6 +1114,30 @@ class _ServerSpec:
     params: StdioServerParameters
 
 
+def _playwright_snapshot_needs_settle(raw_text: str, yaml_text: str) -> bool:
+    """Return True when a freshly navigated SPA returned only a top banner shell."""
+    low = f"{raw_text}\n{yaml_text}".lower()
+    if any(
+        k in low
+        for k in (
+            "/sorry/",
+            "i'm not a robot",
+            "recaptcha",
+            "hcaptcha",
+            "cf-turnstile",
+            "verify you are human",
+        )
+    ):
+        return False
+    if not yaml_text.strip():
+        return "about:blank" not in low
+    non_empty = [ln for ln in yaml_text.splitlines() if ln.strip()]
+    if len(non_empty) < 16:
+        return True
+    _u, _t, items = parse_playwright_snapshot(yaml_text)
+    return not any(it.section in {"content", "shorts"} for it in items)
+
+
 class _MCPServerRunner:
     """Single-task owner for an MCP stdio session so anyio cancel scopes never cross tasks."""
 
@@ -594,10 +1147,12 @@ class _MCPServerRunner:
         *,
         snapshot_dir: Path | None,
         max_chars: int,
+        on_playwright_snapshot: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._spec = spec
         self._snapshot_dir = snapshot_dir
         self._max_chars = max_chars
+        self._on_playwright_snapshot = on_playwright_snapshot
         self._req_queue: asyncio.Queue[tuple[str, Any, concurrent.futures.Future[Any]] | None] = (
             asyncio.Queue()
         )
@@ -624,11 +1179,15 @@ class _MCPServerRunner:
                     )
                     desc_lines = (tool.description or "").strip().splitlines()
                     first_desc = desc_lines[0][:140] if desc_lines else "MCP tool."
+                    raw_schema = (
+                        getattr(tool, "inputSchema", None)
+                        or getattr(tool, "input_schema", None)
+                    )
                     self.live_schemas[pub_name] = ToolDefinition(
                         name=pub_name,
                         description=first_desc,
                         parameters=_compact_tool_schema(
-                            dict(tool.input_schema) if tool.input_schema else None
+                            dict(raw_schema) if isinstance(raw_schema, dict) else None
                         ),
                     )
                 while True:
@@ -667,6 +1226,47 @@ class _MCPServerRunner:
                                 if matched_ref is not None:
                                     call_args["target"] = matched_ref
                             res = await session.call_tool(raw_name, call_args)
+                            if (
+                                self._spec.name == "playwright"
+                                and raw_name == "browser_navigate"
+                                and not res.is_error
+                            ):
+                                nav_raw = _extract_result_text(res)
+                                nav_yaml_ext = _extract_playwright_yaml(
+                                    nav_raw, snapshot_dir=self._snapshot_dir
+                                )
+                                nav_yaml = nav_yaml_ext[0] if nav_yaml_ext is not None else ""
+                                if _playwright_snapshot_needs_settle(nav_raw, nav_yaml):
+                                    await asyncio.sleep(0.85)
+                                    settle_res = await session.call_tool("browser_snapshot", {})
+                                    if not settle_res.is_error:
+                                        settle_raw = _extract_result_text(settle_res)
+                                        settle_ext = _extract_playwright_yaml(
+                                            settle_raw, snapshot_dir=self._snapshot_dir
+                                        )
+                                        settle_yaml = (
+                                            settle_ext[0] if settle_ext is not None else ""
+                                        )
+                                        if len(settle_yaml) > len(nav_yaml):
+                                            res = settle_res
+                                            nav_raw = settle_raw
+                                            nav_yaml = settle_yaml
+                                if self._on_playwright_snapshot is not None:
+                                    self._on_playwright_snapshot(raw_name, nav_raw, nav_yaml)
+                            elif (
+                                self._spec.name == "playwright"
+                                and not res.is_error
+                                and self._on_playwright_snapshot is not None
+                            ):
+                                pw_raw = _extract_result_text(res)
+                                pw_yaml_ext = _extract_playwright_yaml(
+                                    pw_raw, snapshot_dir=self._snapshot_dir
+                                )
+                                self._on_playwright_snapshot(
+                                    raw_name,
+                                    pw_raw,
+                                    pw_yaml_ext[0] if pw_yaml_ext is not None else "",
+                                )
                             txt = normalize_mcp_result(
                                 self._spec.name,
                                 raw_name,
@@ -810,6 +1410,24 @@ class MCPToolBridge:
         self._runners: dict[Literal["playwright", "windows"], _MCPServerRunner] = {}
         self._closed = False
         self._browser_window_adjusted = False
+        self._pw_state_lock = threading.Lock()
+        self._pw_active = False
+        self._pw_url = ""
+        self._pw_title = ""
+        self._pw_tabs: list[str] = []
+        self._pw_items: list[PlaywrightPageItem] = []
+        self._pw_raw_snapshot = ""
+        self._pw_updated_at = 0.0
+        self._pw_refreshing = False
+
+    @property
+    def snapshot_dir(self) -> Path:
+        return self._snapshot_dir
+
+    @property
+    def playwright_active(self) -> bool:
+        with self._pw_state_lock:
+            return self._pw_active
 
     @property
     def search_engine(self) -> str:
@@ -983,6 +1601,9 @@ class MCPToolBridge:
                 spec,
                 snapshot_dir=self._snapshot_dir if server == "playwright" else None,
                 max_chars=self._config.snapshot_max_chars,
+                on_playwright_snapshot=(
+                    self._on_playwright_snapshot_raw if server == "playwright" else None
+                ),
             )
             self._runners[server] = runner
             return runner
@@ -1141,12 +1762,187 @@ class MCPToolBridge:
                     else "maximize"
                 )
                 control_desktop_window(target_browser, wmode)
+        if server == "playwright" and raw_name == "browser_close":
+            with self._pw_state_lock:
+                self._pw_active = False
+                self._pw_url = ""
+                self._pw_title = ""
+                self._pw_tabs = []
+                self._pw_items = []
+                self._pw_raw_snapshot = ""
+                self._pw_updated_at = 0.0
         return result_text
+
+    def _on_playwright_snapshot_raw(
+        self, tool_name: str, raw_text: str, full_yaml: str
+    ) -> None:
+        self.update_playwright_snapshot(tool_name, raw_text, yaml_body=full_yaml)
+
+    def update_playwright_snapshot(
+        self, tool_name: str, raw_text: str, *, yaml_body: str = ""
+    ) -> None:
+        """Keep cached Playwright URL, title, tabs, and parsed page items synchronized."""
+        if tool_name == "browser_close":
+            with self._pw_state_lock:
+                self._pw_active = False
+                self._pw_url = ""
+                self._pw_title = ""
+                self._pw_tabs = []
+                self._pw_items = []
+                self._pw_raw_snapshot = ""
+                self._pw_updated_at = 0.0
+            return
+
+        source_for_parse = raw_text
+        if yaml_body.strip():
+            # Pair header lines from raw_text with the unpruned YAML body.
+            hdrs = "\n".join(
+                ln
+                for ln in raw_text.splitlines()
+                if ln.lstrip().startswith(("- Page URL:", "- Page Title:"))
+            )
+            source_for_parse = f"{hdrs}\n```yaml\n{yaml_body}\n```" if hdrs else yaml_body
+
+        parsed_url, parsed_title, parsed_items = parse_playwright_snapshot(
+            source_for_parse, snapshot_dir=self._snapshot_dir
+        )
+        tabs_found: list[str] = []
+        if tool_name == "browser_tabs" or "Open tabs" in raw_text:
+            for ln in raw_text.splitlines():
+                tm = re.match(r"^\s*(?:[-*]\s*)?\d+\s*:\s*(.+)$", ln)
+                if tm:
+                    tab_lbl = re.sub(r"\(current\)", "", tm.group(1), flags=re.IGNORECASE)
+                    tab_lbl = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", tab_lbl).strip(" []")
+                    if tab_lbl:
+                        tabs_found.append(tab_lbl[:64])
+
+        with self._pw_state_lock:
+            same_url = bool(parsed_url and self._pw_url and parsed_url == self._pw_url)
+            self._pw_active = True
+            self._pw_updated_at = time.monotonic()
+            if parsed_url:
+                self._pw_url = parsed_url
+            if parsed_title:
+                self._pw_title = parsed_title
+            if tabs_found:
+                self._pw_tabs = tabs_found
+            # Keep richer full-YAML parsed items if a follow-up call only echoed truncated output.
+            keep_existing = bool(
+                not yaml_body.strip()
+                and same_url
+                and len(self._pw_items) > len(parsed_items)
+            )
+            if not keep_existing and (parsed_items or yaml_body.strip()):
+                self._pw_items = parsed_items
+                self._pw_raw_snapshot = yaml_body or source_for_parse
+
+    def cached_playwright_items(
+        self,
+    ) -> tuple[str, str, list[PlaywrightPageItem], float]:
+        with self._pw_state_lock:
+            return self._pw_url, self._pw_title, list(self._pw_items), self._pw_updated_at
+
+    def refresh_browser_context(self, *, force: bool = True) -> dict[str, Any]:
+        """Refresh live Playwright ARIA page metadata synchronously or from cache."""
+        with self._pw_state_lock:
+            active = self._pw_active
+            age = time.monotonic() - self._pw_updated_at if self._pw_updated_at else 999.0
+        if not active and not force:
+            return {}
+        if force or age >= 2.0:
+            res = self.call_tool("browser_snapshot", {})
+            if not res.startswith("MCP tool error:"):
+                # call_tool with a monkeypatched stub may bypass _MCPServerRunner callback.
+                _, _, _, updated_at = self.cached_playwright_items()
+                if time.monotonic() - updated_at > 1.0 or not self._pw_items:
+                    self.update_playwright_snapshot("browser_snapshot", res)
+        return self._format_browser_context_dict()
+
+    def _format_browser_context_dict(self) -> dict[str, Any]:
+        with self._pw_state_lock:
+            if not self._pw_active and not self._pw_items and not self._pw_url:
+                return {}
+            url = self._pw_url
+            title = self._pw_title
+            tabs = list(self._pw_tabs)
+            items = list(self._pw_items)
+
+        videos = [
+            it
+            for it in items
+            if it.section == "content"
+            and it.role in {"Video", "HeadingLink"}
+            and not it.href.startswith("/@")
+        ]
+        other_content = [
+            it
+            for it in items
+            if it.section == "content"
+            and it.role not in {"Video", "HeadingLink"}
+            and not it.href.startswith("/@")
+        ]
+        ranked = videos + other_content + [
+            it for it in items if it.section == "shorts"
+        ]
+        if not ranked:
+            ranked = [it for it in items if it.section != "ad"]
+        els = [
+            {
+                "name": it.title[:90],
+                "role": it.role,
+                "href": it.href,
+                "x": 0,
+                "y": 0,
+            }
+            for it in ranked[:32]
+        ]
+        snip_titles = "; ".join(it.title[:48] for it in ranked[:5])
+        snippet = f"{title} — {snip_titles}".strip(" —") if snip_titles else title
+        return {
+            "url": url,
+            "title": title,
+            "tabs": tabs,
+            "snippet": snippet,
+            "elements": els,
+        }
+
+    def capture_browser_context(self) -> dict[str, Any]:
+        """Non-blocking live Chrome context reader wired into ScreenAwarenessEngine."""
+        with self._pw_state_lock:
+            active = self._pw_active
+            updated_at = self._pw_updated_at
+            refreshing = self._pw_refreshing
+        if not active:
+            return {}
+
+        has_live_runner = self._runners.get("playwright") is not None
+        age = (time.monotonic() - updated_at) if updated_at else 999.0
+        if has_live_runner and age >= 6.0 and not refreshing and not self._closed:
+            def _bg_refresh() -> None:
+                try:
+                    self.refresh_browser_context(force=True)
+                except Exception:
+                    pass
+                finally:
+                    with self._pw_state_lock:
+                        self._pw_refreshing = False
+
+            with self._pw_state_lock:
+                if not self._pw_refreshing:
+                    self._pw_refreshing = True
+                    threading.Thread(
+                        target=_bg_refresh,
+                        name="fifi-pw-ctx-refresh",
+                        daemon=True,
+                    ).start()
+        return self._format_browser_context_dict()
 
     def close(self) -> None:
         """Terminate child MCP servers and background event loop cleanly."""
         self._closed = True
         self._browser_window_adjusted = False
+        with self._pw_state_lock:
+            self._pw_active = False
         with self._lock:
             runners = list(self._runners.values())
             self._runners.clear()

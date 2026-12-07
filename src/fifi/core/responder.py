@@ -37,7 +37,11 @@ from fifi.tools.desktop_harness import (
     tokenize_calculator_steps,
     write_notepad_text,
 )
-from fifi.tools.mcp_bridge import MCPToolBridge
+from fifi.tools.mcp_bridge import (
+    MCPToolBridge,
+    match_playwright_page_item,
+    parse_playwright_snapshot,
+)
 from fifi.tools.screen import ScreenAwarenessEngine, parse_ordinal_word, read_hwnd_uia_elements
 from fifi.tools.web_research import web_research
 
@@ -136,8 +140,13 @@ _PLAY_RESULT_RE = re.compile(
     re.IGNORECASE,
 )
 _NAMED_PLAY_RE = re.compile(
-    r"^(?:click\s+)?(?:play|select|open|watch)\s+(?:the\s+)?(?:song|video|track|tile|one)"
-    r"(?:\s+(?:that has|that says|called|named|about|with|titled))?\s+(.+?)[.!?]*$|"
+    r"^(?:click\s+)?(?:play|select|open|watch)\s+(?:the\s+|that\s+)?"
+    r"(?:(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|"
+    r"seventh|7th|eighth|8th|ninth|9th|tenth|10th)\s+)?"
+    r"(?:(?:youtube|top|suggested|next)\s+)?"
+    r"(?:song|video|track|tile|card|clip|result|link|item|one)"
+    r"(?:\s+(?:that has|that says|saying|called|named|about|with|titled|from|by|"
+    r"featuring|starring|having))?\s+(.+?)[.!?]*$|"
     r"^(?:click\s+)?(?:play|watch)\s+(.+?)[.!?]*$",
     re.IGNORECASE,
 )
@@ -759,11 +768,16 @@ _UNVERIFIED_ACTION_CLAIM_RE = re.compile(
     r"press(?:ing|ed)?|typ(?:e|ing|ed)|enter(?:ing|ed)?|comput(?:e|ing|ed)?|"
     r"multipl(?:y|ying|ied)|calculat(?:e|ing|ed)|perform(?:ing|ed)?|execut(?:e|ing|ed)|"
     r"put(?:ting)?|scroll(?:ing|ed)?|dim(?:ming|med)?|check(?:ing|ed)?|"
-    r"start(?:ing|ed)?|verif(?:y|ying|ied))"
+    r"start(?:ing|ed)?|verif(?:y|ying|ied)|play(?:ing|ed)?|skip(?:ping|ped)?|"
+    r"switch(?:ing|ed)?|navigat(?:e|ing|ed)|search(?:ing|ed)?|select(?:ing|ed)?|"
+    r"watch(?:ing|ed)?|resum(?:e|ing|ed)|paus(?:e|ing|ed)|mut(?:e|ing|ed)|unmut(?:e|ing|ed))"
     r")|"
     r"(?:^|[.!?]\s+)(?:opening|opened|launching|launched|closing|closed|"
     r"clicking|clicked|pressing|pressed|typing|typed|entering|entered|"
-    r"calculating|calculated|scrolled|dimming|dimmed|checking|checked|started)\s+[a-z0-9]",
+    r"calculating|calculated|scrolled|dimming|dimmed|checking|checked|started|"
+    r"playing|played|skipping|skipped|switching|switched|navigating|navigated|"
+    r"searching|searched|selecting|selected|watching|watched|resuming|resumed|"
+    r"pausing|paused|muting|muted|unmuting|unmuted)\s+[a-z0-9]",
     re.IGNORECASE,
 )
 
@@ -1313,8 +1327,35 @@ class FifiResponder:
         """Collect fresh OS windows + browser page summary for verification."""
         if emit_progress:
             self._emit_progress("Looking at your screen now.")
+        use_pw_mcp = bool(
+            self._browser is None and self._mcp is not None and self._mcp.playwright_enabled
+        )
         snap = self._screen.refresh_now(force_uia=True) if self._screen is not None else None
+        bdata: dict[str, Any] = {}
+        if use_pw_mcp and self._mcp is not None and (
+            self._mcp.playwright_active or (snap is not None and snap.is_browser_foreground)
+        ):
+            with contextlib.suppress(Exception):
+                bdata = self._mcp.refresh_browser_context(force=True)
+            if self._screen is not None:
+                snap = self._screen.refresh_now(force_uia=False)
         summary = snap.compact_summary(max_elements=max_elements) if snap is not None else ""
+        if (not summary or "Active Browser Page:" not in summary) and bdata:
+            b_title = str(bdata.get("title") or "")
+            b_url = str(bdata.get("url") or "")
+            b_els = bdata.get("elements") or []
+            lines = [ln for ln in (summary,) if ln]
+            if b_title or b_url:
+                lines.append(f"Active Browser Page: {b_title} ({b_url})")
+            if isinstance(b_els, list) and b_els:
+                items = [
+                    f"[{i}] {el.get('role', 'Item')}: {str(el.get('name', ''))[:68]}"
+                    for i, el in enumerate(b_els[:max_elements], 1)
+                    if isinstance(el, dict) and el.get("name")
+                ]
+                if items:
+                    lines.append("Visible Screen Items:\n" + "\n".join(items))
+            summary = "\n".join(lines).strip()
         browser_open = bool(
             self._browser is not None and getattr(self._browser, "is_running", lambda: True)()
         )
@@ -1387,6 +1428,128 @@ class FifiResponder:
         ):
             return summary
         return raw or summary
+
+    def _mcp_play_or_click_target(
+        self,
+        target_desc: str,
+        *,
+        ordinal: int | None = None,
+        prefer_media: bool = True,
+        explicit_on_screen: bool = False,
+    ) -> tuple[bool, str]:
+        """Snapshot the active Playwright tab and click a matched visible item or ordinal."""
+        assert self._mcp is not None
+        snap_raw = self._mcp.call_tool("browser_snapshot", {})
+        blocker = self._detect_captcha_gate(snap_raw)
+        if blocker is not None:
+            return True, blocker
+        if "MCP tool error:" in snap_raw:
+            return False, self._format_browser_spoken_reply(
+                "Chrome isn't ready to inspect right now.", snap_raw
+            )
+
+        snap_dir = getattr(self._mcp, "snapshot_dir", None)
+        page_url, page_title, items = parse_playwright_snapshot(
+            snap_raw, snapshot_dir=snap_dir
+        )
+        if (
+            not items
+            and page_url
+            and "about:blank" not in page_url.lower()
+            and self._detect_captcha_gate(snap_raw) is None
+        ):
+            time.sleep(0.55)
+            retry_raw = self._mcp.call_tool("browser_snapshot", {})
+            blocker2 = self._detect_captcha_gate(retry_raw)
+            if blocker2 is not None:
+                return True, blocker2
+            if "MCP tool error:" not in retry_raw:
+                snap_raw = retry_raw
+                page_url, page_title, items = parse_playwright_snapshot(
+                    snap_raw, snapshot_dir=snap_dir
+                )
+
+        if hasattr(self._mcp, "update_playwright_snapshot"):
+            with contextlib.suppress(Exception):
+                self._mcp.update_playwright_snapshot("browser_snapshot", snap_raw)
+        if self._screen is not None:
+            with contextlib.suppress(Exception):
+                self._screen.refresh_now(force_uia=False)
+
+        chosen = match_playwright_page_item(
+            items,
+            query=target_desc,
+            ordinal=ordinal,
+            prefer_media=prefer_media,
+        )
+        if chosen is not None:
+            click_raw = self._mcp.call_tool("browser_click", {"target": chosen.ref})
+            click_blocker = self._detect_captcha_gate(click_raw)
+            if click_blocker is not None:
+                return True, click_blocker
+            if "MCP tool error:" in click_raw:
+                return False, self._format_browser_spoken_reply(
+                    f"I couldn't click {chosen.title[:48]}.", click_raw
+                )
+            if hasattr(self._mcp, "update_playwright_snapshot") and (
+                "- Page URL:" in click_raw or "[ref=" in click_raw
+            ):
+                with contextlib.suppress(Exception):
+                    self._mcp.update_playwright_snapshot("browser_click", click_raw)
+            spoken = chosen.title[:75].rstrip(" |-:,.") or chosen.title[:75].strip()
+            is_video = (
+                prefer_media
+                and (
+                    chosen.role in {"Video", "Short"}
+                    or "/watch" in chosen.href.lower()
+                    or "/shorts/" in chosen.href.lower()
+                )
+            )
+            return True, f"Playing {spoken}." if is_video else f"Clicked {spoken}."
+
+        # Explicit target/ordinal missing on page: fail honestly instead of guessing/lying.
+        content_items = [
+            it for it in items if it.section in {"content", "shorts"} and it.title
+        ]
+        label = target_desc or (f"item #{ordinal}" if ordinal is not None else "that item")
+        page_lbl = page_title[:40] if page_title else "this Chrome page"
+        if content_items:
+            visible = "; ".join(it.title[:42] for it in content_items[:3])
+            msg = (
+                f"I looked at {page_lbl} and couldn't find '{label}' — "
+                f"right now I see: {visible}."
+            )
+            return bool(explicit_on_screen or ordinal is not None), msg
+        if not items and ("about:blank" in page_url.lower() or not page_url):
+            return True, (
+                "No webpage is loaded in Fifi's Chrome tab yet — say which site or song "
+                "you want me to open."
+            )
+        return True, (
+            f"I checked {page_lbl}, but no selectable items are loaded on the screen yet."
+        )
+
+    @staticmethod
+    def _adapt_skills_ctx_for_mcp(skills_ctx: str) -> str:
+        """Keep built-in skill playbooks accurate to the active MCP tool surface."""
+        if not skills_ctx:
+            return skills_ctx
+        adapted = skills_ctx
+        adapted = re.sub(
+            r"\s*\(or\s+`browser_skip_ad`[^)]*\)|"
+            r"`?browser_skip_ad`?\s+(?:in legacy browser mode|for YouTube ad skipping)",
+            "`browser_click` after `browser_snapshot`",
+            adapted,
+            flags=re.IGNORECASE,
+        )
+        adapted = adapted.replace("`browser_skip_ad`", "`browser_click`")
+        adapted = adapted.replace("`switch_app`", "`win_app`")
+        adapted = adapted.replace("`browser_switch_tab`", "`browser_tabs`")
+        adapted = adapted.replace("`screen_inspect`", "`browser_snapshot`")
+        adapted = adapted.replace("`browser_open`", "`browser_navigate`")
+        adapted = adapted.replace("`browser_search`", "`browser_navigate`")
+        adapted = adapted.replace("`browser_scroll`", "`browser_press_key`")
+        return adapted
 
     def _switch_mcp_tab(self, target_tab: str) -> str:
         assert self._mcp is not None
@@ -2109,6 +2272,9 @@ class FifiResponder:
             else:
                 assert self._mcp is not None
                 raw = self._mcp.call_tool("browser_navigate", {"url": url})
+                if self._screen is not None:
+                    with contextlib.suppress(Exception):
+                        self._screen.refresh_now(force_uia=False)
                 host = url.removeprefix("https://www.").removeprefix("https://").split("/")[0]
                 summary = spoken_summary or f"Opened {host} in Chrome."
                 reply = self._format_browser_spoken_reply(summary, raw)
@@ -2172,6 +2338,9 @@ class FifiResponder:
                     "browser_navigate",
                     {"url": self._mcp_search_url(query, site, default_engine=engine)},
                 )
+                if self._screen is not None:
+                    with contextlib.suppress(Exception):
+                        self._screen.refresh_now(force_uia=False)
                 reply = self._format_browser_spoken_reply(
                     f"Searching {label} for {query}.", raw
                 )
@@ -2202,6 +2371,9 @@ class FifiResponder:
                 raw = self._mcp.call_tool(
                     "browser_navigate", {"url": self._mcp_search_url(query, site)}
                 )
+                if self._screen is not None:
+                    with contextlib.suppress(Exception):
+                        self._screen.refresh_now(force_uia=False)
                 reply = self._format_browser_spoken_reply(
                     f"Searching {site.title()} for {query}.", raw
                 )
@@ -2228,6 +2400,9 @@ class FifiResponder:
                 raw = self._mcp.call_tool(
                     "browser_navigate", {"url": self._mcp_search_url(query, site)}
                 )
+                if self._screen is not None:
+                    with contextlib.suppress(Exception):
+                        self._screen.refresh_now(force_uia=False)
                 reply = self._format_browser_spoken_reply(
                     f"Searching {site.title()} for {query}.", raw
                 )
@@ -2257,6 +2432,9 @@ class FifiResponder:
                     "browser_navigate",
                     {"url": self._mcp_search_url(query, active_site, default_engine=engine)},
                 )
+                if self._screen is not None:
+                    with contextlib.suppress(Exception):
+                        self._screen.refresh_now(force_uia=False)
                 reply = self._format_browser_spoken_reply(
                     f"Searching {label} for {query}.", raw
                 )
@@ -2465,10 +2643,20 @@ class FifiResponder:
                 )
 
         play_m = _PLAY_RESULT_RE.match(norm)
-        if play_m and self._browser is not None:
-            ordinal = (play_m.group(1) or play_m.group(2) or "first").lower()
-            reply = self._browser.click_target(ordinal)
-            self._emit_action("browser_click", f"target={ordinal!r}", reply)
+        if play_m and (self._browser is not None or use_pw_mcp):
+            self._pause_notes_if_active()
+            ordinal_word = (play_m.group(1) or play_m.group(2) or "first").lower()
+            ord_idx = parse_ordinal_word(ordinal_word) or 1
+            if self._browser is not None:
+                reply = self._browser.click_target(ordinal_word)
+                detail = f"target={ordinal_word!r}"
+            else:
+                self._emit_progress("Checking the items on your Chrome screen.")
+                _handled, reply = self._mcp_play_or_click_target(
+                    "", ordinal=ord_idx, prefer_media=True, explicit_on_screen=True
+                )
+                detail = f"ordinal={ord_idx}"
+            self._emit_action("browser_click", detail, reply[:120])
             self._record_turn(cleaned, reply)
             return ResponderResult(
                 reply=reply,
@@ -2487,11 +2675,21 @@ class FifiResponder:
             )
 
         quoted_tile_m = _PLAY_QUOTED_TILE_RE.match(norm)
-        if quoted_tile_m and self._browser is not None:
+        if quoted_tile_m and (self._browser is not None or use_pw_mcp):
             tile_target = _clean_action_target(quoted_tile_m.group(1))
             if tile_target:
-                reply = self._browser.click_target(tile_target)
-                self._emit_action("browser_click", f"target={tile_target!r}", reply)
+                self._pause_notes_if_active()
+                if self._browser is not None:
+                    reply = self._browser.click_target(tile_target)
+                else:
+                    self._emit_progress(f"Finding {tile_target} on your screen.")
+                    _handled, reply = self._mcp_play_or_click_target(
+                        tile_target,
+                        ordinal=parse_ordinal_word(norm),
+                        prefer_media=True,
+                        explicit_on_screen=True,
+                    )
+                self._emit_action("browser_click", f"target={tile_target!r}", reply[:120])
                 self._record_turn(cleaned, reply)
                 return ResponderResult(
                     reply=reply,
@@ -2500,9 +2698,20 @@ class FifiResponder:
                 )
 
         named_play_m = _NAMED_PLAY_RE.match(norm)
-        if named_play_m and self._browser is not None:
+        if named_play_m and (self._browser is not None or use_pw_mcp):
             raw_play = named_play_m.group(1) or named_play_m.group(2) or ""
-            target_desc = _clean_action_target(raw_play)
+            ord_hint = parse_ordinal_word(norm)
+            cleaned_inner = re.sub(
+                r"^(?:the\s+|that\s+)?(?:(?:first|1st|second|2nd|third|3rd|fourth|4th|"
+                r"fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\s+)?"
+                r"(?:(?:youtube|top|suggested|next)\s+)?"
+                r"(?:song|video|track|tile|card|clip|result|link|item|one)\s+"
+                r"(?:(?:that\s+)?(?:has|says|saying|called|named|about|with|titled|from|by|featuring|starring|having)\s+)?",
+                "",
+                raw_play.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            target_desc = _clean_action_target(cleaned_inner or raw_play)
             if target_desc and target_desc.lower() not in {
                 "music",
                 "some music",
@@ -2511,8 +2720,18 @@ class FifiResponder:
                 "a song",
                 "a video",
             }:
-                reply = self._browser.click_target(target_desc)
-                self._emit_action("browser_click", f"target={target_desc!r}", reply)
+                self._pause_notes_if_active()
+                if self._browser is not None:
+                    reply = self._browser.click_target(target_desc)
+                else:
+                    self._emit_progress(f"Looking for {target_desc} on your screen.")
+                    _handled, reply = self._mcp_play_or_click_target(
+                        target_desc,
+                        ordinal=ord_hint,
+                        prefer_media=True,
+                        explicit_on_screen=True,
+                    )
+                self._emit_action("browser_click", f"target={target_desc!r}", reply[:120])
                 self._record_turn(cleaned, reply)
                 return ResponderResult(
                     reply=reply,
@@ -2764,6 +2983,17 @@ class FifiResponder:
         click_m = _CLICK_RE.match(norm)
         if click_m and (self._browser is not None or self._screen is not None):
             target_label = _clean_action_target(click_m.group(1))
+            click_ord = parse_ordinal_word(target_label)
+            stripped_ord_query = re.sub(
+                r"^(?:the\s+|that\s+)?(?:first|1st|second|2nd|third|3rd|fourth|4th|"
+                r"fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\s+"
+                r"(?:(?:youtube|top|suggested|next)\s+)?"
+                r"(?:song|video|track|tile|card|clip|result|link|item|one|option)?$",
+                "",
+                target_label.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            click_query = "" if (click_ord is not None and not stripped_ord_query) else target_label
             snap = self._screen.latest() if self._screen is not None else None
             prefer_uia = bool(
                 self._screen is not None
@@ -2782,6 +3012,25 @@ class FifiResponder:
                     else:
                         self._emit_action("screen_click", f"target={target_label!r}", reply)
                         model_used = "local-screen"
+                elif (
+                    reply.startswith("I couldn't find")
+                    and use_pw_mcp
+                    and self._mcp is not None
+                    and self._mcp.playwright_active
+                ):
+                    handled, mcp_reply = self._mcp_play_or_click_target(
+                        click_query,
+                        ordinal=click_ord,
+                        prefer_media=False,
+                        explicit_on_screen=True,
+                    )
+                    if handled and not mcp_reply.startswith("I looked at "):
+                        reply = mcp_reply
+                        model_used = "local-browser"
+                        self._emit_action("browser_click", f"target={target_label!r}", reply[:120])
+                    else:
+                        self._emit_action("screen_click", f"target={target_label!r}", reply)
+                        model_used = "local-screen"
                 else:
                     self._emit_action("screen_click", f"target={target_label!r}", reply)
                     model_used = "local-screen"
@@ -2792,6 +3041,22 @@ class FifiResponder:
                     if not uia_reply.startswith("I couldn't find"):
                         reply = uia_reply
                 self._emit_action("browser_click", f"target={target_label!r}", reply)
+                model_used = "local-browser"
+            elif use_pw_mcp and self._mcp is not None:
+                _handled, reply = self._mcp_play_or_click_target(
+                    click_query,
+                    ordinal=click_ord,
+                    prefer_media=False,
+                    explicit_on_screen=True,
+                )
+                if (
+                    reply.startswith(("I looked at ", "I checked ", "I couldn't find"))
+                    and self._screen is not None
+                ):
+                    uia_reply = self._screen.click_uia_match(target_label)
+                    if not uia_reply.startswith("I couldn't find"):
+                        reply = uia_reply
+                self._emit_action("browser_click", f"target={target_label!r}", reply[:120])
                 model_used = "local-browser"
             elif self._screen is not None:
                 reply = self._screen.click_uia_match(target_label)
@@ -2823,13 +3088,16 @@ class FifiResponder:
                 model="local-browser",
             )
 
-        if _READ_PAGE_RE.search(norm) and (self._screen is not None or self._browser is not None):
+        if _READ_PAGE_RE.search(norm) and (
+            self._screen is not None or self._browser is not None or use_pw_mcp
+        ):
             summary = self._inspect_live_screen()
             self._emit_action("screen_inspect", "live screen summary", summary[:120])
             try:
                 messages = self._build_messages(
                     f"User asked: {cleaned}. Live screen context:\n{summary}\n"
-                    "Answer directly in 1 or 2 natural spoken sentences naming what's visible."
+                    "Answer directly in 1 or 2 natural spoken sentences naming 2 or 3 specific "
+                    "visible titles or controls on the screen."
                 )
                 resp = self._llm.chat(messages=messages, tools=None)
                 reply = _strip_canned_tails(resp.content) or summary
@@ -3031,6 +3299,8 @@ class FifiResponder:
             open_windows=open_wins,
             max_chars=1250,
         )
+        if self._mcp is not None and skills_ctx:
+            skills_ctx = self._adapt_skills_ctx_for_mcp(skills_ctx)
         note_ctx = self._notes.prompt_summary()
         with self._history_lock:
             hist_msgs = list(self._history)
@@ -3399,11 +3669,26 @@ class FifiResponder:
                     "I don't have a display brightness control yet, "
                     "so I haven't dimmed the screen."
                 )
-            elif any(w in low for w in ("check", "see", "open", "status", "running", "youtube")):
+            elif any(
+                w in low
+                for w in (
+                    "check",
+                    "see",
+                    "open",
+                    "status",
+                    "running",
+                    "youtube",
+                    "play",
+                    "song",
+                    "video",
+                    "screen",
+                    "click",
+                )
+            ):
                 summary = self._inspect_live_screen()
                 self._emit_action("screen_inspect", "verified live screen", summary[:120])
-                first_line = summary.splitlines()[0] if summary else "nothing detected"
-                honest = f"I checked your live screen just now: {first_line}."
+                first_lines = " ".join(summary.splitlines()[:3]) if summary else "nothing detected"
+                honest = f"I checked your live screen just now: {first_lines[:180]}."
             else:
                 honest = (
                     "I didn't execute an action for that yet because no tool ran. "
@@ -3915,6 +4200,16 @@ class FifiResponder:
                 if blocker is not None:
                     self._emit_action(f"mcp:{name}", str(args), blocker)
                     return blocker
+                if (
+                    not outcome.startswith("MCP tool error:")
+                    and hasattr(self._mcp, "update_playwright_snapshot")
+                    and ("- Page URL:" in outcome or "[ref=" in outcome)
+                ):
+                    with contextlib.suppress(Exception):
+                        self._mcp.update_playwright_snapshot(name, outcome)
+                if self._screen is not None:
+                    with contextlib.suppress(Exception):
+                        self._screen.refresh_now(force_uia=False)
             self._emit_action(f"mcp:{name}", str(args), outcome[:160])
             return outcome
         if name == "get_current_datetime":

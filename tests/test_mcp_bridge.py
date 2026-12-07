@@ -18,7 +18,7 @@ from mcp.types import CallToolResult, TextContent
 from fifi.config import MCPConfig
 from fifi.core.memory import UserMemoryStore
 from fifi.core.notes import NoteManager
-from fifi.core.responder import FifiResponder
+from fifi.core.responder import _UNVERIFIED_ACTION_CLAIM_RE, FifiResponder
 from fifi.core.skills import SkillKnowledgeStore
 from fifi.providers.base import ChatMessage, LLMResponse, ToolCall, ToolDefinition
 from fifi.providers.tts_common import clean_for_speech
@@ -29,11 +29,15 @@ from fifi.tools.mcp_bridge import (
     _coerce_tool_args,
     _compact_tool_schema,
     _mark_chrome_clean_exit,
+    _playwright_snapshot_needs_settle,
+    _prune_aria_yaml_lines,
     compact_playwright_output,
     compact_windows_output,
     default_playwright_mcp_root,
     match_aria_ref_for_target,
+    match_playwright_page_item,
     normalize_mcp_result,
+    parse_playwright_snapshot,
     resolve_playwright_mcp_command,
 )
 from fifi.tools.screen import ScreenAwarenessEngine
@@ -885,5 +889,211 @@ def test_active_site_youtube_search_duckduckgo_default_and_captcha_guard(
         assert "captcha" in cap.reply.lower() or "human-verification" in cap.reply.lower()
         assert "searching google" not in cap.reply.lower()
         assert deep_calls == []
+    finally:
+        bridge.close()
+
+
+def test_youtube_aria_pruning_extraction_and_fuzzy_playback_matching() -> None:
+    tabs = "\n".join(
+        f'          - tab "Category {i}" [ref=e{70 + i}] [cursor=pointer]' for i in range(22)
+    )
+    yaml_tree = (
+        "- generic [ref=e2]:\n"
+        "  - banner [ref=e5]:\n"
+        '    - button "Guide" [pressed] [ref=e9] [cursor=pointer]\n'
+        '    - link "YouTube Home" [ref=e12] [cursor=pointer]:\n'
+        "      - /url: /\n"
+        '    - combobox "Search" [ref=e30]\n'
+        "  - main [ref=e61]:\n"
+        "    - generic [ref=e68]:\n"
+        "      - tablist [ref=e70]:\n"
+        f"{tabs}\n"
+        '      - button "Next" [ref=e179] [cursor=pointer]\n'
+        "    - generic [ref=e189]:\n"
+        "      - generic [ref=e191]:\n"
+        '        - button [pressed] [ref=e196] [cursor=pointer]\n'
+        "        - 'link \"Ad: Apple Holiday.\" [ref=e201] [cursor=pointer]':\n"
+        "          - /url: /watch?v=XmNUH1bw5Uc\n"
+        "        - generic [ref=e221]: Sponsored\n"
+        '        - link "Apple India" [ref=e224] [cursor=pointer]:\n'
+        "          - /url: /@AppleIndia\n"
+        "    - generic [ref=e232]:\n"
+        '      - heading [level=3] [ref=e256]:\n'
+        '        - link "Bindaas Video Song | Jailer 2 | Rajinikanth 4 minutes, 11 seconds"'
+        ' [ref=e257]:\n'
+        "          - /url: /watch?v=POgI73j8W48\n"
+        "      - group [ref=e260]:\n"
+        '        - link "Sun TV" [ref=e263]:\n'
+        "          - /url: /@suntv\n"
+        '      - button "More actions" [ref=e270]\n'
+        '      - heading [level=3] [ref=e296]:\n'
+        '        - link "Ashna Surprise Entry | Warner Bros Day 6 16 minutes" [ref=e297]:\n'
+        "          - /url: /watch?v=OtZf8tWoKYI\n"
+        '      - heading "Shorts" [level=2] [ref=e361]\n'
+        "      - generic [ref=e368]:\n"
+        '        - heading [level=3] [ref=e379]:\n'
+        '          - link "Crazy Short Clip" [ref=e380]:\n'
+        "            - /url: /shorts/tKmPczmxFbk\n"
+        '      - heading [level=3] [ref=e339]:\n'
+        '        - link "Gukesh vs Sindarov | Game 11 | FIDE 2026" [ref=e340]:\n'
+        "          - /url: /watch?v=X-EB_tYuEqI\n"
+        '      - heading [level=3] [ref=e584]:\n'
+        '        - link "Alaakaa Loova (Tamil) Video Song | OM | Dhanush | Sai Pallavi'
+        ' 4 minutes, 13 seconds" [ref=e585]:\n'
+        "          - /url: /watch?v=srSGDJOz4BM\n"
+        "      - heading [level=3] [ref=e899]:\n"
+        "        - 'link \"LIVE: World Chess Broadcast\" [ref=e900]':\n"
+        "          - /url: /watch?v=DjurPaX-TEc\n"
+    )
+    pruned = _prune_aria_yaml_lines(yaml_tree, max_lines=30, max_chars=1200)
+    assert "[ref=e257]" in pruned
+    assert "[ref=e585]" in pruned
+    assert "[ref=e900]" in pruned
+    assert "Category 21" not in pruned
+
+    raw_doc = (
+        "### Page\n"
+        "- Page URL: https://www.youtube.com/\n"
+        "- Page Title: YouTube\n"
+        f"```yaml\n{yaml_tree}\n```"
+    )
+    url, title, items = parse_playwright_snapshot(raw_doc)
+    assert url == "https://www.youtube.com/"
+    assert title == "YouTube"
+
+    m_alakalua = match_playwright_page_item(items, query="Alakalua", ordinal=3)
+    assert m_alakalua is not None and m_alakalua.ref == "e585"
+
+    # Guard: single-letter words like 'a' in unrelated titles must not outscore real matches.
+    m_actor = match_playwright_page_item(items, query="featuring Sai Pallavi")
+    assert m_actor is not None and m_actor.ref == "e585"
+
+    m_first = match_playwright_page_item(items, query="", ordinal=1)
+    assert m_first is not None and m_first.ref == "e257"
+
+    m_third = match_playwright_page_item(items, query="", ordinal=3)
+    assert m_third is not None and m_third.ref == "e340"
+
+    assert match_aria_ref_for_target(yaml_tree, "Alakalua") == "e585"
+    assert _playwright_snapshot_needs_settle(
+        "- Page URL: https://www.youtube.com/results?search_query=go+easy",
+        "- banner [ref=f4e3]:\n  - searchbox [ref=f4e5]",
+    )
+    assert not _playwright_snapshot_needs_settle(
+        "- Page URL: https://www.google.com/sorry/index",
+        '- checkbox "I\'m not a robot" [ref=e2]',
+    )
+
+
+def test_mcp_browser_playback_ordinal_named_screen_context_and_no_hallucination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir(parents=True)
+    snap_yml = snap_dir / "page-2026-12-07T15-12-59-858Z.yml"
+    snap_yml.write_text(
+        "- main [ref=e61]:\n"
+        '  - heading [level=3] [ref=e256]:\n'
+        '    - link "Go Easy - Dua Lipa 3 minutes, 12 seconds" [ref=e257]:\n'
+        "      - /url: /watch?v=go_easy_1\n"
+        '  - heading [level=3] [ref=e296]:\n'
+        '    - link "Second Track Live 4 minutes" [ref=e297]:\n'
+        "      - /url: /watch?v=second_2\n"
+        '  - heading [level=3] [ref=e584]:\n'
+        '    - link "Alaakaa Loova (Tamil) Video Song | OM 4 minutes, 13 seconds" [ref=e585]:\n'
+        "      - /url: /watch?v=srSGDJOz4BM\n",
+        encoding="utf-8",
+    )
+
+    cfg = MCPConfig(
+        enabled=True,
+        playwright_user_data_dir=tmp_path / "profile",
+        playwright_output_dir=snap_dir,
+    )
+    bridge = MCPToolBridge(cfg)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_call(name: str, arguments: dict[str, Any] | None = None) -> str:
+        args = dict(arguments or {})
+        calls.append((name, args))
+        if name in {"browser_navigate", "browser_snapshot"}:
+            return (
+                "### Page\n"
+                "- Page URL: https://www.youtube.com/results?search_query=Dua+Lipa+Go+Easy\n"
+                "- Page Title: Dua Lipa Go Easy - YouTube\n"
+                "### Snapshot\n"
+                f"- [Snapshot]({snap_yml})\n"
+            )
+        if name == "browser_click":
+            return (
+                "### Page\n"
+                "- Page URL: https://www.youtube.com/watch?v=playing\n"
+                "- Page Title: Playing Video - YouTube\n"
+            )
+        return "Done."
+
+    monkeypatch.setattr(bridge, "call_tool", _fake_call)
+    monkeypatch.setattr(bridge, "is_tool", lambda n: n.startswith(("browser_", "win_")))
+
+    screen = ScreenAwarenessEngine(
+        browser_reader=bridge.capture_browser_context,
+        fg_fn=lambda: (404, "YouTube - Google Chrome", "chrome.exe", (0, 0, 1200, 800)),
+        windows_fn=lambda _o, _l: ["YouTube - Google Chrome"],
+        uia_fn=lambda _h: [],
+    )
+    # Hallucinated LLM responses without tool calls must be intercepted, never spoken verbatim.
+    halluc_llm = _ScriptedLLM(
+        [
+            LLMResponse(content="Playing the first song now.", model="gemma4:e2b"),
+            LLMResponse(content="Visible items shown.", model="gemma4:e2b"),
+        ]
+    )
+    responder = FifiResponder(
+        llm=halluc_llm,
+        memory=UserMemoryStore(path=tmp_path / "memory.json"),
+        screen=screen,
+        skills=SkillKnowledgeStore(user_dir=tmp_path / "skills"),
+        notes=NoteManager(notes_dir=tmp_path / "notes"),
+        mcp_bridge=bridge,
+    )
+    try:
+        r_named = responder.answer("Play the third song that says Alakalua")
+        assert r_named.model == "local-browser"
+        assert ("browser_click", {"target": "e585"}) in calls
+        assert "Alaakaa Loova" in r_named.reply
+
+        # Live screen engine must now hold rendered browser URL, title & video items, NOT Chrome UI.
+        snap_now = screen.latest()
+        assert "youtube.com" in snap_now.browser_url
+        assert any(el.role == "Video" and "Go Easy" in el.name for el in snap_now.elements)
+
+        calls.clear()
+        r_first = responder.answer("Now play the first song")
+        assert r_first.model == "local-browser"
+        assert ("browser_click", {"target": "e257"}) in calls
+        assert "Go Easy" in r_first.reply
+
+        calls.clear()
+        r_click = responder.answer("Click the second video")
+        assert r_click.model == "local-browser"
+        assert ("browser_click", {"target": "e297"}) in calls
+        assert "Second Track Live" in r_click.reply
+
+        # Skill prompt adapted for MCP never tells Gemma to call nonexistent browser_skip_ad.
+        msgs = responder._build_messages("Play YouTube video")
+        assert "browser_skip_ad" not in msgs[0].content
+
+        # Zero-tool hallucination "Playing ..." is blocked by _UNVERIFIED_ACTION_CLAIM_RE.
+        assert _UNVERIFIED_ACTION_CLAIM_RE.search("Playing the first song now.")
+        enforced_resp, had_tools = responder._enforce_tool_or_honest_reply(
+            "Play something",
+            [ChatMessage(role="user", content="Play something")],
+            LLMResponse(content="Playing the first song now.", model="gemma4:e2b"),
+        )
+        assert had_tools is False
+        assert "checked your live screen" in enforced_resp.content.lower()
+
+        screen_q = responder.answer("What's on the screen?")
+        assert "Go Easy" in screen_q.reply or "Visible items" in screen_q.reply
     finally:
         bridge.close()

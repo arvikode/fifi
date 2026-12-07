@@ -105,7 +105,15 @@ class FifiDesktopApp:
             None if use_pw_mcp else BrowserController(preferred_channel=browser_channel)
         )
         self._screen = ScreenAwarenessEngine(
-            browser_reader=self._browser.capture_screen_context if self._browser else None
+            browser_reader=(
+                self._browser.capture_screen_context
+                if self._browser
+                else (
+                    self._mcp_bridge.capture_browser_context
+                    if use_pw_mcp and self._mcp_bridge is not None
+                    else None
+                )
+            )
         )
         self._audio_meter = WindowsAudioMeter()
         self._speaker_verifier = SpeakerVerifier()

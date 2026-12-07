@@ -42,6 +42,34 @@ _LIVE_WS_URI = (
 )
 
 
+def encode_realtime_audio(pcm16: bytes, sample_rate: int) -> str:
+    """Serialize 16-bit PCM audio chunk using modern BidiGenerateContent `realtimeInput.audio`."""
+    return json.dumps(
+        {
+            "realtimeInput": {
+                "audio": {
+                    "mimeType": f"audio/pcm;rate={sample_rate}",
+                    "data": base64.b64encode(pcm16).decode("ascii"),
+                }
+            }
+        }
+    )
+
+
+def encode_realtime_video(jpeg_bytes: bytes) -> str:
+    """Serialize JPEG viewport screenshot using modern `realtimeInput.video`."""
+    return json.dumps(
+        {
+            "realtimeInput": {
+                "video": {
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                }
+            }
+        }
+    )
+
+
 def to_gemini_tool_schema(tool: ToolDefinition) -> dict[str, Any]:
     """Convert internal JSON Schema ToolDefinition into Gemini Bidi functionDeclaration."""
     raw_props = (tool.parameters or {}).get("properties") or {}
@@ -145,6 +173,7 @@ class GeminiLiveAgent:
         self._playback_stop_evt = threading.Event()
         self._player: CallbackAudioPlayer | None = None
         self._player_lock = threading.Lock()
+        self._audio_tail_at = 0.0
         self._speaking_until = 0.0
         self._last_speech_at = 0.0
         self._last_action_at = 0.0
@@ -154,6 +183,7 @@ class GeminiLiveAgent:
         self._model_tx_parts: list[str] = []
         self._last_prompt = ""
         self._last_turn_seq = 0
+        self._awaiting_tool_reply = False
         self._resumption_handle: str | None = None
 
     @property
@@ -226,6 +256,7 @@ class GeminiLiveAgent:
 
     def _interrupt_playback(self) -> None:
         self._playback_stop_evt.set()
+        self._audio_tail_at = 0.0
         self._speaking_until = 0.0
         with self._player_lock:
             if self._player is not None:
@@ -329,22 +360,28 @@ class GeminiLiveAgent:
             if "setupComplete" not in first_pkt:
                 raise RuntimeError(f"Unexpected Live setup response: {list(first_pkt.keys())}")
 
+            self._audio_tail_at = 0.0
+            self._speaking_until = 0.0
+            self._awaiting_tool_reply = False
             self._log.log(f"[FIFI LIVE] Connected to {model_id} (Astra Audio+Vision ready).")
             self._bus.publish(StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime"))
 
-            # Push immediate initial viewport context so Fifi starts visually grounded.
-            await self._send_viewport_frame(ws, with_context_stamp=True)
+            # Push immediate initial viewport frame silently via realtimeInput.video.
+            await self._send_viewport_frame(ws)
 
             send_q: asyncio.Queue[str] = asyncio.Queue(maxsize=64)
             session_done = asyncio.Event()
 
             async def _sender() -> None:
-                while not self._stop_event.is_set() and not session_done.is_set():
-                    try:
-                        payload = await asyncio.wait_for(send_q.get(), timeout=0.2)
-                    except TimeoutError:
-                        continue
-                    await ws.send(payload)
+                try:
+                    while not self._stop_event.is_set() and not session_done.is_set():
+                        try:
+                            payload = await asyncio.wait_for(send_q.get(), timeout=0.2)
+                        except TimeoutError:
+                            continue
+                        await ws.send(payload)
+                finally:
+                    session_done.set()
 
             async def _mic_pump() -> None:
                 if self._mic is None:
@@ -352,130 +389,106 @@ class GeminiLiveAgent:
                 last_level_emit = 0.0
                 barge_streak = 0
                 barge_gate = max(self._audio_cfg.barge_in_rms_threshold * 1.9, 0.015)
+                logged_mic_active = False
+                try:
+                    while not self._stop_event.is_set() and not session_done.is_set():
+                        chunk: NDArray[np.int16] | None = await asyncio.to_thread(
+                            self._mic.read_frame, timeout=0.1
+                        )
+                        if chunk is None or chunk.size == 0 or self._muted:
+                            continue
 
-                while not self._stop_event.is_set() and not session_done.is_set():
-                    chunk: NDArray[np.int16] | None = await asyncio.to_thread(
-                        self._mic.read_frame, timeout=0.1
-                    )
-                    if chunk is None or chunk.size == 0 or self._muted:
-                        continue
+                        now = time.monotonic()
+                        rms = compute_rms(chunk)
+                        is_speaking_now = self._is_speaking_output()
+                        likely_user_voice = rms >= self._audio_cfg.speech_rms_threshold
 
-                    now = time.monotonic()
-                    rms = compute_rms(chunk)
-                    is_speaking_now = self._is_speaking_output()
-                    likely_user_voice = rms >= self._audio_cfg.speech_rms_threshold
+                        if is_speaking_now:
+                            if rms >= barge_gate:
+                                barge_streak += 1
+                            else:
+                                barge_streak = 0
+                            if barge_streak >= 2:
+                                self._log.log(
+                                    "[FIFI BARGE-IN] Vocal interruption — stopping speech."
+                                )
+                                self._recorder.record_event("barge_in", rms=round(rms, 4))
+                                self._bus.publish(BargeInEvent(rms=rms))
+                                self._interrupt_playback()
+                                barge_streak = 0
+                                is_speaking_now = False
+                            else:
+                                # Zero out audio during output so speaker bleed won't barge in.
+                                likely_user_voice = False
+                                chunk = np.zeros_like(chunk)
 
-                    if is_speaking_now:
-                        if rms >= barge_gate:
-                            barge_streak += 1
-                        else:
-                            barge_streak = 0
-                        if barge_streak >= 2:
-                            self._log.log("[FIFI BARGE-IN] Vocal interruption — stopping speech.")
-                            self._recorder.record_event("barge_in", rms=round(rms, 4))
-                            self._bus.publish(BargeInEvent(rms=rms))
-                            self._interrupt_playback()
-                            barge_streak = 0
-                            is_speaking_now = False
-                        else:
-                            # Send zeroed frame so server doesn't self-interrupt on speaker bleed.
-                            likely_user_voice = False
-                            chunk = np.zeros_like(chunk)
+                        if likely_user_voice:
+                            self._last_speech_at = now
+                            if not is_speaking_now and self._activation_mode != "muted":
+                                self._bus.publish(
+                                    StateChangedEvent(AgentState.LISTENING, "Listening...")
+                                )
 
-                    if likely_user_voice:
-                        self._last_speech_at = now
-                        if not is_speaking_now and self._activation_mode != "muted":
+                        if now - last_level_emit >= 0.05:
+                            last_level_emit = now
                             self._bus.publish(
-                                StateChangedEvent(AgentState.LISTENING, "Listening...")
+                                AudioLevelEvent(rms=rms, is_speech=likely_user_voice)
                             )
 
-                    if now - last_level_emit >= 0.05:
-                        last_level_emit = now
-                        self._bus.publish(
-                            AudioLevelEvent(rms=rms, is_speech=likely_user_voice)
-                        )
+                        # Only gate mic in push-to-talk mode unless user clicked/hotkeyed.
+                        if (
+                            self._activation_mode == "push_to_talk"
+                            and not self._push_to_talk_active.is_set()
+                        ):
+                            chunk = np.zeros_like(chunk)
 
-                    # Only gate mic stream in push-to-talk mode unless user clicked/hotkeyed.
-                    if (
-                        self._activation_mode == "push_to_talk"
-                        and not self._push_to_talk_active.is_set()
-                    ):
-                        chunk = np.zeros_like(chunk)
-
-                    pcm16 = chunk.astype("<i2", copy=False).tobytes()
-                    msg = json.dumps(
-                        {
-                            "realtimeInput": {
-                                "mediaChunks": [
-                                    {
-                                        "mimeType": f"audio/pcm;rate={self._audio_cfg.sample_rate}",
-                                        "data": base64.b64encode(pcm16).decode("ascii"),
-                                    }
-                                ]
-                            }
-                        }
-                    )
-                    if send_q.full():
-                        with contextlib.suppress(asyncio.QueueEmpty):
-                            send_q.get_nowait()
-                    await send_q.put(msg)
+                        pcm16 = chunk.astype("<i2", copy=False).tobytes()
+                        msg = encode_realtime_audio(pcm16, self._audio_cfg.sample_rate)
+                        if send_q.full():
+                            with contextlib.suppress(asyncio.QueueEmpty):
+                                send_q.get_nowait()
+                        await send_q.put(msg)
+                        if not logged_mic_active:
+                            logged_mic_active = True
+                            self._log.log(
+                                f"[FIFI LIVE] Mic audio stream active "
+                                f"({self._audio_cfg.sample_rate} Hz PCM)."
+                            )
+                finally:
+                    session_done.set()
 
             async def _vision_pump() -> None:
                 last_stamp = ""
                 last_frame_at = 0.0
+                warned_capture = False
                 frame_period = max(0.5, 1.0 / max(0.2, self._live_cfg.stream_vision_fps))
-                while not self._stop_event.is_set() and not session_done.is_set():
-                    await asyncio.sleep(0.35)
-                    now = time.monotonic()
-                    stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
-                    window_changed = stamp != last_stamp
-                    speech_or_action_recent = (
-                        (now - self._last_speech_at) <= 4.0
-                        or (now - self._last_action_at) <= 4.5
-                    )
-                    if not window_changed and not (
-                        speech_or_action_recent and (now - last_frame_at) >= frame_period
-                    ):
-                        continue
-                    last_frame_at = now
-                    cap = await asyncio.to_thread(self._harness.capture_screen)
-                    if cap is not None:
-                        img_msg = json.dumps(
-                            {
-                                "realtimeInput": {
-                                    "mediaChunks": [
-                                        {
-                                            "mimeType": "image/jpeg",
-                                            "data": base64.b64encode(
-                                                cap.jpeg_bytes
-                                            ).decode("ascii"),
-                                        }
-                                    ]
-                                }
-                            }
+                try:
+                    while not self._stop_event.is_set() and not session_done.is_set():
+                        await asyncio.sleep(0.35)
+                        now = time.monotonic()
+                        stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
+                        window_changed = stamp != last_stamp
+                        speech_or_action_recent = (
+                            (now - self._last_speech_at) <= 4.0
+                            or (now - self._last_action_at) <= 4.5
                         )
-                        await send_q.put(img_msg)
-                    if window_changed:
-                        last_stamp = stamp
-                        await send_q.put(
-                            json.dumps(
-                                {
-                                    "clientContent": {
-                                        "turns": [
-                                            {
-                                                "role": "user",
-                                                "parts": [
-                                                    {
-                                                        "text": f"[Screen State Update]\n{stamp}"
-                                                    }
-                                                ],
-                                            }
-                                        ],
-                                        "turnComplete": False,
-                                    }
-                                }
+                        if not window_changed and not (
+                            speech_or_action_recent and (now - last_frame_at) >= frame_period
+                        ):
+                            continue
+                        last_frame_at = now
+                        if window_changed:
+                            last_stamp = stamp
+                        cap = await asyncio.to_thread(self._harness.capture_screen)
+                        if cap is not None:
+                            await send_q.put(encode_realtime_video(cap.jpeg_bytes))
+                        elif not warned_capture:
+                            warned_capture = True
+                            self._log.log(
+                                "[FIFI LIVE] Screen capture returned None — continuing voice-only."
                             )
-                        )
+                finally:
+                    session_done.set()
 
             async def _receiver() -> None:
                 try:
@@ -488,40 +501,16 @@ class GeminiLiveAgent:
 
             await asyncio.gather(_sender(), _mic_pump(), _vision_pump(), _receiver())
 
-    async def _send_viewport_frame(self, ws: Any, *, with_context_stamp: bool = False) -> None:
+    async def _send_viewport_frame(self, ws: Any) -> None:
         cap = await asyncio.to_thread(self._harness.capture_screen)
         if cap is not None:
-            await ws.send(
-                json.dumps(
-                    {
-                        "realtimeInput": {
-                            "mediaChunks": [
-                                {
-                                    "mimeType": "image/jpeg",
-                                    "data": base64.b64encode(cap.jpeg_bytes).decode("ascii"),
-                                }
-                            ]
-                        }
-                    }
-                )
+            await ws.send(encode_realtime_video(cap.jpeg_bytes))
+            self._log.log(
+                f"[FIFI LIVE] Initial screen frame sent ({cap.width}x{cap.height}).",
+                also_stdout=False,
             )
-        if with_context_stamp:
-            stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
-            await ws.send(
-                json.dumps(
-                    {
-                        "clientContent": {
-                            "turns": [
-                                {
-                                    "role": "user",
-                                    "parts": [{"text": f"[Screen State]\n{stamp}"}],
-                                }
-                            ],
-                            "turnComplete": False,
-                        }
-                    }
-                )
-            )
+        else:
+            self._log.log("[FIFI LIVE] Initial screen capture returned None.")
 
     def _flush_user_transcript(self) -> None:
         full_user = "".join(self._user_tx_parts).strip()
@@ -554,8 +543,18 @@ class GeminiLiveAgent:
             self._flush_user_transcript()
             calls = tool_call.get("functionCalls") or []
             if calls:
+                self._awaiting_tool_reply = True
                 await self._execute_live_tools(calls, send_q)
             return
+
+        va = pkt.get("voiceActivity")
+        if (
+            isinstance(va, dict)
+            and va.get("type") == "ACTIVITY_START"
+            and not self._is_speaking_output()
+        ):
+            self._last_speech_at = time.monotonic()
+            self._bus.publish(StateChangedEvent(AgentState.LISTENING, "Listening..."))
 
         sc = pkt.get("serverContent")
         if not isinstance(sc, dict):
@@ -565,6 +564,7 @@ class GeminiLiveAgent:
             self._log.log("[FIFI LIVE] Server signaled interruption.")
             self._interrupt_playback()
             self._model_tx_parts.clear()
+            self._awaiting_tool_reply = False
             self._bus.publish(StateChangedEvent(AgentState.LISTENING, "Listening..."))
             return
 
@@ -578,6 +578,7 @@ class GeminiLiveAgent:
         model_turn = sc.get("modelTurn")
         if isinstance(model_turn, dict):
             self._flush_user_transcript()
+            self._awaiting_tool_reply = False
             for part in model_turn.get("parts") or []:
                 if not isinstance(part, dict):
                     continue
@@ -587,10 +588,13 @@ class GeminiLiveAgent:
                 ):
                     raw_pcm = base64.b64decode(inline["data"])
                     self._enqueue_audio_output(raw_pcm)
+                elif isinstance(part.get("text"), str) and part["text"].strip():
+                    self._model_tx_parts.append(part["text"].strip())
 
         out_tx = sc.get("outputTranscription")
         if isinstance(out_tx, dict) and out_tx.get("text"):
             self._flush_user_transcript()
+            self._awaiting_tool_reply = False
             self._model_tx_parts.append(str(out_tx["text"]))
             so_far = "".join(self._model_tx_parts).strip()
             if so_far:
@@ -607,6 +611,7 @@ class GeminiLiveAgent:
             reply = "".join(self._model_tx_parts).strip()
             self._model_tx_parts.clear()
             if reply:
+                self._awaiting_tool_reply = False
                 self._log.log(f"[FIFI REPLY | {self._active_model}] {reply}")
                 self._recorder.record_event(
                     "reply",
@@ -624,7 +629,11 @@ class GeminiLiveAgent:
                         model=self._active_model,
                     )
                 )
-            self._bus.publish(StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime"))
+            if reply or not self._awaiting_tool_reply:
+                self._awaiting_tool_reply = False
+                self._bus.publish(
+                    StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime")
+                )
 
     def _enqueue_audio_output(self, pcm_24k_bytes: bytes) -> None:
         if not pcm_24k_bytes:
@@ -640,7 +649,8 @@ class GeminiLiveAgent:
             player.push(shaped)
             dur = shaped.size / 48000.0
             now = time.monotonic()
-            self._speaking_until = max(self._speaking_until, now) + dur + 0.15
+            self._audio_tail_at = max(self._audio_tail_at, now) + dur
+            self._speaking_until = self._audio_tail_at + 0.15
             if not was_playing:
                 self._bus.publish(StateChangedEvent(AgentState.SPEAKING, "Speaking..."))
         except Exception as exc:
@@ -683,20 +693,7 @@ class GeminiLiveAgent:
                 }
             )
 
-        # Attach fresh post-action viewport frame before toolResponse so Gemini sees it.
+        # Attach fresh post-action viewport frame before toolResponse using realtimeInput.video.
         if latest_jpeg is not None:
-            await send_q.put(
-                json.dumps(
-                    {
-                        "realtimeInput": {
-                            "mediaChunks": [
-                                {
-                                    "mimeType": "image/jpeg",
-                                    "data": base64.b64encode(latest_jpeg).decode("ascii"),
-                                }
-                            ]
-                        }
-                    }
-                )
-            )
+            await send_q.put(encode_realtime_video(latest_jpeg))
         await send_q.put(json.dumps({"toolResponse": {"functionResponses": responses}}))

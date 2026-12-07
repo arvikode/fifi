@@ -63,6 +63,15 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
     typed: list[tuple[str, bool]] = []
     sent_vks: list[tuple[int, ...]] = []
 
+    drags: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.focus_window_reliable",
+        lambda hint: 101 if "chrome" in hint.lower() else 0,
+    )
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.send_desktop_hotkey",
+        lambda keys: typed.append((f"HK:{keys}", False)) or f"Sent {keys}",
+    )
     monkeypatch.setattr(
         "fifi.tools.astra_harness.send_unicode_text",
         lambda txt, press_enter=False: typed.append((txt, press_enter)) or True,
@@ -93,6 +102,7 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
             "Untitled - Notepad",
         ],
         click_fn=lambda x, y, btn, cnt: clicks.append((x, y, btn, cnt)) or True,
+        drag_fn=lambda x1, y1, x2, y2: drags.append((x1, y1, x2, y2)) or True,
         scroll_fn=lambda x, y, dr, amt: scrolls.append((x, y, dr, amt)) or True,
     )
 
@@ -140,6 +150,29 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
 
     # CAPTCHA detector stops automation immediately.
     assert harness.detect_captcha("https://www.google.com/sorry/index") is not None
+
+    # Drag screen maps start/end coordinates cleanly (e.g., Paint canvas drawing).
+    d_out = harness.execute_tool(
+        "drag_screen",
+        {"start_x": 250, "start_y": 300, "end_x": 500, "end_y": 600, "label": "Paint oval"},
+    )
+    assert drags == [(480, 324, 960, 647)]
+    assert "Dragged Paint oval" in d_out.text
+
+    # Reusing existing open Chrome window does not spawn a duplicate browser.
+    open_ch = harness.execute_tool("window_control", {"action": "open", "app_name": "chrome"})
+    assert "Focused your open Chrome window" in open_ch.text
+
+    # Browser navigation focuses existing Chrome and sends Ctrl+L + URL with Enter.
+    nav_out = harness.execute_tool(
+        "browser_action", {"action": "search_youtube", "value": "Gehra Hua"}
+    )
+    assert "Opened www.youtube.com in Chrome" in nav_out.text
+    assert any(txt == "HK:ctrl+l" for txt, _ in typed)
+    assert any(
+        "youtube.com/results?search_query=Gehra+Hua" in txt and enter
+        for txt, enter in typed
+    )
 
 
 def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
@@ -321,6 +354,7 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     app = FifiDesktopApp(cfg)
     try:
         assert app._use_astra_live is True
+        assert app._mcp_bridge is None
         assert app._live_agent is not None
         assert app._tts is None
         assert app._gesture_pipeline.enabled is False

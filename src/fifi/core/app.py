@@ -98,7 +98,9 @@ class FifiDesktopApp:
         pref_browser = self._memory.snapshot().preferences.get("browser", "").lower()
         browser_channel = "msedge" if "edge" in pref_browser else "chrome"
         self._mcp_bridge: MCPToolBridge | None = (
-            MCPToolBridge(config.mcp) if config.mcp.enabled else None
+            None
+            if self._use_astra_live
+            else (MCPToolBridge(config.mcp) if config.mcp.enabled else None)
         )
         use_pw_mcp = bool(self._mcp_bridge is not None and self._mcp_bridge.playwright_enabled)
         self._browser: BrowserController | None = (
@@ -169,6 +171,7 @@ class FifiDesktopApp:
                 recorder=self._recorder,
                 memory=self._memory,
                 mic=self._mic,
+                audio_meter=self._audio_meter,
             )
             if self._use_astra_live and self._astra_harness is not None
             else None

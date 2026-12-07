@@ -110,6 +110,11 @@ _CALC_SENDKEY_FALLBACK: dict[str, str] = {
 
 _WINDOW_TITLE_ALIASES: dict[str, str] = {
     "calc": "calculator",
+    "browser": "chrome",
+    "paint": "mspaint",
+    "ms paint": "mspaint",
+    "windows paint": "mspaint",
+    "anti gravity": "antigravity",
     "vscode": "visual studio code",
     "vs code": "visual studio code",
     "edge": "msedge",
@@ -121,6 +126,8 @@ _PREFERRED_EXE_HINTS: dict[str, tuple[str, ...]] = {
     "notepad": ("notepad.exe",),
     "chrome": ("chrome.exe",),
     "msedge": ("msedge.exe",),
+    "mspaint": ("mspaint.exe",),
+    "antigravity": ("antigravity.exe",),
     "calculator": ("applicationframehost.exe", "calculatorapp.exe", "calc.exe"),
     "visual studio code": ("code.exe",),
 }

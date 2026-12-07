@@ -524,6 +524,58 @@ def focus_window_reliable(name_hint: str) -> int:
         return 0
 
 
+def cycle_desktop_window(direction: str = "next") -> str:
+    """Cycle foreground focus cleanly across open desktop app windows (Synaptics L/R swipe)."""
+    if sys.platform != "win32":
+        return "Window cycling is supported on Windows desktop only."
+    try:
+        import win32con
+        import win32gui
+
+        fg = win32gui.GetForegroundWindow()
+        skip_titles = {
+            "fifi",
+            "program manager",
+            "settings",
+            "windows input experience",
+            "microsoft text input application",
+        }
+        visible: list[tuple[int, str]] = []
+
+        def _cb(hwnd: int, _extra: object) -> bool:
+            if (
+                not win32gui.IsWindowVisible(hwnd)
+                or win32gui.IsIconic(hwnd)
+                or _is_window_cloaked(int(hwnd))
+            ):
+                return True
+            ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            if ex_style & win32con.WS_EX_TOOLWINDOW:
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title or title.lower() in skip_titles:
+                return True
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if (right - left) < 120 or (bottom - top) < 80:
+                return True
+            visible.append((int(hwnd), title))
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        if len(visible) < 2:
+            return "No other open app window to switch to."
+        # Deterministic ordering by HWND prevents A <-> B ping-pong across 3+ windows.
+        visible.sort(key=lambda item: item[0])
+        cur_idx = next((idx for idx, item in enumerate(visible) if item[0] == fg), 0)
+        step = -1 if direction == "prev" else 1
+        target_hwnd, target_title = visible[(cur_idx + step) % len(visible)]
+        _focus_hwnd(target_hwnd)
+        short = target_title.split(" - ")[-1][:40] or "window"
+        return f"Switched to {short}."
+    except Exception as exc:
+        return f"Couldn't switch open windows: {exc}"
+
+
 def _is_window_maximized(hwnd: int) -> bool:
     if sys.platform != "win32":
         return False
@@ -553,6 +605,9 @@ def control_desktop_window(target: str, action: str) -> str:
     if not hwnd:
         label = target.strip() or "an active window"
         return f"I couldn't find an open window matching {label}."
+
+    if act == "shrink":
+        act = "restore" if _is_window_maximized(hwnd) else "minimize"
 
     fallback_label = title.split(" - ")[-1][:32] or "the window"
     short_label = target.strip() or fallback_label

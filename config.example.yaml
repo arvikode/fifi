@@ -35,7 +35,7 @@ stt:
   compute_type: int8
   cpu_threads: 6
   language: en
-  beam_size: 1
+  beam_size: 2
   vad_filter: true
   initial_prompt: null
   hotwords: "Fifi, Hey Fifi"
@@ -92,15 +92,19 @@ gestures:
   adaptive_fps: true            # Context-aware: 12 FPS when speaking/playing/hand active, 4 FPS idle
   idle_fps: 4.0
   priority_fps: 12.0
-  min_confidence: 0.58
+  min_confidence: 0.50
   near_miss_confidence: 0.32
   confirm_frames: 2
   cooldown_sec: 1.6
-  pointer_enabled: true         # Point Index = smooth cursor; Pinch = Left Click; Victory = Right Click
-  scroll_enabled: true          # Thumb Up / Thumb Down = scroll up/down (or Shorts next/prev)
-  pinch_ratio_threshold: 0.38
-  click_cooldown_sec: 0.65
-  scroll_cooldown_sec: 0.45
+  pointer_enabled: true         # 1-finger aim + forward poke left-click; 2-finger poke right-click
+  scroll_enabled: true          # 1-finger swipe L/R/U/D scrolls; 2-finger swipe = All Apps / Desktop / App Switch
+  pinch_ratio_threshold: 0.38   # Single-hand pinch = Restore window; Unpinch spread = Maximize window
+  swipe_distance_threshold: 0.095
+  push_scale_threshold: 1.13
+  click_cooldown_sec: 0.85
+  scroll_cooldown_sec: 0.42
+  window_gesture_cooldown_sec: 1.1
+  app_switch_cooldown_sec: 0.85
   low_light_luma: 35.0
 
 mcp:

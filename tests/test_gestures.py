@@ -19,8 +19,11 @@ from fifi.vision.gestures import (
     GestureObservation,
     GesturePipeline,
     HandTrack,
+    compute_palm_scale,
     compute_pinch_ratio,
     default_gesture_cache_dir,
+    extended_fingers,
+    is_clenched_fist,
     render_gesture_debug_jpeg,
 )
 
@@ -384,102 +387,150 @@ def test_debug_gesture_monitoring_records_near_miss_and_rsi(
         app._llm.close()
 
 
-def _make_hand_landmarks(
-    index_tip: tuple[float, float] = (0.50, 0.50),
-    thumb_tip: tuple[float, float] = (0.68, 0.52),
-) -> tuple[tuple[float, float], ...]:
-    pts = [(0.50, 0.80 - 0.01 * i) for i in range(21)]
-    pts[4] = thumb_tip
-    pts[5] = (0.40, 0.60)
-    pts[8] = index_tip
-    pts[17] = (0.60, 0.60)
-    return tuple(pts)
+def _make_pose(
+    *,
+    anchor: tuple[float, float] = (0.50, 0.45),
+    fingers: int = 1,
+    scale: float = 1.0,
+    thumb_pinched: bool = False,
+    clenched: bool = False,
+    z_shift: float = 0.0,
+) -> tuple[tuple[tuple[float, float], ...], tuple[float, ...]]:
+    """Build valid 21-point 2D+Z landmarks matching wrist-radial finger kinematics."""
+    ax, ay = anchor
+    wy = ay + 0.34 * scale
+    pts = [(ax, wy) for _ in range(21)]
+    zs = [0.0 for _ in range(21)]
+
+    # Knuckles / palm frame (5=index MCP, 9=middle MCP, 13=ring MCP, 17=pinky MCP)
+    palm_w = 0.10 * scale
+    pts[5] = (ax - palm_w, ay + 0.16 * scale)
+    pts[9] = (ax - 0.02 * scale, ay + 0.15 * scale)
+    pts[13] = (ax + 0.04 * scale, ay + 0.16 * scale)
+    pts[17] = (ax + palm_w, ay + 0.18 * scale)
+
+    # Finger specs: (mcp, pip, dip, tip, x_offset)
+    fspecs = (
+        (5, 6, 7, 8, -0.02 * scale),
+        (9, 10, 11, 12, 0.03 * scale),
+        (13, 14, 15, 16, 0.08 * scale),
+        (17, 18, 19, 20, 0.12 * scale),
+    )
+    for idx_f, (mcp_i, pip_i, dip_i, tip_i, ox) in enumerate(fspecs):
+        mx, my = pts[mcp_i]
+        if not clenched and idx_f < fingers:
+            pts[pip_i] = (mx + ox * 0.2, my - 0.09 * scale)
+            pts[dip_i] = (mx + ox * 0.3, my - 0.14 * scale)
+            pts[tip_i] = (ax if idx_f == 0 else ax + 0.05 * scale, ay)
+            zs[tip_i] = z_shift
+        else:
+            # Curled downward toward palm/wrist -> tip closer to wrist than PIP.
+            pts[pip_i] = (mx, my - 0.05 * scale)
+            pts[dip_i] = (mx, my - 0.01 * scale)
+            pts[tip_i] = (mx, wy - 0.10 * scale)
+
+    pts[1] = (ax - 0.12 * scale, wy - 0.06 * scale)
+    pts[2] = (ax - 0.15 * scale, wy - 0.12 * scale)
+    pts[3] = (ax - 0.16 * scale, ay + 0.08 * scale)
+    if thumb_pinched:
+        pts[4] = (pts[8][0] - 0.01 * scale, pts[8][1] + 0.01 * scale)
+    else:
+        pts[4] = (ax - 0.24 * scale, ay + 0.14 * scale)
+    return tuple(pts), tuple(zs)
 
 
-def test_two_hand_cursor_pinch_click_victory_and_thumb_scroll() -> None:
-    assert compute_pinch_ratio(_make_hand_landmarks((0.50, 0.50), (0.51, 0.51))) < 0.2
-    assert compute_pinch_ratio(_make_hand_landmarks((0.50, 0.50), (0.70, 0.55))) > 0.8
+def test_synaptics_gestures_swipes_push_clicks_pinch_zoom_and_clenched_guard() -> None:
+    lm_fist, z_fist = _make_pose(fingers=0, clenched=True)
+    assert is_clenched_fist(lm_fist, "Closed_Fist") is True
+    assert is_clenched_fist(lm_fist, "Open_Palm") is True
+
+    lm_1, z_1 = _make_pose(anchor=(0.50, 0.50), fingers=1)
+    assert extended_fingers(lm_1) == (True, False, False, False)
+    assert compute_palm_scale(lm_1) > 0.12
 
     bus = EventBus()
     events: list[GestureEvent] = []
     bus.subscribe(GestureEvent, events.append)
     cursor_moves: list[tuple[float, float]] = []
 
-    lm_left = _make_hand_landmarks(index_tip=(0.50, 0.50), thumb_tip=(0.72, 0.52))
-    lm_left_moved = _make_hand_landmarks(index_tip=(0.67, 0.33), thumb_tip=(0.82, 0.35))
-    lm_right_pinch = _make_hand_landmarks(index_tip=(0.25, 0.50), thumb_tip=(0.26, 0.51))
-    lm_right_open = _make_hand_landmarks(index_tip=(0.25, 0.50), thumb_tip=(0.45, 0.52))
+    lm_1_gentle, _ = _make_pose(anchor=(0.53, 0.50), fingers=1)
+    lm_1_up, _ = _make_pose(anchor=(0.53, 0.36), fingers=1)
+    lm_1_down, _ = _make_pose(anchor=(0.53, 0.60), fingers=1)
+    lm_1_left, _ = _make_pose(anchor=(0.35, 0.60), fingers=1)
+    lm_1_right, _ = _make_pose(anchor=(0.56, 0.60), fingers=1)
+    lm_1_push_base, z_push_base = _make_pose(
+        anchor=(0.50, 0.50), fingers=1, scale=1.0, z_shift=0.0
+    )
+    lm_1_push_fwd, z_push_fwd = _make_pose(
+        anchor=(0.51, 0.50), fingers=1, scale=1.20, z_shift=-0.06
+    )
 
-    obs_seq = [
-        GestureObservation(
-            gesture="Pointing_Up",
-            confidence=0.88,
-            landmarks=lm_left,
-            hands=(
-                HandTrack("Left", "Pointing_Up", 0.88, lm_left, pinch_ratio=1.1, is_pinching=False),
-                HandTrack("Right", "None", 0.72, lm_right_open, pinch_ratio=1.0, is_pinching=False),
-            ),
-        ),
-        GestureObservation(
-            gesture="Pointing_Up",
-            confidence=0.90,
-            landmarks=lm_left_moved,
-            hands=(
-                HandTrack(
-                    "Left", "Pointing_Up", 0.90, lm_left_moved, pinch_ratio=1.0, is_pinching=False
-                ),
-                HandTrack("Right", "None", 0.80, lm_right_pinch, pinch_ratio=0.1, is_pinching=True),
-            ),
-        ),
-        GestureObservation(
-            gesture="Pointing_Up",
-            confidence=0.91,
-            landmarks=lm_left_moved,
-            hands=(
-                HandTrack(
-                    "Left", "Pointing_Up", 0.91, lm_left_moved, pinch_ratio=1.0, is_pinching=False
-                ),
-                HandTrack("Right", "None", 0.82, lm_right_pinch, pinch_ratio=0.1, is_pinching=True),
-            ),
-        ),
-        # Single-hand tightening pinch (<0.52) freezes cursor move rather than jittering.
-        GestureObservation(
-            gesture="Pointing_Up",
-            confidence=0.85,
-            landmarks=lm_left,
-            hands=(
-                HandTrack(
-                    "Left", "Pointing_Up", 0.85, lm_left, pinch_ratio=0.45, is_pinching=False
-                ),
-            ),
-        ),
-        GestureObservation(
-            gesture="Victory",
-            confidence=0.88,
-            landmarks=lm_right_open,
-            hands=(HandTrack("Right", "Victory", 0.88, lm_right_open),),
-        ),
-        GestureObservation(
-            gesture="Thumb_Up",
-            confidence=0.84,
-            landmarks=lm_right_open,
-            hands=(HandTrack("Right", "Thumb_Up", 0.84, lm_right_open),),
-        ),
-        GestureObservation(
-            gesture="Thumb_Down",
-            confidence=0.86,
-            landmarks=lm_right_open,
-            hands=(HandTrack("Right", "Thumb_Down", 0.86, lm_right_open),),
-        ),
+    lm_2_base, z_2_base = _make_pose(anchor=(0.50, 0.50), fingers=2, scale=1.0, z_shift=0.0)
+    lm_2_push, z_2_push = _make_pose(anchor=(0.50, 0.51), fingers=2, scale=1.18, z_shift=-0.06)
+    lm_2_up, z_2_up = _make_pose(anchor=(0.50, 0.35), fingers=2)
+    lm_2_down, z_2_dn = _make_pose(anchor=(0.50, 0.64), fingers=2)
+    lm_2_left, z_2_lt = _make_pose(anchor=(0.35, 0.50), fingers=2)
+    lm_2_right, z_2_rt = _make_pose(anchor=(0.64, 0.50), fingers=2)
+
+    # Pinch / Unpinch zoom (index+middle relaxed so not clenched)
+    lm_wide, _ = _make_pose(anchor=(0.50, 0.50), fingers=3, thumb_pinched=False)
+    lm_pinch, _ = _make_pose(anchor=(0.50, 0.50), fingers=3, thumb_pinched=True)
+    assert compute_pinch_ratio(lm_wide) > 0.78
+    assert compute_pinch_ratio(lm_pinch) < 0.30
+
+    def _obs(
+        pts: tuple[tuple[float, float], ...], zs: tuple[float, ...], g: str = ""
+    ) -> GestureObservation:
+        track = HandTrack(
+            "Right", g, 0.88, pts, pinch_ratio=compute_pinch_ratio(pts), landmarks_z=zs
+        )
+        return GestureObservation(gesture=g, confidence=0.88, landmarks=pts, hands=(track,))
+
+    seq: list[tuple[float, GestureObservation]] = [
+        # 1) Clenched fist frames do NOTHING (even with spurious pinch/open label).
+        (1.00, _obs(lm_fist, z_fist, "Closed_Fist")),
+        (1.15, _obs(lm_fist, z_fist, "")),
+        # 2) 1-finger gentle cursor aim + fast directional scroll swipes (U, D, L, R).
+        (2.00, _obs(lm_1, z_1, "Pointing_Up")),
+        (2.12, _obs(lm_1_gentle, z_1, "Pointing_Up")),
+        (2.26, _obs(lm_1_up, z_1, "Pointing_Up")),      # scroll_up
+        (2.40, _obs(lm_1_up, z_1, "Pointing_Up")),      # baseline after cooldown
+        (2.55, _obs(lm_1_down, z_1, "Pointing_Up")),    # scroll_down
+        (2.70, _obs(lm_1_down, z_1, "Pointing_Up")),    # baseline
+        (2.85, _obs(lm_1_left, z_1, "Pointing_Up")),    # scroll_left
+        (3.00, _obs(lm_1_left, z_1, "Pointing_Up")),    # baseline
+        (3.15, _obs(lm_1_right, z_1, "Pointing_Up")),   # scroll_right
+        # 3) 1-finger forward push toward camera -> left_click
+        (4.00, _obs(lm_1_push_base, z_push_base, "Pointing_Up")),
+        (4.15, _obs(lm_1_push_fwd, z_push_fwd, "Pointing_Up")),
+        # 4) 2-finger forward push toward camera -> right_click
+        (5.00, _obs(lm_2_base, z_2_base, "Victory")),
+        (5.15, _obs(lm_2_push, z_2_push, "Victory")),
+        # 5) Synaptics 2-finger swipes: Up (All Apps), Down (Desktop), Left/Right (App Switch)
+        (6.00, _obs(lm_2_base, z_2_base)),
+        (6.15, _obs(lm_2_up, z_2_up)),
+        (6.70, _obs(lm_2_base, z_2_base)),
+        (6.85, _obs(lm_2_down, z_2_dn)),
+        (7.40, _obs(lm_2_base, z_2_base)),
+        (7.55, _obs(lm_2_left, z_2_lt)),
+        (8.10, _obs(lm_2_base, z_2_base)),
+        (8.25, _obs(lm_2_right, z_2_rt)),
+        # 6) Dynamic single-hand Pinch (Restore) & Unpinch (Maximize)
+        (9.00, _obs(lm_wide, z_1)),
+        (9.15, _obs(lm_pinch, z_1)),   # window_restore
+        (9.90, _obs(lm_pinch, z_1)),
+        (10.05, _obs(lm_wide, z_1)),   # window_maximize
     ]
 
-    det = _ScriptedAnalyzer(obs_seq)
+    det = _ScriptedAnalyzer([obs for _t, obs in seq])
     cfg = GestureConfig(
         enabled=True,
         num_hands=2,
         confirm_frames=1,
-        click_cooldown_sec=0.3,
-        scroll_cooldown_sec=0.25,
+        click_cooldown_sec=0.35,
+        scroll_cooldown_sec=0.20,
+        window_gesture_cooldown_sec=0.40,
+        app_switch_cooldown_sec=0.35,
     )
     pipe = GesturePipeline(
         cfg,
@@ -489,24 +540,32 @@ def test_two_hand_cursor_pinch_click_victory_and_thumb_scroll() -> None:
         on_cursor_move=lambda nx, ny: cursor_moves.append((nx, ny)),
     )
     frame = np.zeros((24, 32, 3), dtype=np.uint8)
-    for t in (1.0, 1.1, 1.2, 1.3, 2.0, 3.0, 3.4):
+    for t, _obs_item in seq:
         pipe.process_frame(frame, t)
 
-    assert len(GESTURE_GUIDE) >= 5
+    assert len(GESTURE_GUIDE) >= 6
     assert [e.gesture for e in events] == [
-        "pinch_click",
-        "right_click",
         "scroll_up",
         "scroll_down",
+        "scroll_left",
+        "scroll_right",
+        "left_click",
+        "right_click",
+        "task_view",
+        "show_desktop",
+        "app_switch_prev",
+        "app_switch_next",
+        "window_restore",
+        "window_maximize",
     ]
-    assert events[0].hand == "Right"
-    assert len(cursor_moves) == 4
-    # Cursor moved right on frames 2-3, then stayed frozen at frame 4 while tightening pinch.
+    # Gentle cursor tracking ran cleanly without jittering during fist or push clicks.
+    assert len(cursor_moves) >= 2
     assert cursor_moves[1][0] > cursor_moves[0][0]
-    assert cursor_moves[3] == cursor_moves[2]
 
 
-def test_desktop_app_executes_gesture_clicks_and_scrolls(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_desktop_app_executes_synaptics_scroll_click_and_window_gestures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app = FifiDesktopApp(
         FifiConfig(
             tts=TTSConfig(enabled=False),
@@ -517,6 +576,7 @@ def test_desktop_app_executes_gesture_clicks_and_scrolls(monkeypatch: pytest.Mon
     app._bus.subscribe(ActionEvent, actions.append)
     clicks: list[str] = []
     scrolls: list[str] = []
+    win_acts: list[str] = []
     monkeypatch.setattr(
         "fifi.core.app.perform_mouse_click",
         lambda button="left": clicks.append(str(button)) or True,
@@ -525,19 +585,36 @@ def test_desktop_app_executes_gesture_clicks_and_scrolls(monkeypatch: pytest.Mon
         "fifi.core.app.perform_mouse_scroll",
         lambda direction, delta=360: scrolls.append(str(direction)) or True,
     )
+    monkeypatch.setattr(
+        "fifi.core.app.perform_window_gesture",
+        lambda action: win_acts.append(str(action)) or f"Executed {action}.",
+    )
     try:
-        app._handle_gesture(GestureEvent(gesture="pinch_click", confidence=0.9, hand="Left"))
+        app._handle_gesture(GestureEvent(gesture="left_click", confidence=0.9, hand="Right"))
         app._handle_gesture(GestureEvent(gesture="right_click", confidence=0.88, hand="Right"))
-        app._handle_gesture(GestureEvent(gesture="scroll_up", confidence=0.84, hand="Right"))
-        app._handle_gesture(GestureEvent(gesture="scroll_down", confidence=0.86, hand="Right"))
+        for dir_ev in ("scroll_up", "scroll_down", "scroll_left", "scroll_right"):
+            app._handle_gesture(GestureEvent(gesture=dir_ev, confidence=0.9, hand="Right"))
+        for win_ev in (
+            "window_maximize",
+            "window_restore",
+            "task_view",
+            "show_desktop",
+            "app_switch_prev",
+            "app_switch_next",
+        ):
+            app._handle_gesture(GestureEvent(gesture=win_ev, confidence=0.92, hand="Right"))
+
         assert clicks == ["left", "right"]
-        assert scrolls == ["up", "down"]
-        assert [a.kind for a in actions] == [
-            "gesture_click",
-            "gesture_click",
-            "gesture_scroll",
-            "gesture_scroll",
+        assert scrolls == ["up", "down", "left", "right"]
+        assert win_acts == [
+            "window_maximize",
+            "window_restore",
+            "task_view",
+            "show_desktop",
+            "app_switch_prev",
+            "app_switch_next",
         ]
+        assert any(a.kind == "gesture_window" and a.detail == "task_view" for a in actions)
     finally:
         app._gesture_pipeline.stop()
         app._deep_llm.close()

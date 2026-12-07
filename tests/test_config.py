@@ -20,7 +20,7 @@ def test_default_config_is_thermal_and_safety_conservative() -> None:
     assert cfg.stt.device == "cpu"
     assert cfg.stt.compute_type == "int8"
     assert cfg.stt.model_size == "small.en"
-    assert cfg.stt.beam_size == 1
+    assert cfg.stt.beam_size == 2
     assert cfg.audio.barge_in_rms_threshold == 0.0075
     assert cfg.audio.speech_rms_threshold == 0.0021
     assert cfg.tts.enabled is True

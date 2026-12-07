@@ -47,7 +47,7 @@ class STTConfig(BaseModel):
     compute_type: str = "int8"
     cpu_threads: int = Field(default=6, ge=0)
     language: str | None = "en"
-    beam_size: int = Field(default=1, ge=1)
+    beam_size: int = Field(default=2, ge=1)
     vad_filter: bool = True
     initial_prompt: str | None = None
     hotwords: str | None = "Fifi, Hey Fifi"
@@ -116,15 +116,19 @@ class GestureConfig(BaseModel):
     adaptive_fps: bool = True
     idle_fps: float = Field(default=4.0, gt=0.5, le=30.0)
     priority_fps: float = Field(default=12.0, gt=0.5, le=30.0)
-    min_confidence: float = Field(default=0.58, ge=0.2, le=0.95)
+    min_confidence: float = Field(default=0.50, ge=0.2, le=0.95)
     near_miss_confidence: float = Field(default=0.32, ge=0.1, le=0.9)
     confirm_frames: int = Field(default=2, ge=1, le=10)
     cooldown_sec: float = Field(default=1.6, ge=0.2)
     pointer_enabled: bool = True
     scroll_enabled: bool = True
     pinch_ratio_threshold: float = Field(default=0.38, ge=0.15, le=0.8)
-    click_cooldown_sec: float = Field(default=0.65, ge=0.2)
-    scroll_cooldown_sec: float = Field(default=0.45, ge=0.15)
+    swipe_distance_threshold: float = Field(default=0.095, ge=0.04, le=0.45)
+    push_scale_threshold: float = Field(default=1.13, ge=1.04, le=1.6)
+    click_cooldown_sec: float = Field(default=0.85, ge=0.2)
+    scroll_cooldown_sec: float = Field(default=0.42, ge=0.15)
+    window_gesture_cooldown_sec: float = Field(default=1.1, ge=0.3)
+    app_switch_cooldown_sec: float = Field(default=0.85, ge=0.25)
     low_light_luma: float = Field(default=35.0, ge=0.0, le=255.0)
     model_path: Path | None = None
 

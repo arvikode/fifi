@@ -194,8 +194,18 @@ _OPEN_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _NOTES_STOP_RE = re.compile(
-    r"^(?:stop|pause|finish|exit|end|done\s+(?:with)?)\s+"
-    r"(?:taking\s+)?(?:notes?|note\s+taking|ideation)[.!?]*$",
+    r"^(?:stop|pause|finish|exit|end|cancel|quit|done\s+(?:with)?)\s+"
+    r"(?:taking\s+)?(?:the\s+|my\s+)?(?:notes?|nodes?|note\s+taking|ideation)[.!?]*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_NOTES_INTENT_RE = re.compile(
+    r"\b(?:note|notes|node|nodes|notepad|ideat\w*|jot|bullet|pointer)\b",
+    re.IGNORECASE,
+)
+_NOTES_COMPLAINT_OR_ABORT_RE = re.compile(
+    r"\b(?:did not ask|didn't ask|never asked|not ask|"
+    r"why (?:do|did) you (?:have|open|go into|start|take)|"
+    r"spin up|don't open|do not open|didn't tell you|did not tell you)\b",
     re.IGNORECASE,
 )
 _NOTES_NEW_RE = re.compile(
@@ -675,7 +685,7 @@ _MIGHT_NEED_TOOL_RE = re.compile(
     re.IGNORECASE,
 )
 _WINDOW_MAX_MIN_RE = re.compile(
-    r"^(maximize|maximise|minimize|minimise|restore|unmaximize|unmaximise)"
+    r"^(maximize|maximise|minimize|minimise|restore|unmaximize|unmaximise|shrink)"
     r"(?:\s+(?:the\s+|my\s+)?(.+?))?[.!?]*$",
     re.IGNORECASE,
 )
@@ -1585,11 +1595,14 @@ class FifiResponder:
             "remember_preference",
             "forget_preference",
             "desktop_calc",
-            "notes_action",
             "web_research",
             "teach_skill",
             "report_self_improvement",
         }
+        if (
+            self._notes.active_mode or _EXPLICIT_NOTES_INTENT_RE.search(cleaned)
+        ) and not _NOTES_COMPLAINT_OR_ABORT_RE.search(cleaned):
+            core_names.add("notes_action")
         core_tools = [t for t in _BUILTIN_TOOLS if t.name in core_names]
 
         low = cleaned.lower()
@@ -1850,6 +1863,22 @@ class FifiResponder:
     def _try_action_fast_path(self, cleaned: str) -> ResponderResult | None:
         started = time.perf_counter()
         norm = _strip_command_fillers(_strip_polite_prefix(cleaned))
+
+        if _NOTES_COMPLAINT_OR_ABORT_RE.search(norm) and _EXPLICIT_NOTES_INTENT_RE.search(norm):
+            was_active = self._notes.active_mode
+            self._pause_notes_if_active()
+            reply = (
+                "Sorry about that — I stopped note-taking and won't add notes unless you ask."
+                if was_active
+                else "Understood — I won't open or add notes unless you ask."
+            )
+            self._emit_action("notes_action", "abort_unrequested", reply)
+            self._record_turn(cleaned, reply)
+            return ResponderResult(
+                reply=reply,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                model="local-notes",
+            )
 
         if _NOTES_STOP_RE.match(norm):
             reply = self._execute_notes_action("stop")
@@ -2601,6 +2630,50 @@ class FifiResponder:
                         model="local-app",
                     )
 
+        # Compound close commands e.g. "close the notes, close the calculator please"
+        if re.match(r"^close\b", norm, re.IGNORECASE) and ("," in norm or " and " in norm.lower()):
+            segments = [
+                _clean_action_target(re.sub(r"^(?:close|the)\s+", "", seg.strip(), flags=re.I))
+                for seg in re.split(r"\s*,\s*|\s+\band\b\s+", norm, flags=re.IGNORECASE)
+                if seg.strip()
+            ]
+            mapped_targets: list[str] = []
+            for seg in segments:
+                low_seg = _singular_app_name(seg)
+                if low_seg in {"note", "notes", "node", "nodes"}:
+                    low_seg = "notepad"
+                if low_seg in _KNOWN_APPS or low_seg in _BROWSER_APP_NAMES:
+                    mapped_targets.append(low_seg)
+            if len(mapped_targets) >= 2:
+                replies: list[str] = []
+                for tgt_item in mapped_targets:
+                    if tgt_item == "notepad":
+                        self._pause_notes_if_active()
+                    if tgt_item in _BROWSER_APP_NAMES:
+                        if self._browser is not None:
+                            self._browser.close()
+                            replies.append("Closed Chrome.")
+                        elif use_pw_mcp and self._mcp is not None:
+                            self._mcp.call_tool("browser_close", {})
+                            replies.append("Closed Chrome.")
+                        else:
+                            replies.append(self._app_closer(tgt_item))
+                    else:
+                        _k, single_msg = self._close_target_with_disambiguation(
+                            tgt_item, close_all=False
+                        )
+                        replies.append(single_msg)
+                combined_reply = " ".join(replies)
+                self._emit_action(
+                    "close_app", f"apps={','.join(mapped_targets)}", combined_reply[:120]
+                )
+                self._record_turn(cleaned, combined_reply)
+                return ResponderResult(
+                    reply=combined_reply,
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    model="local-app",
+                )
+
         close_m = _CLOSE_APP_RE.match(norm)
         if close_m:
             raw_close_arg = close_m.group(1).strip()
@@ -2610,6 +2683,8 @@ class FifiResponder:
             )
             app_target = _clean_action_target(stripped_close_arg)
             low_close = _singular_app_name(app_target)
+            if low_close in {"note", "notes", "node", "nodes"}:
+                low_close = "notepad"
             if low_close in _BROWSER_APP_NAMES:
                 self._pause_notes_if_active()
                 use_live_win = (
@@ -2749,10 +2824,17 @@ class FifiResponder:
                 model=model_used,
             )
 
-        if self._notes.active_mode and not _QUESTION_LIKE_RE.match(norm) and not re.match(
-            r"^(?:teach\b|save\s+a\s+skill\b|dim\b|set\s+brightness\b|turn\s+(?:up|down)\s+volume\b)",
-            norm,
-            re.IGNORECASE,
+        if (
+            self._notes.active_mode
+            and not _QUESTION_LIKE_RE.match(norm)
+            and not _NOTES_COMPLAINT_OR_ABORT_RE.search(norm)
+            and not _WINDOW_MAX_MIN_RE.match(norm)
+            and not re.match(
+                r"^(?:teach\b|save\s+a\s+skill\b|dim\b|set\s+brightness\b|"
+                r"turn\s+(?:up|down)\s+volume\b|close\b|open\b|switch\b|bring\b)",
+                norm,
+                re.IGNORECASE,
+            )
         ):
             reply = self._execute_notes_action("add", cleaned)
             self._emit_action("notes_action", f"ideate={cleaned[:60]!r}", reply)
@@ -3931,9 +4013,19 @@ class FifiResponder:
             app_arg = str(args.get("app_name") or "").strip()
             _kind, outcome = self._switch_to_target(app_arg)
         elif name == "notes_action":
-            act = str(args.get("action") or "start").strip()
+            act = str(args.get("action") or "start").strip().lower()
             content = str(args.get("content") or "").strip()
-            outcome = self._execute_notes_action(act, content)
+            has_notes_intent = bool(
+                not self._active_user_text
+                or (
+                    _EXPLICIT_NOTES_INTENT_RE.search(self._active_user_text)
+                    and not _NOTES_COMPLAINT_OR_ABORT_RE.search(self._active_user_text)
+                )
+            )
+            if act in {"start", "new", "add", "update", "reorganize"} and not has_notes_intent:
+                outcome = "Skipped opening or editing notes because you did not ask to take notes."
+            else:
+                outcome = self._execute_notes_action(act, content)
         elif name == "web_research":
             q = str(args.get("query") or "").strip()
             if not q:

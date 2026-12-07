@@ -63,6 +63,7 @@ from fifi.vision import (
     pause_active_media,
     perform_mouse_click,
     perform_mouse_scroll,
+    perform_window_gesture,
     render_gesture_debug_jpeg,
 )
 
@@ -1054,28 +1055,49 @@ class FifiDesktopApp:
         )
 
     def _handle_gesture(self, ev: GestureEvent) -> None:
-        if ev.gesture == "pinch_click":
+        if ev.gesture in {"left_click", "pinch_click"}:
             if perform_mouse_click("left"):
-                self._log.log("[FIFI GESTURE | pinch_click] Left clicked at cursor.")
+                self._log.log(f"[FIFI GESTURE | {ev.gesture}] Left clicked at cursor.")
                 self._recorder.record_event("gesture_click", button="left", hand=ev.hand)
-                self._bus.publish(ActionEvent("gesture_click", "left", "Left clicked via pinch."))
+                self._bus.publish(
+                    ActionEvent("gesture_click", "left", "Left clicked via finger push.")
+                )
             return
         if ev.gesture == "right_click":
             if perform_mouse_click("right"):
                 self._log.log("[FIFI GESTURE | right_click] Right clicked at cursor.")
                 self._recorder.record_event("gesture_click", button="right", hand=ev.hand)
                 self._bus.publish(
-                    ActionEvent("gesture_click", "right", "Right clicked via victory gesture.")
+                    ActionEvent("gesture_click", "right", "Right clicked via two-finger push.")
                 )
             return
-        if ev.gesture in {"scroll_up", "scroll_down"}:
-            direction: Literal["up", "down"] = "up" if ev.gesture == "scroll_up" else "down"
+        if ev.gesture in {"scroll_up", "scroll_down", "scroll_left", "scroll_right"}:
+            scroll_dir_map: dict[str, Literal["up", "down", "left", "right"]] = {
+                "scroll_up": "up",
+                "scroll_down": "down",
+                "scroll_left": "left",
+                "scroll_right": "right",
+            }
+            direction = scroll_dir_map[ev.gesture]
             if perform_mouse_scroll(direction):
                 self._log.log(f"[FIFI GESTURE | {ev.gesture}] Scrolled {direction}.")
                 self._recorder.record_event("gesture_scroll", direction=direction, hand=ev.hand)
                 self._bus.publish(
-                    ActionEvent("gesture_scroll", direction, f"Scrolled {direction} via gesture.")
+                    ActionEvent("gesture_scroll", direction, f"Scrolled {direction} via swipe.")
                 )
+            return
+        if ev.gesture in {
+            "window_maximize",
+            "window_restore",
+            "task_view",
+            "show_desktop",
+            "app_switch_prev",
+            "app_switch_next",
+        }:
+            outcome = perform_window_gesture(ev.gesture)
+            self._log.log(f"[FIFI GESTURE | {ev.gesture}] {outcome}")
+            self._recorder.record_event("gesture_window", action=ev.gesture, outcome=outcome)
+            self._bus.publish(ActionEvent("gesture_window", ev.gesture, outcome))
             return
         if ev.gesture != "open_palm":
             return

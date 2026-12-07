@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fifi.config import FifiConfig
+from fifi.config import FifiConfig, MCPConfig
 from fifi.core.app import FifiDesktopApp
 from fifi.core.memory import UserMemoryStore
 from fifi.core.notes import NoteManager
 from fifi.core.responder import FifiResponder, _parse_spoken_math, _strip_canned_tails
 from fifi.core.skills import SkillKnowledgeStore
 from fifi.providers.base import ChatMessage, LLMResponse, ToolCall, ToolDefinition
+from fifi.tools.mcp_bridge import MCPToolBridge
 from fifi.tools.screen import ScreenAwarenessEngine
 
 
@@ -350,3 +351,82 @@ def test_skip_ad_switching_tool_chaining_math_and_echo_guard(tmp_path: Path) -> 
     assert app._is_recent_tts_echo("5 times 525 equals 2625") is True
     assert app._is_recent_tts_echo("stop") is False
     assert app._is_recent_tts_echo("open youtube and search music") is False
+
+
+def test_unrequested_notes_blocked_complaints_exit_and_compound_close_and_shrink(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    closed_apps: list[str] = []
+    win_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        "fifi.core.responder.control_desktop_window",
+        lambda tgt, act: win_calls.append((tgt, act)) or f"{act} {tgt}".strip(),
+    )
+
+    class _BadNotesLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def healthcheck(self) -> bool:
+            return True
+
+        def chat(
+            self,
+            messages: list[ChatMessage],
+            tools: list[ToolDefinition] | None = None,
+        ) -> LLMResponse:
+            del messages, tools
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="n1",
+                            name="notes_action",
+                            arguments={"action": "new", "content": "Ranking criteria"},
+                        )
+                    ],
+                    model="fake",
+                )
+            return LLMResponse(content="Done.", model="fake")
+
+    notes = NoteManager(notes_dir=tmp_path / "notes")
+    bridge = MCPToolBridge(MCPConfig(enabled=True))
+    try:
+        resp = FifiResponder(
+            llm=_BadNotesLLM(),  # type: ignore[arg-type]
+            notes=notes,
+            skills=SkillKnowledgeStore(user_dir=tmp_path / "skills"),
+            mcp_bridge=bridge,
+            app_closer=lambda name: closed_apps.append(name) or f"Closed {name}.",
+            window_lister=lambda _t: [],
+            notepad_writer=lambda _txt, _new_tab: "Updated Notepad",
+        )
+        # 1) Tool filtering omits notes_action when prompt doesn't mention notes/notepad.
+        tools = resp._tools_for_turn("Let's rank the calculator")
+        assert "notes_action" not in {t.name for t in tools}
+
+        # 2) Even if LLM hallucinates notes_action, _run_tool blocks it unless explicitly requested.
+        resp.answer("Let's rank the calculator")
+        assert notes.active_mode is False
+
+        # 3) When active notes mode IS started, complaints exit note mode cleanly instead of adding.
+        resp.answer("Take notes on Q4 release plan")
+        assert notes.active_mode is True
+        complaint = resp.answer("I did not ask you to spin up notes")
+        assert notes.active_mode is False
+        assert "stopped note-taking" in complaint.reply.lower()
+
+        # 4) Compound close ("close the notes, close the calculator please") closes both cleanly.
+        notes.set_active_mode(True)
+        res_close = resp.answer("close the notes, close the calculator please")
+        assert notes.active_mode is False
+        assert closed_apps == ["notepad", "calculator"]
+        assert "notepad" in res_close.reply.lower() and "calculator" in res_close.reply.lower()
+
+        # 5) "shrink the calculator" routes cleanly to window shrink control.
+        resp.answer("shrink the calculator")
+        assert win_calls[-1] == ("calculator", "shrink")
+    finally:
+        bridge.close()

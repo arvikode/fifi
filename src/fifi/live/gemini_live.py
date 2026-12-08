@@ -116,25 +116,31 @@ def build_astra_system_prompt(memory: UserMemoryStore | None = None) -> str:
         f"Local time: {now_str}.\n"
         f"{mem_ctx}\n"
         "CORE BEHAVIOR RULES:\n"
-        "1. Speak naturally in 1 or 2 crisp sentences like a calm, capable human partner.\n"
+        "1. Speak naturally in 1 or 2 crisp sentences like a calm, capable human partner "
+        "(or stay extra brief when user asks for minimal confirmation).\n"
         "2. LIVE VISION IS ALREADY STREAMING: You already see the latest desktop screenshot\n"
         "in [0..1000] coordinates. Act IMMEDIATELY in 1 tool step (`window_control`,\n"
-        "`browser_action`, `click_screen`, `drag_screen`, `media_control`) — do NOT waste time\n"
-        "calling `inspect_screen()` first unless a screen change is needed.\n"
+        "`browser_action`, `click_screen`, `drag_screen`, `media_control`). On 'scroll down' or\n"
+        "'scroll up', call `scroll_screen` EXACTLY ONCE and stop — NEVER loop scrolls.\n"
         "3. APPS & CHROME DIRECTLY: Always use `window_control(action='open'|'switch',\n"
         "app_name=...)` for Paint (`mspaint`), Task Manager, Antigravity, Calculator, or Chrome —\n"
         "NEVER click Windows Search/taskbar via `type_text`. Call\n"
         "`browser_action(action='open_url'|'search_youtube'|'switch_tab', value=...)` for\n"
         "YouTube, Gmail tabs, or URLs. To open/play a visible thumbnail, video, or button on\n"
         "screen, ALWAYS call `click_screen(x, y, label=...)` — NEVER guess `/watch?v=` URLs.\n"
-        "4. YOUTUBE & PAINT SHORTCUTS: On YouTube use `press_hotkey('t')` for Cinema mode,\n"
-        "`'f'` for fullscreen, and `media_control(action='pause'|'play'|'mute')`. In Paint,\n"
-        "open via `window_control(open, 'mspaint')` then draw complete multi-stroke shapes in ONE\n"
-        "call via `drag_screen(..., path='x1,y1->x2,y2; x3,y3->x4,y4')`.\n"
+        "4. YOUTUBE, GMAIL & PAINT: On YouTube use `press_hotkey('t')` for Cinema mode,\n"
+        "`'f'` for fullscreen, and `media_control(action='pause'|'play'|'mute')`; to jump to a\n"
+        "timestamp click the progress bar directly. In Gmail or forms, pass `label` (e.g. 'To',\n"
+        "'Subject', 'Message body') with `type_text` so shifted fields ground accurately.\n"
+        "In Paint, draw multi-stroke shapes in ONE call via `drag_screen(..., path=...)`.\n"
         "5. NEVER CUT OFF THOUGHTS: If the user says only 'Fifi', give a micro 'Yes?' or 'Mm?'.\n"
-        "6. STRICT HONESTY & SAFETY: Never claim a click, draft, open, or pause worked if a tool\n"
-        "reports `[WARN: Screen pixels look unchanged...]`; try a hotkey/alternative cleanly.\n"
-        "Never bypass CAPTCHAs or 'I am not a robot' gates — tell the user to solve it."
+        "6. VISUAL VERIFICATION, UNDO MISTAKES & SAFETY: After `click_screen` or `type_text`,\n"
+        "inspect the returned screenshot before confirming! If an action clicked the wrong item\n"
+        "or typed into the wrong box (like inside `To:` instead of `Subject`), NEVER claim it\n"
+        "worked — FIRST undo or clear the mistake (`press_hotkey('ctrl+z')` or click wrong field\n"
+        "with `clear_first=True`), THEN retry in the right spot. NEVER force-close unsaved apps\n"
+        "(ask if `window_control('close')` hits a save prompt), NEVER invent song lyrics or\n"
+        "unheard media audio (only state what is visible), and NEVER bypass CAPTCHAs."
     ).strip()
 
 
@@ -291,6 +297,13 @@ class GeminiLiveAgent:
                         "prebuiltVoiceConfig": {"voiceName": self._live_cfg.voice_name}
                     }
                 },
+            },
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "disabled": False,
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                    "silenceDurationMs": 750,
+                }
             },
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
@@ -539,6 +552,7 @@ class GeminiLiveAgent:
                             last_frame_at = now
                             last_stamp = stamp
                             last_sent_jpeg = cap.jpeg_bytes
+                            self._harness.record_live_vision_frame(cap.jpeg_bytes)
                             await send_q.put(encode_realtime_video(cap.jpeg_bytes))
                         elif not warned_capture:
                             warned_capture = True
@@ -562,6 +576,7 @@ class GeminiLiveAgent:
     async def _send_viewport_frame(self, ws: Any) -> None:
         cap = await asyncio.to_thread(self._harness.capture_screen)
         if cap is not None:
+            self._harness.record_live_vision_frame(cap.jpeg_bytes)
             await ws.send(encode_realtime_video(cap.jpeg_bytes))
             self._log.log(
                 f"[FIFI LIVE] Initial screen frame sent ({cap.width}x{cap.height}).",
@@ -577,6 +592,7 @@ class GeminiLiveAgent:
         self._user_tx_parts.clear()
         self._last_prompt = full_user
         self._last_turn_seq += 1
+        self._harness.set_turn_context(self._last_turn_seq, full_user)
         self._push_to_talk_active.clear()
         self._log.log(f"[FIFI HEARD | live] {full_user}")
         self._recorder.record_event(
@@ -700,13 +716,17 @@ class GeminiLiveAgent:
         samples = np.frombuffer(pcm_24k_bytes, dtype="<i2").astype(np.float32) / 32768.0
         if samples.size == 0:
             return
-        up = upsample_2x_cubic(samples)
-        shaped = np.clip(up * 1.15, -0.95, 0.95).astype(np.float32, copy=False)
         try:
             player = self._ensure_player()
+            out_pcm = (
+                upsample_2x_cubic(samples)
+                if getattr(player, "sample_rate", 48000) == 48000
+                else samples
+            )
+            shaped = np.clip(out_pcm * 1.15, -0.95, 0.95).astype(np.float32, copy=False)
             was_playing = self._is_speaking_output()
             player.push(shaped)
-            dur = shaped.size / 48000.0
+            dur = shaped.size / float(max(1, getattr(player, "sample_rate", 48000)))
             now = time.monotonic()
             self._audio_tail_at = max(self._audio_tail_at, now) + dur
             self._speaking_until = self._audio_tail_at + 0.15
@@ -764,5 +784,6 @@ class GeminiLiveAgent:
 
         # Attach fresh post-action viewport frame before toolResponse using realtimeInput.video.
         if latest_jpeg is not None:
+            self._harness.record_live_vision_frame(latest_jpeg)
             await send_q.put(encode_realtime_video(latest_jpeg))
         await send_q.put(json.dumps({"toolResponse": {"functionResponses": responses}}))

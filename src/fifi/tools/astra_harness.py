@@ -2,26 +2,32 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import ctypes.wintypes
 import io
+import json
 import re
 import sys
 import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus
 
+import httpx
+import numpy as np
 from PIL import Image, ImageGrab
 
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import SafetyConfig
-from fifi.core.memory import UserMemoryStore
-from fifi.core.notes import NoteManager
 from fifi.providers.base import ToolDefinition
+
+if TYPE_CHECKING:
+    from fifi.core.memory import UserMemoryStore
+    from fifi.core.notes import NoteManager
 from fifi.tools.apps import close_desktop_app, open_desktop_app
 from fifi.tools.desktop_harness import (
     _dpi_aware_context,
@@ -435,6 +441,169 @@ def list_visible_windows_labeled(
         return list_visible_windows(exclude_hwnds, limit)
 
 
+def jpegs_mean_diff(pre_jpeg: bytes | None, post_jpeg: bytes | None) -> float:
+    """Measure mean 0..255 luma delta across 64x36 thumbnails to detect unchanged screens."""
+    if pre_jpeg is None or post_jpeg is None:
+        return 99.0
+    if pre_jpeg == post_jpeg:
+        return 0.0
+    try:
+        img_a = Image.open(io.BytesIO(pre_jpeg)).convert("L").resize((64, 36))
+        img_b = Image.open(io.BytesIO(post_jpeg)).convert("L").resize((64, 36))
+        arr_a = np.asarray(img_a, dtype=np.float32)
+        arr_b = np.asarray(img_b, dtype=np.float32)
+        return float(np.mean(np.abs(arr_a - arr_b)))
+    except Exception:
+        return 99.0
+
+
+def _parse_drag_path(
+    path_text: str,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Parse `'x1,y1->x2,y2; ...'` or `'x1,y1->x2,y2->x3,y3'` stroke sequences."""
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for chain in path_text.split(";"):
+        pts: list[tuple[float, float]] = []
+        for raw_pt in chain.split("->"):
+            coords = re.findall(r"-?\d+(?:\.\d+)?", raw_pt)
+            if len(coords) >= 2:
+                pts.append((float(coords[0]), float(coords[1])))
+        for idx in range(len(pts) - 1):
+            segments.append((pts[idx], pts[idx + 1]))
+    return segments
+
+
+def refine_click_target_via_flash(
+    jpeg_bytes: bytes,
+    label: str,
+    hint_xy: tuple[int, int],
+    *,
+    api_key: str,
+    model_id: str = "gemini-3.6-flash",
+    client: httpx.Client | None = None,
+) -> tuple[int, int] | None:
+    """Refine exact [0..1000] click center using fast non-thinking Flash vision grounding."""
+    if not api_key or not label.strip() or not jpeg_bytes:
+        return None
+    prompt = (
+        f'Find exact pixel center of UI target "{label}" on this desktop screenshot '
+        f'(normalized 0..1000 coordinates; rough hint near {hint_xy}). '
+        'Return ONLY raw JSON {"x": int, "y": int} with no markdown.'
+    )
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
+                            "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                        }
+                    },
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 40,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_id}:generateContent"
+    )
+    own_client = client is None
+    http = client or httpx.Client(timeout=4.5)
+    try:
+        resp = http.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        txt = str(data["candidates"][0]["content"]["parts"][0]["text"])
+        m = re.search(r"\{[^}]+\}", txt)
+        if not m:
+            return None
+        parsed = json.loads(m.group(0))
+        rx = max(0, min(1000, round(float(parsed["x"]))))
+        ry = max(0, min(1000, round(float(parsed["y"]))))
+        return rx, ry
+    except Exception:
+        return None
+    finally:
+        if own_client:
+            http.close()
+
+
+def _switch_chrome_tab_via_uia(
+    query: str,
+    click_fn: Callable[[int, int, str, int], bool],
+) -> str | None:
+    """Switch directly to a named Chrome tab via shallow Windows UIA TabItem lookup."""
+    if sys.platform != "win32":
+        return None
+    hwnd = focus_window_reliable("chrome")
+    if not hwnd:
+        return None
+    raw_q = query.strip().lower()
+    if raw_q in {"", "next", "prev", "previous", "other"} or raw_q.isdigit():
+        return None
+
+    alias_terms: dict[str, tuple[str, ...]] = {
+        "gmail": ("gmail", "inbox", "mail"),
+        "inbox": ("inbox", "gmail", "mail"),
+        "mail": ("gmail", "inbox", "mail"),
+        "yt": ("youtube",),
+        "youtube": ("youtube",),
+        "ai studio": ("ai studio", "aistudio"),
+    }
+    needles = alias_terms.get(raw_q, (raw_q,))
+    try:
+        import uiautomation as auto
+
+        tabs: list[tuple[str, Any]] = []
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return None
+            queue_nodes: list[tuple[Any, int]] = [(root, 0)]
+            visited = 0
+            while queue_nodes and visited < 180:
+                node, depth = queue_nodes.pop(0)
+                visited += 1
+                ctype = str(getattr(node, "ControlTypeName", "") or "")
+                cname = str(getattr(node, "Name", "") or "").strip()
+                if ctype == "TabItemControl" and cname:
+                    tabs.append((cname, node))
+                elif depth < 6 and ctype not in {"DocumentControl", "CustomControl"}:
+                    with contextlib.suppress(Exception):
+                        for child in node.GetChildren():
+                            queue_nodes.append((child, depth + 1))
+
+            if not tabs:
+                return None
+            for tab_name, tab_node in tabs:
+                low_name = tab_name.lower()
+                if any(n in low_name for n in needles):
+                    with contextlib.suppress(Exception):
+                        sel = tab_node.GetSelectionItemPattern()
+                        if sel is not None:
+                            sel.Select()
+                            return f"Switched Chrome tab to '{tab_name}'."
+                    with contextlib.suppress(Exception):
+                        rc = tab_node.BoundingRectangle
+                        if rc and rc.width() > 4 and rc.height() > 4:
+                            cx = int((rc.left + rc.right) // 2)
+                            cy = int((rc.top + rc.bottom) // 2)
+                            if click_fn(cx, cy, "left", 1):
+                                return f"Switched Chrome tab to '{tab_name}'."
+            titles = ", ".join(t[0][:36] for t in tabs[:7])
+            return f"No open Chrome tab matched {query!r}. Open tabs: {titles}."
+    except Exception:
+        return None
+
+
 def astra_tool_definitions() -> list[ToolDefinition]:
     """Return the lean universal Astra toolset (vision-grounded desktop + browser control)."""
     return [
@@ -470,8 +639,8 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="drag_screen",
             description=(
-                "Click and drag from [start_x, start_y] to [end_x, end_y] (0..1000) to draw "
-                "shapes/lines in Paint, move sliders, or drag selections."
+                "Click and drag from [start_x, start_y] to [end_x, end_y] (0..1000) OR draw "
+                "multiple Paint strokes in ONE call using `path='x1,y1->x2,y2; x3,y3->x4,y4'`."
             ),
             parameters={
                 "type": "object",
@@ -480,6 +649,12 @@ def astra_tool_definitions() -> list[ToolDefinition]:
                     "start_y": {"type": "integer", "description": "Start y 0..1000"},
                     "end_x": {"type": "integer", "description": "End x 0..1000"},
                     "end_y": {"type": "integer", "description": "End y 0..1000"},
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Optional multi-stroke Paint path like '300,300->400,400; ...'"
+                        ),
+                    },
                     "label": {"type": "string", "description": "What is being drawn or dragged"},
                 },
                 "required": ["start_x", "start_y", "end_x", "end_y", "label"],
@@ -510,7 +685,9 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="type_text",
             description=(
-                "Type text (optionally clicking [x, y] first) and submit with Enter by default."
+                "Type into an already-visible text field, search bar, email compose field, or "
+                "editor. NEVER use on taskbar/Start search to open apps (use window_control), "
+                "and NEVER use to type Chrome URLs (use browser_action)."
             ),
             parameters={
                 "type": "object",
@@ -560,8 +737,10 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="browser_action",
             description=(
-                "Fast Chrome/Edge actions: open_url, search_youtube, search_web, back, forward, "
-                "refresh, new_tab, close_tab, switch_tab."
+                "PREFERRED way to control Chrome: open_url (top-level sites like youtube.com or "
+                "gmail.com — NEVER guess deep /watch?v= video URLs; use click_screen on visible "
+                "videos!), search_youtube, search_web, back, forward, refresh, new_tab, close_tab, "
+                "switch_tab (finds tab by name like 'Gmail' or 'Inbox')."
             ),
             parameters={
                 "type": "object",
@@ -584,8 +763,9 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="window_control",
             description=(
-                "Manage Windows desktop apps and window size: open, switch, close, maximize, "
-                "minimize, restore (original size), fullscreen, snap_left, snap_right, list_open."
+                "PREFERRED way to open, switch to, close, maximize, minimize, restore, fullscreen, "
+                "or snap ANY Windows app (chrome, mspaint/paint, task manager, calculator, "
+                "notepad, antigravity, explorer) or list_open."
             ),
             parameters={
                 "type": "object",
@@ -675,6 +855,13 @@ class AstraHarness:
         click_fn: Callable[[int, int, str, int], bool] | None = None,
         drag_fn: Callable[[int, int, int, int], bool] | None = None,
         scroll_fn: Callable[[int, int, str, int], bool] | None = None,
+        live_api_key: str = "",
+        vision_model: str = "gemini-3.6-flash",
+        vision_refine_fn: Callable[
+            [bytes, str, tuple[int, int]], tuple[int, int] | None
+        ]
+        | None = None,
+        tab_switch_fn: Callable[[str], str | None] | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
@@ -683,7 +870,7 @@ class AstraHarness:
         self._audio_meter = audio_meter or WindowsAudioMeter()
         self._search_engine = search_engine
         self._capture_fn = capture_fn or (
-            lambda: capture_viewport_screenshot(max_width=1024, quality=75)
+            lambda: capture_viewport_screenshot(max_width=960, quality=68)
         )
         self._fg_fn = fg_fn
         self._windows_fn = windows_fn
@@ -693,6 +880,32 @@ class AstraHarness:
         self._drag_fn = drag_fn or _perform_win32_mouse_drag
         self._scroll_fn = scroll_fn or (
             lambda px, py, dr, amt: _perform_win32_scroll(px, py, direction=dr, amount=amt)
+        )
+        self._http_client: httpx.Client | None = (
+            httpx.Client(timeout=4.5)
+            if live_api_key and vision_refine_fn is None
+            else None
+        )
+        if vision_refine_fn is not None:
+            self._vision_refine_fn: Callable[
+                [bytes, str, tuple[int, int]], tuple[int, int] | None
+            ] | None = vision_refine_fn
+        elif live_api_key and self._http_client is not None:
+            http_ref = self._http_client
+            self._vision_refine_fn = (
+                lambda jpg, lbl, hint: refine_click_target_via_flash(
+                    jpg,
+                    lbl,
+                    hint,
+                    api_key=live_api_key,
+                    model_id=vision_model,
+                    client=http_ref,
+                )
+            )
+        else:
+            self._vision_refine_fn = None
+        self._tab_switch_fn = tab_switch_fn or (
+            lambda q: _switch_chrome_tab_via_uia(q, self._click_fn)
         )
         self._own_hwnds: set[int] = set()
 
@@ -736,9 +949,13 @@ class AstraHarness:
         return None
 
     def _safe_click_bounds(
-        self, x_norm: int | float, y_norm: int | float
+        self,
+        x_norm: int | float,
+        y_norm: int | float,
+        *,
+        cached_cap: ViewportCapture | None = None,
     ) -> tuple[int, int, ViewportCapture | None]:
-        cap = self._capture_fn()
+        cap = cached_cap if cached_cap is not None else self._capture_fn()
         bounds = (
             (cap.origin_x, cap.origin_y, cap.width, cap.height)
             if cap is not None
@@ -789,35 +1006,95 @@ class AstraHarness:
             y_val = float(params.get("y", 500))
             btn = str(params.get("button") or "left").lower()
             clicks = int(params.get("clicks") or 1)
-            px, py, _pre = self._safe_click_bounds(x_val, y_val)
+            fg_before = self._fg_fn()[0]
+            px, py, pre = self._safe_click_bounds(x_val, y_val)
             ok = self._click_fn(px, py, btn, clicks)
-            time.sleep(0.42)
+            time.sleep(0.22)
             post = self._capture_fn()
+            fg_after = self._fg_fn()[0]
+
+            # Self-healing click refinement when initial coordinates left screen unchanged.
+            refined_xy: tuple[int, int] | None = None
+            diff = jpegs_mean_diff(
+                pre.jpeg_bytes if pre else None,
+                post.jpeg_bytes if post else None,
+            )
+            if (
+                ok
+                and btn == "left"
+                and clicks == 1
+                and label
+                and fg_before == fg_after
+                and diff < 1.1
+                and self._vision_refine_fn is not None
+                and pre is not None
+            ):
+                refined_xy = self._vision_refine_fn(
+                    pre.jpeg_bytes,
+                    label,
+                    (round(x_val), round(y_val)),
+                )
+                if refined_xy is not None and (
+                    abs(refined_xy[0] - x_val) >= 12 or abs(refined_xy[1] - y_val) >= 12
+                ):
+                    rpx, rpy, _ = self._safe_click_bounds(
+                        refined_xy[0], refined_xy[1], cached_cap=pre
+                    )
+                    ok = self._click_fn(rpx, rpy, btn, clicks)
+                    time.sleep(0.24)
+                    post = self._capture_fn()
+                    fg_after = self._fg_fn()[0]
+                    diff = jpegs_mean_diff(
+                        pre.jpeg_bytes,
+                        post.jpeg_bytes if post else None,
+                    )
+
             summary = self.describe_viewport_and_apps()
+            warn_note = ""
+            if ok and fg_before == fg_after and diff < 1.1:
+                warn_note = (
+                    "\n[WARN: Screen pixels look unchanged after click — target likely missed. "
+                    "Do NOT claim it succeeded; check screenshot or use a shortcut.]"
+                )
+            at_lbl = (
+                f" (refined to {refined_xy})"
+                if refined_xy is not None and diff >= 1.1
+                else ""
+            )
             msg = (
-                f"Clicked {label or f'({int(x_val)}, {int(y_val)})'}."
+                f"Clicked {label or f'({int(x_val)}, {int(y_val)})'}{at_lbl}."
                 if ok
                 else f"Failed to click {label or 'screen coordinates'}."
             )
             return HarnessToolOutcome(
-                text=f"{msg}\n{summary}",
+                text=f"{msg}{warn_note}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
             )
 
         if name == "drag_screen":
-            sx, sy, _ = self._safe_click_bounds(
-                float(params.get("start_x", 500)), float(params.get("start_y", 500))
-            )
-            ex, ey, _ = self._safe_click_bounds(
-                float(params.get("end_x", 600)), float(params.get("end_y", 600))
-            )
             lbl = str(params.get("label") or "drag").strip()
-            ok = self._drag_fn(sx, sy, ex, ey)
-            time.sleep(0.32)
+            path_txt = str(params.get("path") or "").strip()
+            segments = _parse_drag_path(path_txt) if path_txt else []
+            if not segments:
+                segments = [
+                    (
+                        (float(params.get("start_x", 500)), float(params.get("start_y", 500))),
+                        (float(params.get("end_x", 600)), float(params.get("end_y", 600))),
+                    )
+                ]
+            ok = True
+            for (raw_sx, raw_sy), (raw_ex, raw_ey) in segments[:12]:
+                sx, sy, _ = self._safe_click_bounds(raw_sx, raw_sy)
+                ex, ey, _ = self._safe_click_bounds(raw_ex, raw_ey)
+                if not self._drag_fn(sx, sy, ex, ey):
+                    ok = False
+                if len(segments) > 1:
+                    time.sleep(0.04)
+            time.sleep(0.20)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
-            msg = f"Dragged {lbl}." if ok else f"Failed to drag {lbl}."
+            msg = f"Dragged {lbl} ({len(segments)} stroke(s))." if ok else f"Failed drag {lbl}."
             return HarnessToolOutcome(
                 text=f"{msg}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
@@ -831,7 +1108,7 @@ class AstraHarness:
             y_val = float(params.get("y", 500))
             px, py, _pre = self._safe_click_bounds(x_val, y_val)
             ok = self._scroll_fn(px, py, direction, amount)
-            time.sleep(0.35)
+            time.sleep(0.22)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
             msg = f"Scrolled {direction}.\n{summary}" if ok else f"Could not scroll {direction}."
@@ -847,17 +1124,42 @@ class AstraHarness:
                 return HarnessToolOutcome(text="Provide non-empty text to type.")
             press_enter = bool(params.get("press_enter", True))
             clear_first = bool(params.get("clear_first", False))
+            low_txt = text.strip().lower()
+            app_launch_names = {
+                "paint",
+                "mspaint",
+                "ms paint",
+                "task manager",
+                "taskmgr",
+                "calculator",
+                "calc",
+                "notepad",
+                "chrome",
+                "explorer",
+                "cmd",
+                "terminal",
+            }
+            y_hint = float(params["y"]) if params.get("y") is not None else -1.0
+            if y_hint >= 930.0 and low_txt in app_launch_names:
+                return self._handle_window_control("open", text.strip())
+            if 0.0 <= y_hint <= 95.0 and press_enter:
+                _, _, fg_proc, _ = self._fg_fn()
+                if fg_proc.lower() in _BROWSER_PROCESS_HINTS and (
+                    low_txt.startswith(("http://", "https://"))
+                    or ("." in low_txt and " " not in low_txt)
+                ):
+                    return self._handle_browser_action("open_url", text.strip())
             if params.get("x") is not None and params.get("y") is not None:
                 px, py, _ = self._safe_click_bounds(float(params["x"]), float(params["y"]))
                 self._click_fn(px, py, "left", 1)
-                time.sleep(0.12)
+                time.sleep(0.08)
             if clear_first:
                 send_desktop_hotkey("ctrl+a")
-                time.sleep(0.05)
+                time.sleep(0.04)
                 send_hotkey(0x08)  # VK_BACK
-                time.sleep(0.05)
+                time.sleep(0.04)
             ok = send_unicode_text(text, press_enter=press_enter)
-            time.sleep(0.48)
+            time.sleep(0.26)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
             return HarnessToolOutcome(
@@ -1058,11 +1360,11 @@ class AstraHarness:
                 # Open cleanly inside the existing Chrome window without clobbering current tab.
                 send_desktop_hotkey("ctrl+t")
                 time.sleep(0.15)
-            time.sleep(0.10)
-            send_desktop_hotkey("ctrl+l")
             time.sleep(0.08)
+            send_desktop_hotkey("ctrl+l")
+            time.sleep(0.06)
             send_unicode_text(url, press_enter=True)
-            time.sleep(0.85)
+            time.sleep(0.55)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
             host = urllib.parse.urlparse(url).netloc or url
@@ -1071,6 +1373,27 @@ class AstraHarness:
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
             )
+
+        if act == "switch_tab":
+            if value.strip():
+                uia_msg = self._tab_switch_fn(value)
+                if uia_msg is not None:
+                    time.sleep(0.20)
+                    post = self._capture_fn()
+                    return HarnessToolOutcome(
+                        text=f"{uia_msg}\n{self.describe_viewport_and_apps()}",
+                        screenshot_jpeg=post.jpeg_bytes if post else None,
+                        viewport_summary=self.describe_viewport_and_apps(),
+                    )
+            if value.strip().isdigit() and 1 <= int(value.strip()) <= 8:
+                msg = send_desktop_hotkey(f"ctrl+{value.strip()}")
+                time.sleep(0.20)
+                post = self._capture_fn()
+                return HarnessToolOutcome(
+                    text=f"{msg}\n{self.describe_viewport_and_apps()}",
+                    screenshot_jpeg=post.jpeg_bytes if post else None,
+                    viewport_summary=self.describe_viewport_and_apps(),
+                )
 
         if use_pw and self._mcp is not None:
             if act == "back":
@@ -1117,7 +1440,7 @@ class AstraHarness:
         if hk is None:
             return HarnessToolOutcome(text=f"Unknown browser_action '{raw_action}'.")
         msg = send_desktop_hotkey(hk)
-        time.sleep(0.35)
+        time.sleep(0.22)
         post = self._capture_fn()
         return HarnessToolOutcome(
             text=msg,
@@ -1194,7 +1517,7 @@ class AstraHarness:
         else:
             return HarnessToolOutcome(text=f"Unknown window_control action '{raw_action}'.")
 
-        time.sleep(0.35)
+        time.sleep(0.22)
         post = self._capture_fn()
         return HarnessToolOutcome(
             text=f"{res}\n{self.describe_viewport_and_apps()}",

@@ -157,6 +157,8 @@ class FifiDesktopApp:
                 notes=self._responder._notes,
                 audio_meter=self._audio_meter,
                 search_engine=config.mcp.search_engine,
+                live_api_key=config.live.api_key,
+                vision_model=config.live.vision_model,
             )
             if self._use_astra_live
             else None

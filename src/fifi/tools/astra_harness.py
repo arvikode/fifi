@@ -23,12 +23,15 @@ from PIL import Image, ImageGrab
 
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import SafetyConfig
+from fifi.core.improvement import ImprovementEntry, ImprovementStore
+from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_astra
 from fifi.providers.base import ToolDefinition
 
 if TYPE_CHECKING:
     from fifi.core.memory import UserMemoryStore
     from fifi.core.notes import NoteManager
 from fifi.tools.apps import close_desktop_app, open_desktop_app
+from fifi.tools.cua_bridge import CuaDriverBridge
 from fifi.tools.desktop_harness import (
     _dpi_aware_context,
     control_desktop_window,
@@ -457,6 +460,34 @@ def jpegs_mean_diff(pre_jpeg: bytes | None, post_jpeg: bytes | None) -> float:
         return 99.0
 
 
+def jpegs_region_diff(
+    pre_jpeg: bytes | None,
+    post_jpeg: bytes | None,
+    x_norm: float,
+    y_norm: float,
+    *,
+    rx_norm: float = 170.0,
+    ry_norm: float = 110.0,
+) -> float:
+    """Measure mean 0..255 luma delta in a tight [0..1000] crop around `(x_norm, y_norm)`."""
+    if pre_jpeg is None or post_jpeg is None:
+        return 99.0
+    if pre_jpeg == post_jpeg:
+        return 0.0
+    try:
+        img_a = Image.open(io.BytesIO(pre_jpeg)).convert("L").resize((320, 180))
+        img_b = Image.open(io.BytesIO(post_jpeg)).convert("L").resize((320, 180))
+        x1 = max(0, int(((x_norm - rx_norm) / 1000.0) * 320))
+        y1 = max(0, int(((y_norm - ry_norm) / 1000.0) * 180))
+        x2 = min(320, max(x1 + 8, int(((x_norm + rx_norm) / 1000.0) * 320)))
+        y2 = min(180, max(y1 + 6, int(((y_norm + ry_norm) / 1000.0) * 180)))
+        arr_a = np.asarray(img_a.crop((x1, y1, x2, y2)), dtype=np.float32)
+        arr_b = np.asarray(img_b.crop((x1, y1, x2, y2)), dtype=np.float32)
+        return float(np.mean(np.abs(arr_a - arr_b)))
+    except Exception:
+        return 99.0
+
+
 def _parse_drag_path(
     path_text: str,
 ) -> list[tuple[tuple[float, float], tuple[float, float]]]:
@@ -558,10 +589,30 @@ def _get_focused_uia_label() -> str:
         return ""
 
 
+_CHROME_BAR_TERMS = (
+    "address",
+    "omnibox",
+    "url",
+    "tab",
+    "back",
+    "forward",
+    "refresh",
+    "reload",
+    "bookmark",
+    "extension",
+    "close",
+    "minimize",
+    "maximize",
+)
+
+
 def _find_uia_target_norm_xy(
     hwnd: int,
     label: str,
     bounds: tuple[int, int, int, int],
+    *,
+    editable_only: bool = False,
+    hint_xy: tuple[int, int] | None = None,
 ) -> tuple[int, int] | None:
     """Locate a named interactive control inside `hwnd` via bounded Windows UIA search."""
     if sys.platform != "win32" or not hwnd or not label.strip():
@@ -575,14 +626,20 @@ def _find_uia_target_norm_xy(
     if not clean_lbl:
         return None
     needles = _UIA_MATCH_ALIASES.get(clean_lbl, (clean_lbl,))
-    allowed_types = {
-        "EditControl",
-        "ComboBoxControl",
-        "ButtonControl",
-        "MenuItemControl",
-        "HyperlinkControl",
-        "DocumentControl",
-    }
+    short_exact_only = len(clean_lbl) <= 3
+    allow_top_bar = any(tok in clean_lbl for tok in _CHROME_BAR_TERMS)
+    allowed_types = (
+        {"EditControl", "ComboBoxControl", "DocumentControl"}
+        if editable_only
+        else {
+            "EditControl",
+            "ComboBoxControl",
+            "ButtonControl",
+            "MenuItemControl",
+            "HyperlinkControl",
+            "DocumentControl",
+        }
+    )
     try:
         import uiautomation as auto
 
@@ -603,9 +660,13 @@ def _find_uia_target_norm_xy(
                     rank: int | None = None
                     if any(cname == n for n in needles):
                         rank = 0
-                    elif any(re.search(rf"\b{re.escape(n)}\b", cname) for n in needles if n):
+                    elif not short_exact_only and any(
+                        re.search(rf"\b{re.escape(n)}\b", cname) for n in needles if len(n) >= 4
+                    ):
                         rank = 1
-                    elif any(n in cname for n in needles if len(n) >= 4):
+                    elif not short_exact_only and any(
+                        n in cname for n in needles if len(n) >= 4
+                    ):
                         rank = 2
                     if rank is not None:
                         with contextlib.suppress(Exception):
@@ -622,6 +683,15 @@ def _find_uia_target_norm_xy(
                                         0,
                                         min(1000, round(((cy - oy) / max(1, h - 1)) * 1000)),
                                     )
+                                    # Reject Chrome top toolbar / extension icons for page targets.
+                                    if ny < 105 and not allow_top_bar:
+                                        continue
+                                    if (
+                                        hint_xy is not None
+                                        and hint_xy[1] >= 120
+                                        and abs(ny - hint_xy[1]) > 340
+                                    ):
+                                        continue
                                     if ctype in {"EditControl", "ComboBoxControl"} and rank == 0:
                                         return nx, ny
                                     if best is None or rank < best[0]:
@@ -788,10 +858,22 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="inspect_screen",
             description=(
-                "Capture a fresh screenshot of what is currently visible on screen along with "
-                "the active window title and open background windows."
+                "Capture a fresh screenshot of what is currently visible on screen, active "
+                "window title, open background windows, and optionally inspect UI element "
+                "coordinates matching `query` via CUA."
             ),
-            parameters={"type": "object", "properties": {}},
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Optional UI element label to search in the active window (e.g. "
+                            "'Subject', 'To', 'Send', 'Search')"
+                        ),
+                    }
+                },
+            },
         ),
         ToolDefinition(
             name="click_screen",
@@ -1017,17 +1099,27 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="memory_or_notes",
             description=(
-                "Save preferences or structured Notepad notes only when explicitly asked."
+                "Persist preferences/rules, save learned workflow skills, log user feedback, "
+                "or manage Notepad notes."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "remember, rule, forget, note_start, note_add, note_stop",
+                        "description": (
+                            "remember, rule, forget, skill_save, feedback, "
+                            "note_start, note_add, note_stop"
+                        ),
                     },
-                    "key": {"type": "string", "description": "Preference key or topic"},
-                    "value": {"type": "string", "description": "Value, rule, or note thought"},
+                    "key": {
+                        "type": "string",
+                        "description": "Preference key, skill slug, or topic",
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "Rule, skill guidance, feedback, or note",
+                    },
                 },
                 "required": ["action"],
             },
@@ -1045,6 +1137,8 @@ class AstraHarness:
         safety: SafetyConfig | None = None,
         memory: UserMemoryStore | None = None,
         notes: NoteManager | None = None,
+        skills: SkillKnowledgeStore | None = None,
+        improvements: ImprovementStore | None = None,
         audio_meter: WindowsAudioMeter | None = None,
         search_engine: str = "duckduckgo",
         capture_fn: Callable[[], ViewportCapture | None] | None = None,
@@ -1067,11 +1161,14 @@ class AstraHarness:
         ]
         | None = None,
         focus_label_fn: Callable[[], str] | None = None,
+        cua_bridge: CuaDriverBridge | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
         self._memory = memory
         self._notes = notes
+        self._skills = skills
+        self._improvements = improvements
         self._audio_meter = audio_meter or WindowsAudioMeter()
         self._search_engine = search_engine
         self._capture_fn = capture_fn or (
@@ -1114,11 +1211,13 @@ class AstraHarness:
         )
         self._uia_target_fn = uia_target_fn or _find_uia_target_norm_xy
         self._focus_label_fn = focus_label_fn or _get_focused_uia_label
+        self._cua = cua_bridge
         self._own_hwnds: set[int] = set()
         self._turn_seq = 0
         self._last_user_prompt = ""
         self._turn_scroll_counts: dict[str, int] = {}
         self._last_live_jpeg: bytes | None = None
+        self._last_skill_context_key = ""
 
     def register_own_hwnd(self, hwnd: int) -> None:
         if hwnd:
@@ -1200,6 +1299,54 @@ class AstraHarness:
                     py = int(rc.bottom + 8)
         return px, py, cap
 
+    def close(self) -> None:
+        """Close external CUA driver process and HTTP vision client cleanly."""
+        if self._http_client is not None:
+            with contextlib.suppress(Exception):
+                self._http_client.close()
+        if self._cua is not None:
+            with contextlib.suppress(Exception):
+                self._cua.close()
+
+    def _maybe_skill_hint(self, hint_text: str = "") -> str:
+        """Pre-hook style situational skill injection when active app/context shifts."""
+        if self._skills is None:
+            return ""
+        _hwnd, fg_title, fg_proc, _ = self._fg_fn()
+        ctx_key = f"{fg_proc.lower()}|{fg_title[:48]}"
+        if ctx_key == self._last_skill_context_key:
+            return ""
+        ctx = self._skills.select_prompt_context(
+            hint_text or fg_title or self._last_user_prompt,
+            active_app=fg_proc,
+            active_url=fg_title,
+            open_windows=self._windows_fn(self._own_hwnds, 6),
+            max_chars=750,
+        )
+        adapted = adapt_skills_context_for_astra(ctx).strip()
+        if not adapted:
+            return ""
+        self._last_skill_context_key = ctx_key
+        return f"\n{adapted}"
+
+    def _record_failure_note(self, tool_name: str, summary: str, detail: str) -> None:
+        """Post-hook diagnostic logging into ImprovementStore when a UI action misses."""
+        if self._improvements is None:
+            return
+        with contextlib.suppress(Exception):
+            self._improvements.record(
+                ImprovementEntry(
+                    kind="failure",
+                    prompt=self._last_user_prompt or tool_name,
+                    reply=detail[:240],
+                    outcomes=[f"{tool_name}: {detail[:180]}"],
+                    screen_context=summary[:240],
+                    diagnosis="Action left target unchanged or conflicted with focused control",
+                    suggested_fix="Ground with CUA editable filter or refine situational skill",
+                    target_layer="skill",
+                )
+            )
+
     def _ground_target_xy(
         self,
         fg_hwnd: int,
@@ -1209,8 +1356,9 @@ class AstraHarness:
         *,
         flash_label: str | None = None,
         allow_flash: bool = True,
+        editable_only: bool = False,
     ) -> tuple[tuple[int, int] | None, str]:
-        """Resolve normalized [0..1000] target via zero-quota Windows UIA, then Flash."""
+        """Resolve normalized [0..1000] target via CUA-Driver, Windows UIA, then Flash."""
         if not label.strip():
             return None, ""
         bounds = (
@@ -1218,7 +1366,26 @@ class AstraHarness:
             if pre is not None
             else get_virtual_screen_bounds()
         )
-        uia_xy = self._uia_target_fn(fg_hwnd, label, bounds)
+        if self._cua is not None and fg_hwnd:
+            cua_hit = self._cua.find_element(
+                fg_hwnd,
+                label,
+                bounds,
+                editable_only=editable_only,
+                hint_xy=hint_xy,
+            )
+            if cua_hit is not None:
+                return cua_hit[1], "CUA"
+        if self._uia_target_fn is _find_uia_target_norm_xy:
+            uia_xy = _find_uia_target_norm_xy(
+                fg_hwnd,
+                label,
+                bounds,
+                editable_only=editable_only,
+                hint_xy=hint_xy,
+            )
+        else:
+            uia_xy = self._uia_target_fn(fg_hwnd, label, bounds)
         if uia_xy is not None:
             return uia_xy, "UIA"
         if allow_flash and self._vision_refine_fn is not None and pre is not None:
@@ -1236,10 +1403,19 @@ class AstraHarness:
         params = dict(args or {})
         if name == "inspect_screen":
             cap = self._capture_fn()
+            fg_hwnd, fg_title, fg_proc, _ = self._fg_fn()
+            summary = self.describe_viewport_and_apps()
+            query = str(params.get("query") or "").strip()
+            cua_tree = ""
+            if self._cua is not None and fg_hwnd:
+                tree = self._cua.inspect_window_tree(fg_hwnd, query=query, max_elements=30)
+                if tree:
+                    cua_tree = f"\nCUA UI TREE ({fg_title or fg_proc}):\n{tree}"
+            skill_hint = self._maybe_skill_hint(f"{fg_title} {query}")
             return HarnessToolOutcome(
-                text=self.describe_viewport_and_apps(),
+                text=f"{summary}{cua_tree}{skill_hint}",
                 screenshot_jpeg=cap.jpeg_bytes if cap else None,
-                viewport_summary=self.describe_viewport_and_apps(),
+                viewport_summary=summary,
             )
 
         if name == "click_screen":
@@ -1310,6 +1486,12 @@ class AstraHarness:
                     "\n[WARN: Screen pixels look unchanged after click — target likely missed. "
                     "Do NOT claim it succeeded; check screenshot or use a shortcut.]"
                 )
+                self._record_failure_note(
+                    "click_screen",
+                    summary,
+                    f"Click on {label or f'({x_val}, {y_val})'} left screen unchanged",
+                )
+            skill_hint = self._maybe_skill_hint(label) if fg_after != fg_before else ""
             at_lbl = (
                 f" (refined to {refined_xy})"
                 if refined_xy is not None and diff >= 1.1
@@ -1321,7 +1503,7 @@ class AstraHarness:
                 else f"Failed to click {label or 'screen coordinates'}."
             )
             return HarnessToolOutcome(
-                text=f"{msg}{warn_note}\n{summary}",
+                text=f"{msg}{warn_note}{skill_hint}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
             )
@@ -1451,6 +1633,7 @@ class AstraHarness:
                         (round(tx), round(ty)),
                         flash_label=f"{label} input field",
                         allow_flash=(frame_shifted or field_named),
+                        editable_only=True,
                     )
                     if refined_field_xy is not None:
                         tx, ty = float(refined_field_xy[0]), float(refined_field_xy[1])
@@ -1488,11 +1671,43 @@ class AstraHarness:
             )
             summary = self.describe_viewport_and_apps()
             focus_desc = f" [focused='{focused_now}']" if focused_now else ""
+            focus_confirmed = bool(
+                label
+                and focused_now
+                and (
+                    (
+                        _classify_field_role(focused_now) is not None
+                        and _classify_field_role(focused_now) == _classify_field_role(label)
+                    )
+                    or label.lower() in focused_now.lower()
+                )
+            )
+            local_diff = (
+                jpegs_region_diff(
+                    pre.jpeg_bytes if pre else None,
+                    post.jpeg_bytes if post else None,
+                    used_xy[0],
+                    used_xy[1],
+                )
+                if used_xy is not None
+                else diff
+            )
             warn_note = ""
-            if ok and used_xy is not None and fg_before == fg_after and diff < 0.12:
+            if (
+                ok
+                and used_xy is not None
+                and fg_before == fg_after
+                and not focus_confirmed
+                and local_diff < 0.35
+            ):
                 warn_note = (
                     "\n[WARN: Screen pixels look unchanged after typing — no editable field "
                     "was focused! Re-check target coordinates before claiming it succeeded.]"
+                )
+                self._record_failure_note(
+                    "type_text",
+                    summary,
+                    f"Typing {text!r} left region around {used_xy} unchanged",
                 )
             elif ok:
                 target_lbl = label or "the intended input field"
@@ -1580,6 +1795,54 @@ class AstraHarness:
 
     def _handle_memory_or_notes(self, raw_action: str, key: str, value: str) -> str:
         act = raw_action.strip().lower().replace("-", "_")
+        if act == "skill_save":
+            skill_name = (key or "custom-workflow").strip()
+            guidance = (value or key).strip()
+            if not guidance:
+                return "Provide guidance text to save as a reusable skill."
+            low_all = f"{skill_name} {guidance}".lower()
+            apps = [a for a in ("chrome", "notepad", "mspaint", "calculator") if a in low_all]
+            urls = [u for u in ("mail.google.com", "youtube.com", "github.com") if u in low_all]
+            if self._skills is not None:
+                triggers = [
+                    w for w in re.split(r"[^a-z0-9]+", skill_name.lower()) if len(w) >= 3
+                ][:4]
+                path = self._skills.save_user_skill(
+                    skill_name,
+                    guidance,
+                    triggers=triggers,
+                    apps=apps,
+                    urls=urls,
+                )
+                if self._improvements is not None:
+                    self._improvements.record(
+                        ImprovementEntry(
+                            kind="learned_rule",
+                            prompt=self._last_user_prompt or skill_name,
+                            reply=f"Saved skill {path.stem}",
+                            diagnosis=f"User taught reusable workflow '{path.stem}'",
+                            suggested_fix=guidance[:220],
+                            target_layer="skill",
+                        )
+                    )
+                return f"Saved reusable workflow skill '{path.stem}' to {path.name}."
+            if self._memory is not None:
+                return self._memory.add_rule(guidance, explicit=True).message
+        if act == "feedback" and self._improvements is not None:
+            fb_text = (value or key).strip()
+            if not fb_text:
+                return "Provide feedback text to record."
+            self._improvements.record(
+                ImprovementEntry(
+                    kind="user_correction",
+                    prompt=self._last_user_prompt or "voice feedback",
+                    reply="",
+                    diagnosis=fb_text[:240],
+                    suggested_fix=fb_text[:240],
+                    target_layer="skill",
+                )
+            )
+            return f"Logged your feedback for future runs: {fb_text[:120]}"
         if act in {"remember", "rule", "forget"} and self._memory is not None:
             if act == "forget":
                 res = self._memory.propose_update(
@@ -1679,6 +1942,20 @@ class AstraHarness:
             return f"https://{raw}"
         return f"https://duckduckgo.com/?q={quote_plus(raw or 'home')}"
 
+    @staticmethod
+    def _infer_tab_alias_for_url(url: str) -> str:
+        low = url.lower()
+        for needle, alias in (
+            ("mail.google.com", "gmail"),
+            ("youtube.com", "youtube"),
+            ("github.com", "github"),
+            ("aistudio.google.com", "ai studio"),
+            ("translate.google.com", "translate"),
+        ):
+            if needle in low:
+                return alias
+        return ""
+
     def _handle_browser_action(self, raw_action: str, value: str) -> HarnessToolOutcome:
         act = raw_action.strip().lower().replace("-", "_").replace(" ", "_")
         use_pw = self._mcp is not None and self._mcp.playwright_enabled
@@ -1700,11 +1977,78 @@ class AstraHarness:
                 )
             _hwnd, fg_title, fg_proc, _ = self._fg_fn()
             focused_hwnd = focus_window_reliable("chrome")
+            was_already_open = bool(focused_hwnd)
             if not focused_hwnd:
                 open_desktop_app("chrome")
                 time.sleep(0.85)
-                focus_window_reliable("chrome")
-            elif "new tab" not in fg_title.lower() and (
+                focused_hwnd = focus_window_reliable("chrome")
+
+            # Reuse an existing matching Chrome tab for direct URLs (Gmail, YouTube, GitHub...).
+            if act == "open_url" and focused_hwnd:
+                tab_alias = self._infer_tab_alias_for_url(url)
+                if tab_alias and tab_alias not in fg_title.lower():
+                    switched = self._tab_switch_fn(tab_alias)
+                    if switched is not None and switched.startswith("Switched Chrome tab"):
+                        time.sleep(0.18)
+                        post = self._capture_fn()
+                        summary = self.describe_viewport_and_apps()
+                        skill_hint = self._maybe_skill_hint(f"{tab_alias} {value}")
+                        return HarnessToolOutcome(
+                            text=f"{switched}{skill_hint}\n{summary}",
+                            screenshot_jpeg=post.jpeg_bytes if post else None,
+                            viewport_summary=summary,
+                        )
+
+            # On YouTube, type cleanly inside YouTube's on-page Search bar before reloading URLs.
+            if act == "search_youtube" and value.strip() and focused_hwnd:
+                cur_hwnd, cur_title, _, _ = self._fg_fn()
+                on_youtube = "youtube" in cur_title.lower()
+                if not on_youtube:
+                    switched = self._tab_switch_fn("youtube")
+                    if switched is not None and switched.startswith("Switched Chrome tab"):
+                        time.sleep(0.22)
+                        on_youtube = True
+                        cur_hwnd = self._fg_fn()[0]
+                if on_youtube:
+                    pre = self._capture_fn()
+                    search_xy, via = self._ground_target_xy(
+                        cur_hwnd or focused_hwnd,
+                        pre,
+                        "Search",
+                        (460, 132),
+                        editable_only=True,
+                        allow_flash=False,
+                    )
+                    if search_xy is not None:
+                        spx, spy, _ = self._safe_click_bounds(
+                            search_xy[0], search_xy[1], cached_cap=pre
+                        )
+                        self._click_fn(spx, spy, "left", 1)
+                        time.sleep(0.08)
+                        send_desktop_hotkey("ctrl+a")
+                        time.sleep(0.04)
+                        send_hotkey(0x08)  # VK_BACK
+                        time.sleep(0.04)
+                        ok = send_unicode_text(value.strip(), press_enter=True)
+                        time.sleep(0.55)
+                        post = self._capture_fn()
+                        if ok and (
+                            pre is None
+                            or post is None
+                            or jpegs_mean_diff(pre.jpeg_bytes, post.jpeg_bytes) >= 0.4
+                        ):
+                            summary = self.describe_viewport_and_apps()
+                            skill_hint = self._maybe_skill_hint(f"youtube {value}")
+                            return HarnessToolOutcome(
+                                text=(
+                                    f"Searched YouTube on-page via {via} for {value.strip()!r}."
+                                    f"{skill_hint}\n{summary}"
+                                ),
+                                screenshot_jpeg=post.jpeg_bytes if post else None,
+                                viewport_summary=summary,
+                            )
+
+            if was_already_open and "new tab" not in fg_title.lower() and (
                 fg_proc.lower() not in _BROWSER_PROCESS_HINTS
                 or (
                     act == "open_url"
@@ -1723,8 +2067,9 @@ class AstraHarness:
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
             host = urllib.parse.urlparse(url).netloc or url
+            skill_hint = self._maybe_skill_hint(f"{host} {value}")
             return HarnessToolOutcome(
-                text=f"Opened {host} in Chrome.\n{summary}",
+                text=f"Opened {host} in Chrome.{skill_hint}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
             )

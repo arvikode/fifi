@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from fifi.core.memory import UserMemoryStore
     from fifi.core.recorder import SessionRecorder
     from fifi.core.session_log import SessionLogger
+    from fifi.core.skills import SkillKnowledgeStore
+from fifi.core.skills import adapt_skills_context_for_astra
 from fifi.events import (
     ActionEvent,
     AgentState,
@@ -37,7 +39,7 @@ from fifi.events import (
     TranscriptEvent,
 )
 from fifi.providers.base import ToolDefinition
-from fifi.providers.tts_common import CallbackAudioPlayer, upsample_2x_cubic
+from fifi.providers.tts_common import CallbackAudioPlayer, StreamingCubicUpsampler
 from fifi.tools.astra_harness import (
     AstraHarness,
     HarnessToolOutcome,
@@ -106,46 +108,56 @@ def to_gemini_tool_schema(tool: ToolDefinition) -> dict[str, Any]:
     return decl
 
 
-def build_astra_system_prompt(memory: UserMemoryStore | None = None) -> str:
+def build_astra_system_prompt(
+    memory: UserMemoryStore | None = None,
+    skills: SkillKnowledgeStore | None = None,
+) -> str:
     """Build crisp visual + voice-first system instruction for Gemini Live."""
     mem_ctx = memory.render_prompt_context() if memory is not None else ""
+    skills_ctx = ""
+    if skills is not None:
+        raw_skills = skills.select_prompt_context(
+            "desktop browser gmail youtube notes", max_chars=1400
+        )
+        skills_ctx = adapt_skills_context_for_astra(raw_skills).strip()
+    extra_ctx = "\n".join(part for part in (mem_ctx, skills_ctx) if part.strip())
     now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
     return (
         "You are Fifi, an always-available, sharp, real-time multimodal Windows desktop and Chrome "
         "assistant inspired by Project Astra.\n"
         f"Local time: {now_str}.\n"
-        f"{mem_ctx}\n"
+        f"{extra_ctx}\n"
         "CORE BEHAVIOR RULES:\n"
-        "1. Speak naturally in 1 or 2 crisp sentences like a calm, capable human partner "
-        "(or stay extra brief when user asks for minimal confirmation).\n"
-        "2. LIVE VISION IS ALREADY STREAMING: You already see the latest desktop screenshot\n"
-        "in [0..1000] coordinates. Act IMMEDIATELY in 1 tool step (`window_control`,\n"
-        "`browser_action`, `click_screen`, `drag_screen`, `media_control`). On 'scroll down' or\n"
-        "'scroll up', call `scroll_screen` EXACTLY ONCE and stop — NEVER loop scrolls.\n"
-        "3. APPS & CHROME DIRECTLY: Always use `window_control(action='open'|'switch',\n"
-        "app_name=...)` for Paint (`mspaint`), Task Manager, Antigravity, Calculator, or Chrome —\n"
-        "NEVER click Windows Search/taskbar via `type_text`. Call\n"
-        "`browser_action(action='open_url'|'search_youtube'|'switch_tab', value=...)` for\n"
-        "YouTube, Gmail tabs, or URLs. To open/play a visible thumbnail, video, or button on\n"
-        "screen, ALWAYS call `click_screen(x, y, label=...)` — NEVER guess `/watch?v=` URLs.\n"
-        "4. YOUTUBE, GMAIL & PAINT: On YouTube use `press_hotkey('t')` for Cinema mode,\n"
-        "`'f'` for fullscreen, and `media_control(action='pause'|'play'|'mute')`; to jump to a\n"
-        "timestamp click the progress bar directly. In Gmail or forms, pass `label` (e.g. 'To',\n"
-        "'Subject', 'Message body') with `type_text` so shifted fields ground accurately.\n"
-        "In Paint, draw multi-stroke shapes in ONE call via `drag_screen(..., path=...)`.\n"
-        "5. NEVER CUT OFF THOUGHTS: If the user says only 'Fifi', give a micro 'Yes?' or 'Mm?'.\n"
-        "6. VISUAL VERIFICATION, UNDO MISTAKES & SAFETY: After `click_screen` or `type_text`,\n"
-        "inspect the returned screenshot before confirming! If an action clicked the wrong item\n"
-        "or typed into the wrong box (like inside `To:` instead of `Subject`), NEVER claim it\n"
-        "worked — FIRST undo or clear the mistake (`press_hotkey('ctrl+z')` or click wrong field\n"
-        "with `clear_first=True`), THEN retry in the right spot. NEVER force-close unsaved apps\n"
-        "(ask if `window_control('close')` hits a save prompt), NEVER invent song lyrics or\n"
-        "unheard media audio (only state what is visible), and NEVER bypass CAPTCHAs."
+        "1. CALM HUMAN VOICE & BATCH EXECUTION: Execute multi-step actions silently first, then "
+        "give ONE calm, concise 1-2 sentence summary once finished instead of interrupting "
+        "yourself mid-step.\n"
+        "2. LIVE VISION & CUA TREE: You already see the latest desktop screenshot in [0..1000] "
+        "coordinates. Call `inspect_screen(query=...)` if a small or shifted UI control needs "
+        "exact CUA bounds. On 'scroll down'/'scroll up', call `scroll_screen` ONCE and stop.\n"
+        "3. APPS, CHROME TABS & YOUTUBE DIRECTLY: Always use "
+        "`window_control(action='open'|'switch', app_name=...)` for desktop apps — NEVER click "
+        "Windows Search/taskbar via `type_text`. "
+        "Use `browser_action(action='switch_tab'|'open_url'|'search_youtube', value=...)` to "
+        "reuse existing Chrome tabs (`gmail`, `youtube`) without creating duplicate tabs. Click "
+        "visible YouTube thumbnails directly with `click_screen(x, y, label=...)`.\n"
+        "4. GMAIL, FORMS & PAINT: When calling `type_text`, ALWAYS pass the exact field `label` "
+        "('To', 'Subject', 'Message body', 'Search') so `cua-driver`/UIA hits editable fields "
+        "inside the page (never Chrome toolbar/extension buttons). Use `press_enter=False` for "
+        "Subject and Message body; use `press_enter=True` after an email address in `To`. Draw "
+        "multi-stroke Paint shapes in ONE `drag_screen(..., path=...)` call.\n"
+        "5. SELF-LEARNING & NEVER CUT OFF THOUGHTS: Whenever the user corrects you or teaches "
+        "a preference/workflow, IMMEDIATELY persist it via "
+        "`memory_or_notes(action='skill_save'|'rule'|'remember'|'feedback', key=..., value=...)`. "
+        "If the user says only 'Fifi', give a micro 'Yes?' or 'Mm?'.\n"
+        "6. VISUAL VERIFICATION, UNDO MISTAKES & SAFETY: Check screenshots/warnings after clicks "
+        "and typing. If text landed in the wrong box, undo (`press_hotkey('ctrl+z')` or click "
+        "with `clear_first=True`) FIRST before retrying; NEVER claim success when `[WARN:` "
+        "appears. Never force-close unsaved apps, invent unheard lyrics, or bypass CAPTCHAs."
     ).strip()
 
 
 class GeminiLiveAgent:
-    """Streams mic & gated vision to Gemini Live, plays 24->48 kHz voice & runs tools."""
+    """Streams mic & vision to Gemini Live, plays continuous 48/44.1 kHz voice & runs tools."""
 
     def __init__(
         self,
@@ -157,6 +169,7 @@ class GeminiLiveAgent:
         log: SessionLogger,
         recorder: SessionRecorder,
         memory: UserMemoryStore | None = None,
+        skills: SkillKnowledgeStore | None = None,
         mic: MicStream | None = None,
         audio_meter: WindowsAudioMeter | None = None,
         tools: Sequence[ToolDefinition] | None = None,
@@ -169,6 +182,7 @@ class GeminiLiveAgent:
         self._log = log
         self._recorder = recorder
         self._memory = memory
+        self._skills = skills
         self._mic = mic
         self._audio_meter = audio_meter
         self._tools = list(tools) if tools is not None else astra_tool_definitions()
@@ -189,6 +203,7 @@ class GeminiLiveAgent:
         self._playback_stop_evt = threading.Event()
         self._player: CallbackAudioPlayer | None = None
         self._player_lock = threading.Lock()
+        self._upsampler = StreamingCubicUpsampler()
         self._audio_tail_at = 0.0
         self._speaking_until = 0.0
         self._last_speech_at = 0.0
@@ -265,6 +280,7 @@ class GeminiLiveAgent:
                 self._player = None
             if self._player is None:
                 self._playback_stop_evt = threading.Event()
+                self._upsampler.reset()
                 player = self._playback_factory(48000, self._playback_stop_evt)
                 player.start()
                 self._player = player
@@ -274,6 +290,7 @@ class GeminiLiveAgent:
         self._playback_stop_evt.set()
         self._audio_tail_at = 0.0
         self._speaking_until = 0.0
+        self._upsampler.reset()
         with self._player_lock:
             if self._player is not None:
                 with contextlib.suppress(Exception):
@@ -308,7 +325,7 @@ class GeminiLiveAgent:
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
             "systemInstruction": {
-                "parts": [{"text": build_astra_system_prompt(self._memory)}]
+                "parts": [{"text": build_astra_system_prompt(self._memory, self._skills)}]
             },
             "tools": [
                 {"functionDeclarations": [to_gemini_tool_schema(t) for t in self._tools]}
@@ -706,6 +723,7 @@ class GeminiLiveAgent:
                 )
             if reply or not self._awaiting_tool_reply:
                 self._awaiting_tool_reply = False
+                self._upsampler.reset()
                 self._bus.publish(
                     StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime")
                 )
@@ -718,15 +736,21 @@ class GeminiLiveAgent:
             return
         try:
             player = self._ensure_player()
-            out_pcm = (
-                upsample_2x_cubic(samples)
-                if getattr(player, "sample_rate", 48000) == 48000
-                else samples
-            )
+            player_sr = int(getattr(player, "sample_rate", 48000))
+            if player_sr == 48000:
+                out_pcm = self._upsampler.process(samples)
+            elif player_sr == 24000:
+                out_pcm = samples
+            else:
+                pcm_48k = self._upsampler.process(samples)
+                target_len = max(1, round(pcm_48k.size * (player_sr / 48000.0)))
+                xp = np.arange(pcm_48k.size, dtype=np.float32)
+                x_new = np.linspace(0.0, max(0, pcm_48k.size - 1), target_len, dtype=np.float32)
+                out_pcm = np.interp(x_new, xp, pcm_48k).astype(np.float32)
             shaped = np.clip(out_pcm * 1.15, -0.95, 0.95).astype(np.float32, copy=False)
             was_playing = self._is_speaking_output()
             player.push(shaped)
-            dur = shaped.size / float(max(1, getattr(player, "sample_rate", 48000)))
+            dur = shaped.size / float(max(1, player_sr))
             now = time.monotonic()
             self._audio_tail_at = max(self._audio_tail_at, now) + dur
             self._speaking_until = self._audio_tail_at + 0.15

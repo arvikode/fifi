@@ -43,10 +43,10 @@ class GeminiLiveConfig(BaseModel):
 
     enabled: bool = True
     api_key: str = ""
-    model: str = "gemini-3.1-flash-live-preview"
+    model: str = "gemini-4-live"
     fallback_models: list[str] = Field(
         default_factory=lambda: [
-            "gemini-4-live",
+            "gemini-3.1-flash-live-preview",
             "gemini-2.5-flash-native-audio-latest",
             "gemini-3.8-live",
         ]

@@ -38,7 +38,7 @@ def test_fifi_config_load_reads_gemini_key_and_keeps_gestures_off_by_default(
     assert cfg_default.gestures.enabled is False
     assert cfg_default.overlay.expanded_by_default is False
     assert cfg_default.live.api_key == ""
-    assert cfg_default.live.model == "gemini-3.1-flash-live-preview"
+    assert cfg_default.live.model == "gemini-4-live"
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

@@ -16,7 +16,7 @@ def test_default_config_is_thermal_and_safety_conservative() -> None:
     assert cfg.deep_llm.think is True
     assert cfg.deep_llm.max_tokens == 768
     assert cfg.stt.provider == "faster_whisper"
-    assert cfg.live.model == "gemini-3.1-flash-live-preview"
+    assert cfg.live.model == "gemini-4-live"
     assert cfg.live.vision_model == "gemini-3.6-flash"
     assert cfg.gestures.enabled is False
     assert cfg.overlay.expanded_by_default is False

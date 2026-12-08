@@ -151,13 +151,28 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
     # CAPTCHA detector stops automation immediately.
     assert harness.detect_captcha("https://www.google.com/sorry/index") is not None
 
-    # Drag screen maps start/end coordinates cleanly (e.g., Paint canvas drawing).
+    # Drag screen maps start/end coordinates cleanly and supports multi-stroke Paint paths.
     d_out = harness.execute_tool(
         "drag_screen",
         {"start_x": 250, "start_y": 300, "end_x": 500, "end_y": 600, "label": "Paint oval"},
     )
     assert drags == [(480, 324, 960, 647)]
     assert "Dragged Paint oval" in d_out.text
+
+    drags.clear()
+    multi_drag = harness.execute_tool(
+        "drag_screen",
+        {
+            "start_x": 0,
+            "start_y": 0,
+            "end_x": 0,
+            "end_y": 0,
+            "path": "100,200->300,200->300,400; 500,500->600,600",
+            "label": "Stick figure",
+        },
+    )
+    assert len(drags) == 3
+    assert "3 stroke(s)" in multi_drag.text
 
     # Reusing existing open Chrome window does not spawn a duplicate browser.
     open_ch = harness.execute_tool("window_control", {"action": "open", "app_name": "chrome"})
@@ -173,6 +188,63 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
         "youtube.com/results?search_query=Gehra+Hua" in txt and enter
         for txt, enter in typed
     )
+
+    # Taskbar app typing and address-bar URL typing redirect to reliable tools safely.
+    opened_apps: list[str] = []
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.open_desktop_app",
+        lambda name: opened_apps.append(name) or f"Opened {name}.",
+    )
+    tb_out = harness.execute_tool(
+        "type_text", {"text": "mspaint", "x": 479, "y": 963, "press_enter": True}
+    )
+    assert opened_apps == ["mspaint"]
+    assert "Opened mspaint" in tb_out.text
+
+    url_out = harness.execute_tool(
+        "type_text", {"text": "youtube.com", "x": 294, "y": 52, "press_enter": True}
+    )
+    assert "Opened youtube.com in Chrome" in url_out.text
+
+    # Unchanged screen after click invokes vision_refine_fn automatically, or warns if unchanged.
+    refined_calls: list[tuple[str, tuple[int, int]]] = []
+    after_jpg = b"\xff\xd8\xff\xe0CHANGED_JPG"
+    cap_seq = iter(
+        [
+            cap,  # pre
+            cap,  # unchanged first click
+            ViewportCapture(
+                jpeg_bytes=after_jpg, origin_x=0, origin_y=0, width=1920, height=1080
+            ),
+        ]
+    )
+    ref_clicks: list[tuple[int, int]] = []
+    healed_harness = AstraHarness(
+        capture_fn=lambda: next(cap_seq, cap),
+        fg_fn=lambda: (101, "Inbox - Gmail", "chrome.exe", (0, 0, 1920, 1080)),
+        windows_fn=lambda _o, _l: ["Inbox - Gmail"],
+        click_fn=lambda px, py, _b, _c: ref_clicks.append((px, py)) or True,
+        vision_refine_fn=lambda _j, lbl, hint: (
+            refined_calls.append((lbl, hint)) or (98, 213)
+        ),
+        tab_switch_fn=lambda val: f"Switched Chrome tab to 'Inbox - {val}'",
+    )
+    heal_res = healed_harness.execute_tool(
+        "click_screen", {"x": 156, "y": 171, "label": "Compose button"}
+    )
+    assert refined_calls == [("Compose button", (156, 171))]
+    assert len(ref_clicks) == 2
+    assert "refined to (98, 213)" in heal_res.text
+
+    tab_res = healed_harness.execute_tool(
+        "browser_action", {"action": "switch_tab", "value": "Gmail"}
+    )
+    assert "Switched Chrome tab to 'Inbox - Gmail'" in tab_res.text
+
+    still_same = healed_harness.execute_tool(
+        "click_screen", {"x": 100, "y": 100, "label": "Blank spot"}
+    )
+    assert "[WARN: Screen pixels look unchanged" in still_same.text
 
 
 def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
@@ -236,7 +308,7 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     assert setup["model"] == "models/gemini-4-live"
     voice_cfg = setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
     assert "Aoede" in voice_cfg["voiceName"]
-    assert "VISUAL GROUNDING" in build_astra_system_prompt()
+    assert "LIVE VISION" in build_astra_system_prompt()
 
     async def _inline_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)

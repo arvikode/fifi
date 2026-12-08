@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,9 +19,11 @@ from fifi.audio.capture import MicStream, compute_rms, play_wake_chime
 from fifi.audio.noise import FirstOrderHighPass
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import AudioConfig, GeminiLiveConfig
-from fifi.core.memory import UserMemoryStore
-from fifi.core.recorder import SessionRecorder
-from fifi.core.session_log import SessionLogger
+
+if TYPE_CHECKING:
+    from fifi.core.memory import UserMemoryStore
+    from fifi.core.recorder import SessionRecorder
+    from fifi.core.session_log import SessionLogger
 from fifi.events import (
     ActionEvent,
     AgentState,
@@ -36,7 +38,12 @@ from fifi.events import (
 )
 from fifi.providers.base import ToolDefinition
 from fifi.providers.tts_common import CallbackAudioPlayer, upsample_2x_cubic
-from fifi.tools.astra_harness import AstraHarness, HarnessToolOutcome, astra_tool_definitions
+from fifi.tools.astra_harness import (
+    AstraHarness,
+    HarnessToolOutcome,
+    astra_tool_definitions,
+    jpegs_mean_diff,
+)
 
 _LIVE_WS_URI = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -109,28 +116,25 @@ def build_astra_system_prompt(memory: UserMemoryStore | None = None) -> str:
         f"Local time: {now_str}.\n"
         f"{mem_ctx}\n"
         "CORE BEHAVIOR RULES:\n"
-        "1. Speak naturally and concisely in 1 or 2 short sentences — sound like a calm, capable "
-        "human partner, never robotic or verbose.\n"
-        "2. VISUAL GROUNDING: You receive live desktop screenshots in [0..1000] normalized (x, y) "
-        "coordinates (x=0 left..1000 right, y=0 top..1000 bottom) along with a "
-        "[VIEWPORT RIGHT NOW] / [OPEN WINDOWS IN BACKGROUND] stamp. Strictly distinguish what is "
-        "actually visible in the current scrolled viewport vs apps sitting behind Chrome.\n"
-        "3. ACT FIRST, SPEAK SECOND: Never claim you clicked, paused, switched, or opened\n"
-        "anything without executing the tool in the same turn. For YouTube controls, use\n"
-        "`press_hotkey('t')` for Cinema/Theater mode, `'f'` for fullscreen, and\n"
-        "`media_control(action='pause'|'play'|'mute')` — never use `'play_pause'` when told\n"
-        "to pause.\n"
-        "4. CHECK OPEN APPS BEFORE WEB SEARCH: When asked to go to, switch to, or open an app\n"
-        "(`Antigravity`, `Chrome`, `Paint`, `Calculator`), call `window_control(action='switch',\n"
-        "app_name=...)` or `list_open` first. Never web-search an app name unless told to search\n"
-        "the web. Reuse existing Chrome (`window_control(open, 'chrome')` / `browser_action`).\n"
-        "5. PAINT & DRAGGING: Pick a tool/shape via `click_screen`, then call `drag_screen(\n"
-        "start_x, start_y, end_x, end_y, label=...)` to draw shapes/strokes or drag sliders.\n"
-        "6. NEVER CUT OFF THOUGHTS: If the user says only 'Fifi' and pauses briefly, give at most\n"
-        "a micro 'Yes?' or 'Mm?' — never speak long greetings while they are mid-thought.\n"
-        "7. STRICT HONESTY & SAFETY: If a click/action fails or screen is unchanged in the\n"
-        "post-tool screenshot, adapt instead of pretending it worked. Never bypass CAPTCHAs\n"
-        "or 'I am not a robot' gates — stop and tell the user to solve it in Chrome."
+        "1. Speak naturally in 1 or 2 crisp sentences like a calm, capable human partner.\n"
+        "2. LIVE VISION IS ALREADY STREAMING: You already see the latest desktop screenshot\n"
+        "in [0..1000] coordinates. Act IMMEDIATELY in 1 tool step (`window_control`,\n"
+        "`browser_action`, `click_screen`, `drag_screen`, `media_control`) — do NOT waste time\n"
+        "calling `inspect_screen()` first unless a screen change is needed.\n"
+        "3. APPS & CHROME DIRECTLY: Always use `window_control(action='open'|'switch',\n"
+        "app_name=...)` for Paint (`mspaint`), Task Manager, Antigravity, Calculator, or Chrome —\n"
+        "NEVER click Windows Search/taskbar via `type_text`. Call\n"
+        "`browser_action(action='open_url'|'search_youtube'|'switch_tab', value=...)` for\n"
+        "YouTube, Gmail tabs, or URLs. To open/play a visible thumbnail, video, or button on\n"
+        "screen, ALWAYS call `click_screen(x, y, label=...)` — NEVER guess `/watch?v=` URLs.\n"
+        "4. YOUTUBE & PAINT SHORTCUTS: On YouTube use `press_hotkey('t')` for Cinema mode,\n"
+        "`'f'` for fullscreen, and `media_control(action='pause'|'play'|'mute')`. In Paint,\n"
+        "open via `window_control(open, 'mspaint')` then draw complete multi-stroke shapes in ONE\n"
+        "call via `drag_screen(..., path='x1,y1->x2,y2; x3,y3->x4,y4')`.\n"
+        "5. NEVER CUT OFF THOUGHTS: If the user says only 'Fifi', give a micro 'Yes?' or 'Mm?'.\n"
+        "6. STRICT HONESTY & SAFETY: Never claim a click, draft, open, or pause worked if a tool\n"
+        "reports `[WARN: Screen pixels look unchanged...]`; try a hotkey/alternative cleanly.\n"
+        "Never bypass CAPTCHAs or 'I am not a robot' gates — tell the user to solve it."
     ).strip()
 
 
@@ -172,6 +176,7 @@ class GeminiLiveAgent:
         self._muted = False
         self._activation_mode: str = audio_config.activation_mode
         self._push_to_talk_active = threading.Event()
+        self._force_vision_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -394,10 +399,11 @@ class GeminiLiveAgent:
                 last_level_emit = 0.0
                 barge_streak = 0
                 hp = FirstOrderHighPass(
-                    sample_rate=self._audio_cfg.sample_rate, cutoff_hz=85.0
+                    sample_rate=self._audio_cfg.sample_rate, cutoff_hz=60.0
                 )
                 agc_env = 0.0
                 logged_mic_active = False
+                was_voice = False
                 try:
                     while not self._stop_event.is_set() and not session_done.is_set():
                         chunk: NDArray[np.int16] | None = await asyncio.to_thread(
@@ -441,11 +447,14 @@ class GeminiLiveAgent:
                                 zero_frame = True
 
                         if likely_user_voice:
+                            if not was_voice:
+                                self._force_vision_evt.set()
                             self._last_speech_at = now
                             if not is_speaking_now and self._activation_mode != "muted":
                                 self._bus.publish(
                                     StateChangedEvent(AgentState.LISTENING, "Listening...")
                                 )
+                        was_voice = likely_user_voice
 
                         if now - last_level_emit >= 0.05:
                             last_level_emit = now
@@ -470,7 +479,7 @@ class GeminiLiveAgent:
                                 if frame_peak > agc_env
                                 else (0.94 * agc_env + 0.06 * frame_peak)
                             )
-                            gain = min(8.0, 0.72 / max(agc_env, 0.09))
+                            gain = min(10.0, 0.72 / max(agc_env, 0.068))
                             boosted = np.clip(hp_f32 * gain, -0.96, 0.96)
                             pcm16 = (boosted * 32767.0).astype("<i2").tobytes()
                         msg = encode_realtime_audio(pcm16, self._audio_cfg.sample_rate)
@@ -490,27 +499,46 @@ class GeminiLiveAgent:
             async def _vision_pump() -> None:
                 last_stamp = ""
                 last_frame_at = 0.0
+                last_sent_jpeg: bytes | None = None
                 warned_capture = False
                 frame_period = max(0.5, 1.0 / max(0.2, self._live_cfg.stream_vision_fps))
                 try:
                     while not self._stop_event.is_set() and not session_done.is_set():
-                        await asyncio.sleep(0.35)
+                        await asyncio.sleep(0.20)
                         now = time.monotonic()
                         stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
                         window_changed = stamp != last_stamp
+                        forced = self._force_vision_evt.is_set()
                         speech_or_action_recent = (
-                            (now - self._last_speech_at) <= 4.0
+                            (now - self._last_speech_at) <= 4.5
                             or (now - self._last_action_at) <= 4.5
                         )
-                        if not window_changed and not (
-                            speech_or_action_recent and (now - last_frame_at) >= frame_period
+                        idle_due = (now - last_frame_at) >= 3.0
+                        active_due = speech_or_action_recent and (
+                            (now - last_frame_at) >= frame_period
+                        )
+                        if (
+                            not window_changed
+                            and not forced
+                            and not active_due
+                            and not idle_due
                         ):
                             continue
-                        last_frame_at = now
-                        if window_changed:
-                            last_stamp = stamp
+                        if forced:
+                            self._force_vision_evt.clear()
                         cap = await asyncio.to_thread(self._harness.capture_screen)
                         if cap is not None:
+                            if (
+                                not window_changed
+                                and not forced
+                                and last_sent_jpeg is not None
+                                and jpegs_mean_diff(last_sent_jpeg, cap.jpeg_bytes) < 0.8
+                                and (now - last_frame_at) < 8.0
+                            ):
+                                continue
+                            last_frame_at = now
+                            last_stamp = stamp
+                            last_sent_jpeg = cap.jpeg_bytes
                             await send_q.put(encode_realtime_video(cap.jpeg_bytes))
                         elif not warned_capture:
                             warned_capture = True
@@ -584,6 +612,7 @@ class GeminiLiveAgent:
             and not self._is_speaking_output()
         ):
             self._last_speech_at = time.monotonic()
+            self._force_vision_evt.set()
             self._bus.publish(StateChangedEvent(AgentState.LISTENING, "Listening..."))
 
         sc = pkt.get("serverContent")

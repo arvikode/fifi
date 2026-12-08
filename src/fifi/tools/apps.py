@@ -33,7 +33,13 @@ _APP_ALIASES: dict[str, tuple[str, ...]] = {
     "vs code": ("Code.exe", "code"),
     "visual studio code": ("Code.exe", "code"),
     "paint": ("mspaint.exe", "mspaint"),
+    "mspaint": ("mspaint.exe", "mspaint"),
+    "ms paint": ("mspaint.exe", "mspaint"),
+    "windows paint": ("mspaint.exe", "mspaint"),
     "task manager": ("taskmgr.exe", "taskmgr"),
+    "taskmgr": ("taskmgr.exe", "taskmgr"),
+    "anti gravity": ("Antigravity.exe", "antigravity"),
+    "antigravity": ("Antigravity.exe", "antigravity"),
 }
 
 _URI_ALIASES: dict[str, str] = {

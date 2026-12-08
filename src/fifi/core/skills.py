@@ -211,3 +211,39 @@ class SkillKnowledgeStore:
         if not chunks:
             return ""
         return "Workflow skills & context:\n" + "\n".join(chunks)
+
+
+def adapt_skills_context_for_astra(ctx: str) -> str:
+    """Translate local/MCP playbook tool hints cleanly to Astra Live tool calls."""
+    if not ctx:
+        return ""
+    replacements: tuple[tuple[str, str], ...] = (
+        (
+            "browser_snapshot + browser_click on the Skip ref in Playwright MCP, "
+            "or browser_skip_ad in legacy browser mode",
+            "click_screen on the Skip / Skip Ad button",
+        ),
+        ("browser_snapshot + browser_click", "click_screen"),
+        ("browser_skip_ad", "click_screen(label='Skip Ad')"),
+        ("win_snapshot or browser_snapshot", "inspect_screen (or visual screenshot)"),
+        ("browser_snapshot", "visual screenshot / click_screen"),
+        (
+            "browser_tabs / win_app",
+            "browser_action(action='switch_tab') / window_control(action='switch')",
+        ),
+        (
+            'switch_app("youtube") / browser_switch_tab("youtube")',
+            "browser_action(action='switch_tab', value='YouTube')",
+        ),
+        ("switch_app", "window_control(action='switch')"),
+        ("browser_switch_tab", "browser_action(action='switch_tab')"),
+        ("browser_open", "browser_action(action='open_url')"),
+        ("browser_click", "click_screen"),
+        ("notes_action", "memory_or_notes(action='note_start'|'note_add'|'note_stop')"),
+        ("desktop_type", "type_text"),
+        ("screen_inspect", "inspect_screen"),
+    )
+    adapted = ctx
+    for src, dst in replacements:
+        adapted = adapted.replace(src, dst)
+    return adapted

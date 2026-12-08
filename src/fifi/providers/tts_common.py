@@ -42,6 +42,31 @@ def clean_for_speech(text: str) -> str:
     return cleaned.strip()
 
 
+class StreamingCubicUpsampler:
+    """Stateful 2x cubic half-band upsampler preserving chunk boundary continuity."""
+
+    def __init__(self) -> None:
+        self._last: NDArray[np.float32] | None = None
+
+    def reset(self) -> None:
+        self._last = None
+
+    def process(self, pcm: NDArray[np.float32]) -> NDArray[np.float32]:
+        x = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        if x.size == 0:
+            return x
+        left = self._last if self._last is not None else x[:1]
+        padded = np.concatenate([left, x, x[-1:], x[-1:]])
+        self._last = x[-1:].copy()
+        mid = (
+            -padded[:-3] + 9.0 * padded[1:-2] + 9.0 * padded[2:-1] - padded[3:]
+        ) * (1.0 / 16.0)
+        out = np.empty(x.size * 2, dtype=np.float32)
+        out[0::2] = x
+        out[1::2] = np.clip(mid, -1.0, 1.0)
+        return out
+
+
 def upsample_2x_cubic(pcm: NDArray[np.float32]) -> NDArray[np.float32]:
     """High-clarity 2x cubic half-band upsampler (e.g. 24 kHz -> 48 kHz without aliasing)."""
     x = np.asarray(pcm, dtype=np.float32).reshape(-1)
@@ -181,14 +206,18 @@ class CallbackAudioPlayer:
             return bool(self._bufs) and not self._stop_event.is_set()
 
     def start(self) -> None:
-        """Open default system stereo 48 kHz output (or mono fallback if needed)."""
+        """Open clean native output stream (48 kHz or WASAPI native rate if different)."""
         if self._stream is not None:
             return
-        candidates = (
-            (self._sample_rate, self._channels),
-            (self._sample_rate, 1),
-            (24000, 1),
-        )
+        _wasapi_idx, wasapi_sr = resolve_wasapi_output(self._sample_rate)
+        rates = [self._sample_rate]
+        if wasapi_sr not in rates and wasapi_sr in {44100, 48000}:
+            rates.append(wasapi_sr)
+        candidates: list[tuple[int, int]] = []
+        for sr in rates:
+            candidates.append((sr, self._channels))
+            candidates.append((sr, 1))
+        candidates.append((24000, 1))
         last_exc: Exception | None = None
         for sr, ch in candidates:
             try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import threading
 from pathlib import Path
@@ -10,12 +11,15 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from PIL import Image, ImageDraw
 
 from fifi.config import AudioConfig, FifiConfig, GeminiLiveConfig, SafetyConfig
 from fifi.core.app import FifiDesktopApp
+from fifi.core.improvement import ImprovementStore
 from fifi.core.memory import UserMemoryStore
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
+from fifi.core.skills import SkillKnowledgeStore
 from fifi.events import ActionEvent, EventBus, ResponseEvent, TranscriptEvent
 from fifi.live.gemini_live import (
     GeminiLiveAgent,
@@ -23,12 +27,15 @@ from fifi.live.gemini_live import (
     encode_realtime_audio,
     to_gemini_tool_schema,
 )
+from fifi.providers.tts_common import StreamingCubicUpsampler
 from fifi.tools.astra_harness import (
     AstraHarness,
     ViewportCapture,
     astra_tool_definitions,
+    jpegs_region_diff,
     normalize_to_screen_px,
 )
+from fifi.tools.cua_bridge import CuaDriverBridge
 
 
 def test_fifi_config_load_reads_gemini_key_and_keeps_gestures_off_by_default(
@@ -436,6 +443,8 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
         assert app._tts is None
         assert app._gesture_pipeline.enabled is False
     finally:
+        if app._astra_harness is not None:
+            app._astra_harness.close()
         if app._mcp_bridge is not None:
             app._mcp_bridge.close()
 
@@ -600,3 +609,200 @@ def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> No
     )
     assert "[WARN: Refused to type 'Complaints'" in refused.text
     assert typed == []
+
+
+def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr("fifi.tools.astra_harness.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.focus_window_reliable",
+        lambda hint: 22 if "chrome" in hint.lower() else 0,
+    )
+    monkeypatch.setattr(
+        "fifi.tools.cua_bridge._pid_from_hwnd",
+        lambda hwnd: 4242 if hwnd else None,
+    )
+
+    # 1) CuaDriverBridge filters out Chrome top toolbar/non-editable items cleanly.
+    cua = CuaDriverBridge(enabled=True, binary_path=tmp_path / "dummy.exe")
+    monkeypatch.setattr(cua, "call_tool", lambda name, args, **_kw: (
+        {
+            "elements": [
+                {
+                    "element_token": "snap:1",
+                    "role": "button",
+                    "label": "To",
+                    "enabled": True,
+                    "in_web_content": False,
+                    "frame": {"x": 1580, "y": 72, "w": 24, "h": 24},
+                },
+                {
+                    "element_token": "snap:2",
+                    "role": "textbox",
+                    "label": "To recipients",
+                    "enabled": True,
+                    "in_web_content": True,
+                    "frame": {"x": 1360, "y": 418, "w": 360, "h": 28},
+                },
+                {
+                    "element_token": "snap:3",
+                    "role": "textfield",
+                    "label": "Subject",
+                    "enabled": True,
+                    "in_web_content": True,
+                    "frame": {"x": 1360, "y": 468, "w": 360, "h": 28},
+                },
+                {
+                    "element_token": "snap:4",
+                    "role": "searchfield",
+                    "label": "Search",
+                    "enabled": True,
+                    "in_web_content": True,
+                    "frame": {"x": 760, "y": 130, "w": 420, "h": 34},
+                },
+            ],
+            "tree_markdown": "[2] textbox 'To recipients'\n[3] textfield 'Subject'",
+        }
+        if name == "get_window_state"
+        else None
+    ))
+    to_hit = cua.find_element(22, "To", (0, 0, 1920, 1080), editable_only=True)
+    assert to_hit is not None
+    assert to_hit[0] == "snap:2"
+    assert to_hit[1][1] > 350
+
+    # 2) Region pixel diff catches small gray typing inside Gmail Subject cleanly.
+    img_pre = Image.new("RGB", (960, 540), (255, 255, 255))
+    img_post = img_pre.copy()
+    draw = ImageDraw.Draw(img_post)
+    draw.rectangle((700, 234, 845, 252), fill=(90, 90, 90))
+    buf_pre = io.BytesIO()
+    buf_post = io.BytesIO()
+    img_pre.save(buf_pre, format="JPEG", quality=85)
+    img_post.save(buf_post, format="JPEG", quality=85)
+    pre_jpg = buf_pre.getvalue()
+    post_jpg = buf_post.getvalue()
+    assert jpegs_region_diff(pre_jpg, post_jpg, 802, 446) > 0.35
+
+    # 3) AstraHarness wires CUA + SkillKnowledgeStore + ImprovementStore + smart tab reuse.
+    typed_seq: list[tuple[str, bool]] = []
+    clicks_seq: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.send_desktop_hotkey",
+        lambda k: typed_seq.append((f"HK:{k}", False)) or f"Pressed {k}",
+    )
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.send_hotkey",
+        lambda vk: typed_seq.append((f"VK:{hex(vk)}", False)) or True,
+    )
+    monkeypatch.setattr(
+        "fifi.tools.astra_harness.send_unicode_text",
+        lambda t, press_enter=True: typed_seq.append((t, press_enter)) or True,
+    )
+    cap_pre = ViewportCapture(jpeg_bytes=pre_jpg, origin_x=0, origin_y=0, width=1920, height=1080)
+    cap_post = ViewportCapture(jpeg_bytes=post_jpg, origin_x=0, origin_y=0, width=1920, height=1080)
+    caps = iter([cap_pre, cap_post])
+
+    skills = SkillKnowledgeStore(user_dir=tmp_path / "user_skills")
+    imps = ImprovementStore(path=tmp_path / "imp.jsonl")
+    tabs_requested: list[str] = []
+    harness = AstraHarness(
+        skills=skills,
+        improvements=imps,
+        cua_bridge=cua,
+        capture_fn=lambda: next(caps, cap_post),
+        fg_fn=lambda: (22, "New Tab - Google Chrome", "chrome.exe", (0, 0, 1920, 1080)),
+        windows_fn=lambda _o, _l: ["New Tab - Google Chrome"],
+        click_fn=lambda px, py, _b, _c: clicks_seq.append((px, py)) or True,
+        tab_switch_fn=lambda q: tabs_requested.append(q) or f"Switched Chrome tab to 'Inbox - {q}'",
+        focus_label_fn=lambda: "",
+    )
+    tab_out = harness.execute_tool("browser_action", {"action": "open_url", "value": "gmail"})
+    assert tabs_requested == ["gmail"]
+    assert "Switched Chrome tab to 'Inbox - gmail'" in tab_out.text
+    assert "email-gmail" in tab_out.text
+
+    # On-page YouTube Search types cleanly inside CUA-located Search field when on YouTube.
+    yt_caps = iter([cap_pre, cap_post])
+    yt_harness = AstraHarness(
+        skills=skills,
+        improvements=imps,
+        cua_bridge=cua,
+        capture_fn=lambda: next(yt_caps, cap_post),
+        fg_fn=lambda: (22, "YouTube - Google Chrome", "chrome.exe", (0, 0, 1920, 1080)),
+        windows_fn=lambda _o, _l: ["YouTube - Google Chrome"],
+        click_fn=lambda px, py, _b, _c: clicks_seq.append((px, py)) or True,
+        focus_label_fn=lambda: "",
+    )
+    yt_out = yt_harness.execute_tool(
+        "browser_action", {"action": "search_youtube", "value": "lofi chill"}
+    )
+    assert "Searched YouTube on-page via CUA" in yt_out.text
+    assert ("lofi chill", True) in typed_seq
+
+    # Inspect screen with query returns CUA UI TREE, and small text edit suppresses false [WARN].
+    caps_subj = iter([cap_pre, cap_pre, cap_post])
+    gmail_harness = AstraHarness(
+        skills=skills,
+        improvements=imps,
+        cua_bridge=cua,
+        capture_fn=lambda: next(caps_subj, cap_post),
+        fg_fn=lambda: (22, "Inbox - Gmail", "chrome.exe", (0, 0, 1920, 1080)),
+        windows_fn=lambda _o, _l: ["Inbox - Gmail"],
+        click_fn=lambda px, py, _b, _c: clicks_seq.append((px, py)) or True,
+        focus_label_fn=lambda: "",
+    )
+    insp = gmail_harness.execute_tool("inspect_screen", {"query": "Subject"})
+    assert "CUA UI TREE" in insp.text
+    subj_out = gmail_harness.execute_tool(
+        "type_text",
+        {
+            "text": "complaints regarding earbuds",
+            "label": "Subject",
+            "x": 500,
+            "y": 450,
+            "press_enter": False,
+        },
+    )
+    assert "(CUA grounded" in subj_out.text
+    assert "[WARN: Screen pixels look unchanged" not in subj_out.text
+
+    # Unchanged local pixels DO trigger [WARN and log a failure entry in ImprovementStore.
+    miss_out = gmail_harness.execute_tool(
+        "type_text", {"text": "miss", "x": 100, "y": 100, "press_enter": False}
+    )
+    assert "[WARN: Screen pixels look unchanged" in miss_out.text
+    assert any(e.kind == "failure" for e in imps.list_entries())
+
+    # Skill saving & feedback logging persist cleanly through memory_or_notes.
+    saved = gmail_harness.execute_tool(
+        "memory_or_notes",
+        {
+            "action": "skill_save",
+            "key": "gmail-signature",
+            "value": "In Gmail compose, always sign off warmly.",
+        },
+    )
+    assert "Saved reusable workflow skill" in saved.text
+    assert any(s.name == "gmail-signature" for s in skills.list_skills())
+    fb = gmail_harness.execute_tool(
+        "memory_or_notes",
+        {"action": "feedback", "key": "voice", "value": "Don't duplicate Chrome tabs"},
+    )
+    assert "Logged your feedback" in fb.text
+    assert any(e.kind == "user_correction" for e in imps.list_entries())
+
+    # 4) System prompt adapts Skills cleanly & StreamingCubicUpsampler eliminates chunk-seam clicks.
+    prompt = build_astra_system_prompt(skills=skills)
+    assert "click_screen" in prompt
+    assert "browser_skip_ad" not in prompt
+
+    t = np.arange(480, dtype=np.float32)
+    sine = 0.6 * np.sin(2.0 * np.pi * 440.0 * t / 24000.0).astype(np.float32)
+    up = StreamingCubicUpsampler()
+    out_a = up.process(sine[:240])
+    out_b = up.process(sine[240:])
+    assert out_a.size == 480 and out_b.size == 480
+    assert abs(float(out_b[0] - out_a[-1])) < 0.08
+

@@ -51,6 +51,7 @@ from fifi.providers.tts_kokoro import KokoroTTSProvider
 from fifi.providers.wake_phrase import SileroVADGate
 from fifi.tools.astra_harness import AstraHarness
 from fifi.tools.browser import BrowserController
+from fifi.tools.cua_bridge import CuaDriverBridge
 from fifi.tools.mcp_bridge import MCPToolBridge
 from fifi.tools.screen import ScreenAwarenessEngine
 from fifi.ui.overlay import OverlayWindow
@@ -149,16 +150,22 @@ class FifiDesktopApp:
             chunk_samples=config.audio.chunk_samples,
             device_index=config.audio.device_index,
         )
+        self._cua_bridge: CuaDriverBridge | None = (
+            CuaDriverBridge(enabled=True) if self._use_astra_live else None
+        )
         self._astra_harness: AstraHarness | None = (
             AstraHarness(
                 mcp_bridge=self._mcp_bridge,
                 safety=config.safety,
                 memory=self._memory,
                 notes=self._responder._notes,
+                skills=self._responder._skills,
+                improvements=self._responder._improvements,
                 audio_meter=self._audio_meter,
                 search_engine=config.mcp.search_engine,
                 live_api_key=config.live.api_key,
                 vision_model=config.live.vision_model,
+                cua_bridge=self._cua_bridge,
             )
             if self._use_astra_live
             else None
@@ -172,6 +179,7 @@ class FifiDesktopApp:
                 log=self._log,
                 recorder=self._recorder,
                 memory=self._memory,
+                skills=self._responder._skills,
                 mic=self._mic,
                 audio_meter=self._audio_meter,
             )
@@ -608,6 +616,8 @@ class FifiDesktopApp:
             self._prompt_queue.put(None)
             if self._live_agent is not None:
                 self._live_agent.stop()
+            if self._astra_harness is not None:
+                self._astra_harness.close()
             if self._tts is not None:
                 self._tts.stop()
             self._gesture_pipeline.stop()

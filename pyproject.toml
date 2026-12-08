@@ -38,6 +38,7 @@ dependencies = [
     "sounddevice>=0.5.0",
     "touchpoint-py>=0.3.0; sys_platform == 'win32'",
     "uiautomation>=2.0.29; sys_platform == 'win32'",
+    "cua-driver>=0.73.1; sys_platform == 'win32'",
     "websockets>=13.0",
     "windows-mcp>=0.8.5; sys_platform == 'win32'",
 ]

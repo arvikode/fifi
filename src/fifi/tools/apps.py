@@ -250,8 +250,8 @@ def _is_exe_running(exe: str, creationflags: int) -> bool:
     return exe.lower() in (chk.stdout or "").lower()
 
 
-def close_desktop_app(app_name: str) -> str:
-    """Close a desktop application cleanly by process image name and verify exit."""
+def close_desktop_app(app_name: str, *, force: bool = False) -> str:
+    """Close a desktop app gracefully; keep unsaved-change prompts open unless `force=True`."""
     cleaned = " ".join(app_name.strip().lower().split())
     close_overrides: dict[str, tuple[str, ...]] = {
         "calculator": ("CalculatorApp.exe", "calc.exe"),
@@ -280,10 +280,10 @@ def close_desktop_app(app_name: str) -> str:
                 creationflags=creationflags,
                 check=False,
             )
-            time.sleep(0.2)
+            time.sleep(0.35)
             if not _is_exe_running(exe, creationflags):
                 return f"Closed {app_name}."
-            if cleaned not in force_safe_deny:
+            if force and cleaned not in force_safe_deny:
                 subprocess.run(
                     ["taskkill", "/IM", exe, "/F"],
                     capture_output=True,
@@ -295,7 +295,15 @@ def close_desktop_app(app_name: str) -> str:
                 time.sleep(0.2)
                 if not _is_exe_running(exe, creationflags):
                     return f"Closed {app_name}."
-            return f"{app_name} is still open — it may be prompting to save changes."
+            with contextlib.suppress(Exception):
+                from fifi.tools.desktop_harness import focus_window_reliable
+
+                focus_window_reliable(app_name)
+            return (
+                f"{app_name} is still open — it may be prompting to save unsaved changes "
+                "or confirm closing. Ask the user whether to save, discard, or cancel before "
+                "forcing close."
+            )
         except subprocess.TimeoutExpired:
             continue
     return f"{app_name} doesn't appear to be open right now."

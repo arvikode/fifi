@@ -473,6 +473,168 @@ def _parse_drag_path(
     return segments
 
 
+_TEXT_FIELD_HINT_TERMS = (
+    "subject",
+    "to",
+    "cc",
+    "bcc",
+    "body",
+    "message",
+    "recipient",
+    "email",
+    "address",
+    "search",
+    "title",
+    "description",
+    "comment",
+    "reply",
+    "field",
+    "box",
+    "input",
+    "compose",
+)
+_FIELD_ROLE_ALIASES: dict[str, tuple[str, ...]] = {
+    "to": ("to recipients", "to:", "recipient", "to"),
+    "cc": ("cc recipients", "cc:", "cc"),
+    "bcc": ("bcc recipients", "bcc:", "bcc"),
+    "subject": ("subject box", "subject line", "subject"),
+    "body": ("message body", "describe your message", "compose", "email body", "body"),
+    "search": ("search box", "search bar", "ask gmail", "search"),
+}
+_UIA_MATCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "subject": ("subject", "subject box"),
+    "to": ("to recipients", "to"),
+    "cc": ("cc",),
+    "bcc": ("bcc",),
+    "body": ("message body", "describe your message", "body"),
+    "message body": ("message body", "describe your message"),
+    "don't save": ("don't save", "dont save", "discard"),
+    "save": ("save",),
+}
+_MULTI_SCROLL_CUE_RE = re.compile(
+    r"\b(twice|two times|multiple|several|more|keep|until|find|bottom|very top|"
+    r"far|row|pages|lot|continuously|again|further|all the way)\b",
+    re.IGNORECASE,
+)
+_FLASH_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _classify_field_role(text: str) -> str | None:
+    low = " ".join(text.strip().lower().split())
+    if not low:
+        return None
+    for role, phrases in _FIELD_ROLE_ALIASES.items():
+        for p in phrases:
+            if p == low or (len(p) >= 3 and re.search(rf"\b{re.escape(p)}\b", low)):
+                return role
+            if p == "to" and re.fullmatch(r"to(?:\s+(?:field|box|line|input|recipients))?", low):
+                return "to"
+    return None
+
+
+def _focus_conflicts_with_label(wanted_label: str, focused_label: str) -> bool:
+    """Return True only when both labels identify distinct known form field roles."""
+    wanted_role = _classify_field_role(wanted_label)
+    focused_role = _classify_field_role(focused_label)
+    return bool(wanted_role and focused_role and wanted_role != focused_role)
+
+
+def _get_focused_uia_label() -> str:
+    """Read active focused control name/id quickly via Windows UIA (~5 ms)."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            ctrl = auto.GetFocusedControl()
+            if ctrl is None:
+                return ""
+            name = str(getattr(ctrl, "Name", "") or "").strip()
+            if name:
+                return name[:80]
+            return str(getattr(ctrl, "AutomationId", "") or "").strip()[:80]
+    except Exception:
+        return ""
+
+
+def _find_uia_target_norm_xy(
+    hwnd: int,
+    label: str,
+    bounds: tuple[int, int, int, int],
+) -> tuple[int, int] | None:
+    """Locate a named interactive control inside `hwnd` via bounded Windows UIA search."""
+    if sys.platform != "win32" or not hwnd or not label.strip():
+        return None
+    ox, oy, w, h = bounds
+    if w <= 0 or h <= 0:
+        return None
+    clean_lbl = " ".join(label.strip().lower().split())
+    for suffix in (" input field", " input box", " field", " line", " box", " button"):
+        clean_lbl = clean_lbl.removesuffix(suffix).strip()
+    if not clean_lbl:
+        return None
+    needles = _UIA_MATCH_ALIASES.get(clean_lbl, (clean_lbl,))
+    allowed_types = {
+        "EditControl",
+        "ComboBoxControl",
+        "ButtonControl",
+        "MenuItemControl",
+        "HyperlinkControl",
+        "DocumentControl",
+    }
+    try:
+        import uiautomation as auto
+
+        deadline = time.monotonic() + 0.18
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return None
+            queue: list[tuple[Any, int]] = [(root, 0)]
+            visited = 0
+            best: tuple[int, tuple[int, int]] | None = None
+            while queue and visited < 320 and time.monotonic() < deadline:
+                node, depth = queue.pop(0)
+                visited += 1
+                ctype = str(getattr(node, "ControlTypeName", "") or "")
+                cname = " ".join(str(getattr(node, "Name", "") or "").lower().split())
+                if cname and ctype in allowed_types:
+                    rank: int | None = None
+                    if any(cname == n for n in needles):
+                        rank = 0
+                    elif any(re.search(rf"\b{re.escape(n)}\b", cname) for n in needles if n):
+                        rank = 1
+                    elif any(n in cname for n in needles if len(n) >= 4):
+                        rank = 2
+                    if rank is not None:
+                        with contextlib.suppress(Exception):
+                            rc = node.BoundingRectangle
+                            if rc and rc.width() > 4 and rc.height() > 4:
+                                cx = int((rc.left + rc.right) // 2)
+                                cy = int((rc.top + rc.bottom) // 2)
+                                if ox <= cx <= ox + w and oy <= cy <= oy + h:
+                                    nx = max(
+                                        0,
+                                        min(1000, round(((cx - ox) / max(1, w - 1)) * 1000)),
+                                    )
+                                    ny = max(
+                                        0,
+                                        min(1000, round(((cy - oy) / max(1, h - 1)) * 1000)),
+                                    )
+                                    if ctype in {"EditControl", "ComboBoxControl"} and rank == 0:
+                                        return nx, ny
+                                    if best is None or rank < best[0]:
+                                        best = (rank, (nx, ny))
+                if depth < 14:
+                    with contextlib.suppress(Exception):
+                        for child in node.GetChildren():
+                            queue.append((child, depth + 1))
+            return best[1] if best is not None else None
+    except Exception:
+        return None
+
+
 def refine_click_target_via_flash(
     jpeg_bytes: bytes,
     label: str,
@@ -486,9 +648,11 @@ def refine_click_target_via_flash(
     if not api_key or not label.strip() or not jpeg_bytes:
         return None
     prompt = (
-        f'Find exact pixel center of UI target "{label}" on this desktop screenshot '
-        f'(normalized 0..1000 coordinates; rough hint near {hint_xy}). '
-        'Return ONLY raw JSON {"x": int, "y": int} with no markdown.'
+        f'Locate the exact clickable center of "{label}" on this 0..1000 normalized '
+        "desktop screenshot. If the target is a text input box/field, pick a point "
+        "strictly INSIDE the editable input area itself (not a row label, chip, or "
+        f"neighboring box above/below it). Note a prior rough guess was {hint_xy} — "
+        'ignore it if the layout shifted. Return ONLY raw JSON {"x": int, "y": int}.'
     )
     payload = {
         "contents": [
@@ -506,30 +670,44 @@ def refine_click_target_via_flash(
         ],
         "generationConfig": {
             "temperature": 0.0,
-            "maxOutputTokens": 40,
+            "maxOutputTokens": 60,
             "thinkingConfig": {"thinkingBudget": 0},
         },
     }
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model_id}:generateContent"
+    candidates = list(
+        dict.fromkeys([model_id, "gemini-3.5-flash", "gemini-3.8-flash", "gemini-3-flash-preview"])
     )
     own_client = client is None
-    http = client or httpx.Client(timeout=4.5)
+    http = client or httpx.Client(timeout=6.5)
+    now = time.monotonic()
     try:
-        resp = http.post(url, headers={"x-goog-api-key": api_key}, json=payload)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        txt = str(data["candidates"][0]["content"]["parts"][0]["text"])
-        m = re.search(r"\{[^}]+\}", txt)
-        if not m:
-            return None
-        parsed = json.loads(m.group(0))
-        rx = max(0, min(1000, round(float(parsed["x"]))))
-        ry = max(0, min(1000, round(float(parsed["y"]))))
-        return rx, ry
-    except Exception:
+        for cand in candidates:
+            if _FLASH_COOLDOWN_UNTIL.get(cand, 0.0) > now:
+                continue
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{cand}:generateContent"
+            )
+            try:
+                resp = http.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+                if resp.status_code == 429:
+                    _FLASH_COOLDOWN_UNTIL[cand] = time.monotonic() + 60.0
+                    continue
+                if resp.status_code != 200:
+                    _FLASH_COOLDOWN_UNTIL[cand] = time.monotonic() + 25.0
+                    continue
+                data = resp.json()
+                txt = str(data["candidates"][0]["content"]["parts"][0]["text"])
+                m = re.search(r"\{[^}]+\}", txt)
+                if not m:
+                    continue
+                parsed = json.loads(m.group(0))
+                rx = max(0, min(1000, round(float(parsed["x"]))))
+                ry = max(0, min(1000, round(float(parsed["y"]))))
+                return rx, ry
+            except Exception:
+                _FLASH_COOLDOWN_UNTIL[cand] = time.monotonic() + 25.0
+                continue
         return None
     finally:
         if own_client:
@@ -685,20 +863,33 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="type_text",
             description=(
-                "Type into an already-visible text field, search bar, email compose field, or "
-                "editor. NEVER use on taskbar/Start search to open apps (use window_control), "
-                "and NEVER use to type Chrome URLs (use browser_action)."
+                "Type into a visible text field, search bar, compose box, or editor. "
+                "When passing (x, y), ALWAYS include `label` ('To', 'Subject', 'Message body') "
+                "so shifted layouts ground accurately. Use `clear_first=True` (with empty "
+                "`text=''` if just erasing) to fix a wrong entry. NEVER use on taskbar "
+                "to open apps (use window_control) or for Chrome URLs (use browser_action)."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Exact text to type"},
+                    "text": {
+                        "type": "string",
+                        "description": "Exact text to type (or '' with clear_first=True to erase)",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": (
+                            "Visible field name/placeholder (e.g. 'Subject', 'To', 'Search')"
+                        ),
+                    },
                     "press_enter": {"type": "boolean", "description": "Press Enter after typing"},
                     "x": {"type": "integer", "description": "Optional input box x 0..1000"},
                     "y": {"type": "integer", "description": "Optional input box y 0..1000"},
                     "clear_first": {
                         "type": "boolean",
-                        "description": "Select-all & clear before typing",
+                        "description": (
+                            "Select-all & clear before typing (replace misplaced text)"
+                        ),
                     },
                 },
                 "required": ["text"],
@@ -706,7 +897,10 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="press_hotkey",
-            description="Send a keyboard shortcut such as ctrl+t, ctrl+w, alt+tab, f11, esc.",
+            description=(
+                "Send a keyboard shortcut: ctrl+z (undo mistake), ctrl+a, ctrl+t, "
+                "ctrl+w, alt+tab, f11, esc."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -781,6 +975,12 @@ def astra_tool_definitions() -> list[ToolDefinition]:
                         "type": "string",
                         "description": (
                             "App/window title (e.g. chrome, notepad) or empty for active"
+                        ),
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": (
+                            "True on close only if user confirms discarding unsaved work"
                         ),
                     },
                 },
@@ -862,6 +1062,11 @@ class AstraHarness:
         ]
         | None = None,
         tab_switch_fn: Callable[[str], str | None] | None = None,
+        uia_target_fn: Callable[
+            [int, str, tuple[int, int, int, int]], tuple[int, int] | None
+        ]
+        | None = None,
+        focus_label_fn: Callable[[], str] | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
@@ -882,7 +1087,7 @@ class AstraHarness:
             lambda px, py, dr, amt: _perform_win32_scroll(px, py, direction=dr, amount=amt)
         )
         self._http_client: httpx.Client | None = (
-            httpx.Client(timeout=4.5)
+            httpx.Client(timeout=6.5)
             if live_api_key and vision_refine_fn is None
             else None
         )
@@ -907,11 +1112,30 @@ class AstraHarness:
         self._tab_switch_fn = tab_switch_fn or (
             lambda q: _switch_chrome_tab_via_uia(q, self._click_fn)
         )
+        self._uia_target_fn = uia_target_fn or _find_uia_target_norm_xy
+        self._focus_label_fn = focus_label_fn or _get_focused_uia_label
         self._own_hwnds: set[int] = set()
+        self._turn_seq = 0
+        self._last_user_prompt = ""
+        self._turn_scroll_counts: dict[str, int] = {}
+        self._last_live_jpeg: bytes | None = None
 
     def register_own_hwnd(self, hwnd: int) -> None:
         if hwnd:
             self._own_hwnds.add(hwnd)
+
+    def record_live_vision_frame(self, jpeg_bytes: bytes | None) -> None:
+        """Remember the latest desktop JPEG frame pushed to Gemini Live."""
+        if jpeg_bytes:
+            self._last_live_jpeg = jpeg_bytes
+
+    def set_turn_context(self, turn_seq: int, prompt: str = "") -> None:
+        """Reset per-turn anti-loop counters when the user finishes a new spoken turn."""
+        if turn_seq != self._turn_seq:
+            self._turn_seq = turn_seq
+            self._turn_scroll_counts.clear()
+        if prompt.strip():
+            self._last_user_prompt = prompt.strip()
 
     def capture_screen(self) -> ViewportCapture | None:
         return self._capture_fn()
@@ -976,6 +1200,37 @@ class AstraHarness:
                     py = int(rc.bottom + 8)
         return px, py, cap
 
+    def _ground_target_xy(
+        self,
+        fg_hwnd: int,
+        pre: ViewportCapture | None,
+        label: str,
+        hint_xy: tuple[int, int],
+        *,
+        flash_label: str | None = None,
+        allow_flash: bool = True,
+    ) -> tuple[tuple[int, int] | None, str]:
+        """Resolve normalized [0..1000] target via zero-quota Windows UIA, then Flash."""
+        if not label.strip():
+            return None, ""
+        bounds = (
+            (pre.origin_x, pre.origin_y, pre.width, pre.height)
+            if pre is not None
+            else get_virtual_screen_bounds()
+        )
+        uia_xy = self._uia_target_fn(fg_hwnd, label, bounds)
+        if uia_xy is not None:
+            return uia_xy, "UIA"
+        if allow_flash and self._vision_refine_fn is not None and pre is not None:
+            flash_xy = self._vision_refine_fn(
+                pre.jpeg_bytes,
+                flash_label or label,
+                hint_xy,
+            )
+            if flash_xy is not None:
+                return flash_xy, "Flash"
+        return None, ""
+
     def execute_tool(self, name: str, args: dict[str, Any] | None = None) -> HarnessToolOutcome:
         """Run one structured Astra tool call and attach fresh verification state."""
         params = dict(args or {})
@@ -1026,11 +1281,10 @@ class AstraHarness:
                 and label
                 and fg_before == fg_after
                 and diff < 1.1
-                and self._vision_refine_fn is not None
-                and pre is not None
             ):
-                refined_xy = self._vision_refine_fn(
-                    pre.jpeg_bytes,
+                refined_xy, _via = self._ground_target_xy(
+                    fg_before,
+                    pre,
                     label,
                     (round(x_val), round(y_val)),
                 )
@@ -1045,7 +1299,7 @@ class AstraHarness:
                     post = self._capture_fn()
                     fg_after = self._fg_fn()[0]
                     diff = jpegs_mean_diff(
-                        pre.jpeg_bytes,
+                        pre.jpeg_bytes if pre else None,
                         post.jpeg_bytes if post else None,
                     )
 
@@ -1106,12 +1360,35 @@ class AstraHarness:
             amount = int(params.get("amount") or 5)
             x_val = float(params.get("x", 500))
             y_val = float(params.get("y", 500))
+            if self._turn_seq > 0:
+                max_scrolls = (
+                    2 if _MULTI_SCROLL_CUE_RE.search(self._last_user_prompt) else 1
+                )
+                done_count = self._turn_scroll_counts.get(direction, 0)
+                if done_count >= max_scrolls:
+                    cur = self._capture_fn()
+                    summary = self.describe_viewport_and_apps()
+                    return HarnessToolOutcome(
+                        text=(
+                            f"[STOP: Already scrolled {direction} for this request. Do NOT "
+                            "call scroll_screen again — wait briefly for the user.]"
+                            f"\n{summary}"
+                        ),
+                        screenshot_jpeg=cur.jpeg_bytes if cur else None,
+                        viewport_summary=summary,
+                    )
+                self._turn_scroll_counts[direction] = done_count + 1
             px, py, _pre = self._safe_click_bounds(x_val, y_val)
             ok = self._scroll_fn(px, py, direction, amount)
             time.sleep(0.22)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
-            msg = f"Scrolled {direction}.\n{summary}" if ok else f"Could not scroll {direction}."
+            msg = (
+                f"Scrolled {direction} cleanly once — stop here unless asked to scroll further."
+                f"\n{summary}"
+                if ok
+                else f"Could not scroll {direction}."
+            )
             return HarnessToolOutcome(
                 text=msg,
                 screenshot_jpeg=post.jpeg_bytes if post else None,
@@ -1120,10 +1397,13 @@ class AstraHarness:
 
         if name == "type_text":
             text = str(params.get("text") or "")
-            if not text:
-                return HarnessToolOutcome(text="Provide non-empty text to type.")
-            press_enter = bool(params.get("press_enter", True))
+            label = str(params.get("label") or "").strip()
             clear_first = bool(params.get("clear_first", False))
+            if not text and not clear_first:
+                return HarnessToolOutcome(
+                    text="Provide non-empty text to type (or set clear_first=True to erase)."
+                )
+            press_enter = bool(params.get("press_enter", True)) if text else False
             low_txt = text.strip().lower()
             app_launch_names = {
                 "paint",
@@ -1149,21 +1429,95 @@ class AstraHarness:
                     or ("." in low_txt and " " not in low_txt)
                 ):
                     return self._handle_browser_action("open_url", text.strip())
+
+            fg_before = self._fg_fn()[0]
+            pre = self._capture_fn()
+            used_xy: tuple[int, int] | None = None
+            refined_field_xy: tuple[int, int] | None = None
+            grounded_via = ""
             if params.get("x") is not None and params.get("y") is not None:
-                px, py, _ = self._safe_click_bounds(float(params["x"]), float(params["y"]))
+                tx = float(params["x"])
+                ty = float(params["y"])
+                if label:
+                    frame_shifted = pre is not None and (
+                        self._last_live_jpeg is None
+                        or jpegs_mean_diff(self._last_live_jpeg, pre.jpeg_bytes) >= 0.6
+                    )
+                    field_named = any(t in label.lower() for t in _TEXT_FIELD_HINT_TERMS)
+                    refined_field_xy, grounded_via = self._ground_target_xy(
+                        fg_before,
+                        pre,
+                        label,
+                        (round(tx), round(ty)),
+                        flash_label=f"{label} input field",
+                        allow_flash=(frame_shifted or field_named),
+                    )
+                    if refined_field_xy is not None:
+                        tx, ty = float(refined_field_xy[0]), float(refined_field_xy[1])
+                used_xy = (round(tx), round(ty))
+                px, py, _ = self._safe_click_bounds(tx, ty, cached_cap=pre)
                 self._click_fn(px, py, "left", 1)
                 time.sleep(0.08)
+
+            focused_now = self._focus_label_fn().strip()
+            if label and focused_now and _focus_conflicts_with_label(label, focused_now):
+                post_focus = self._capture_fn()
+                summary = self.describe_viewport_and_apps()
+                return HarnessToolOutcome(
+                    text=(
+                        f"[WARN: Refused to type {text!r} because focus landed on "
+                        f"'{focused_now}' instead of '{label}'. Nothing wrong was typed; "
+                        f"check the screenshot and target '{label}' properly.]\n{summary}"
+                    ),
+                    screenshot_jpeg=post_focus.jpeg_bytes if post_focus else None,
+                    viewport_summary=summary,
+                )
+
             if clear_first:
                 send_desktop_hotkey("ctrl+a")
                 time.sleep(0.04)
                 send_hotkey(0x08)  # VK_BACK
                 time.sleep(0.04)
-            ok = send_unicode_text(text, press_enter=press_enter)
+            ok = send_unicode_text(text, press_enter=press_enter) if text else True
             time.sleep(0.26)
             post = self._capture_fn()
+            fg_after = self._fg_fn()[0]
+            diff = jpegs_mean_diff(
+                pre.jpeg_bytes if pre else None,
+                post.jpeg_bytes if post else None,
+            )
             summary = self.describe_viewport_and_apps()
+            focus_desc = f" [focused='{focused_now}']" if focused_now else ""
+            warn_note = ""
+            if ok and used_xy is not None and fg_before == fg_after and diff < 0.12:
+                warn_note = (
+                    "\n[WARN: Screen pixels look unchanged after typing — no editable field "
+                    "was focused! Re-check target coordinates before claiming it succeeded.]"
+                )
+            elif ok:
+                target_lbl = label or "the intended input field"
+                warn_note = (
+                    f"\n[CHECK SCREENSHOT: Confirm {text!r} landed inside '{target_lbl}' and "
+                    "NOT in the wrong box; if misplaced, undo (`press_hotkey('ctrl+z')` or "
+                    "click the wrong spot with `clear_first=True`) before retrying.]"
+                )
+            action_desc = (
+                f"Cleared{f' and typed {text!r}' if text else ' field'}"
+                if clear_first and not text
+                else f"Typed {text!r}"
+            )
+            loc_desc = f" at {used_xy}" if used_xy is not None else ""
+            ref_desc = (
+                f" ({grounded_via} grounded {refined_field_xy})"
+                if refined_field_xy is not None
+                else ""
+            )
             return HarnessToolOutcome(
-                text=(f"Typed {text!r}.\n{summary}" if ok else "Failed typing into active window."),
+                text=(
+                    f"{action_desc}{loc_desc}{ref_desc}{focus_desc}.{warn_note}\n{summary}"
+                    if ok
+                    else "Failed typing into active window."
+                ),
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
             )
@@ -1193,6 +1547,7 @@ class AstraHarness:
             return self._handle_window_control(
                 str(params.get("action") or ""),
                 str(params.get("app_name") or ""),
+                force=bool(params.get("force", False)),
             )
 
         if name == "calculator_math":
@@ -1472,9 +1827,17 @@ class AstraHarness:
         match = next((t for t in tabs if low in t[1]), None)
         return match[0] if match else None
 
-    def _handle_window_control(self, raw_action: str, app_name: str) -> HarnessToolOutcome:
+    def _handle_window_control(
+        self, raw_action: str, app_name: str, *, force: bool = False
+    ) -> HarnessToolOutcome:
         act = raw_action.strip().lower().replace("-", "_").replace(" ", "_")
         target = app_name.strip()
+        if act == "close" and (
+            not target or target.lower() in {"active", "this", "current", "window"}
+        ):
+            _, _, fg_proc, _ = self._fg_fn()
+            if fg_proc:
+                target = fg_proc.removesuffix(".exe")
         if act == "list_open":
             return HarnessToolOutcome(text=self.describe_viewport_and_apps())
         if act == "open":
@@ -1503,7 +1866,7 @@ class AstraHarness:
                 self._mcp.call_tool("browser_close", {})
                 res = "Closed Chrome."
             else:
-                res = close_desktop_app(target or "active")
+                res = close_desktop_app(target or "active", force=force)
         elif act in {
             "maximize",
             "minimize",

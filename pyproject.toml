@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "fifi"
 version = "0.1.0"
-description = "Fifi — local-first, model-independent hands-free desktop voice agent for Windows."
+description = "Fifi — hands-free desktop voice agent for Windows, powered by Gemini Live."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [{ name = "Fifi Contributors" }]
-keywords = ["fifi", "voice-agent", "local-llm", "stt", "desktop-automation", "hands-free", "ollama"]
+keywords = ["fifi", "voice-agent", "gemini-live", "desktop-automation", "hands-free", "windows"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Win32 (MS Windows)",
@@ -22,9 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "faster-whisper>=1.1.0",
     "httpx>=0.27.0",
-    "kokoro-onnx>=0.5.0",
     "mcp>=1.25.0",
     "mediapipe>=1.3.0",
     "numpy>=1.26.0,<3.0.0",

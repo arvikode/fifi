@@ -13,23 +13,17 @@ from fifi.config import FifiConfig
 from fifi.core.app import FifiDesktopApp
 from fifi.core.improvement import ImprovementStore
 from fifi.core.recorder import default_recordings_root, load_latest_session_events
-from fifi.providers.llm_openai import OpenAICompatibleLLMProvider
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fifi",
-        description="Fifi — local-first, model-independent hands-free desktop agent.",
+        description="Fifi — hands-free voice agent powered by Gemini Live.",
     )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help="Optional path to config.yaml",
-    )
+    parser.add_argument("--config", type=Path, default=None, help="Path to config.yaml")
     sub = parser.add_subparsers(dest="command")
 
-    run_p = sub.add_parser("run", help="Launch the always-on-top Fifi voice overlay.")
+    run_p = sub.add_parser("run", help="Launch the Fifi voice overlay.")
     run_p.add_argument(
         "--mode",
         choices=["wake_word", "continuous", "push_to_talk"],
@@ -37,61 +31,40 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override activation mode for this session.",
     )
     run_p.add_argument(
-        "--model-size",
-        default=None,
-        help="Override faster-whisper model size (e.g. tiny.en, base.en, small.en).",
-    )
-    run_p.add_argument(
         "--debug",
         action="store_true",
-        help=(
-            "Debug mode: show visible overlay and record .wav clips, "
-            "before/after screenshots, and events."
-        ),
-    )
-    run_p.add_argument(
-        "--local",
-        action="store_true",
-        help="Force local Ollama + Whisper mode even when GEMINI_API_KEY is configured.",
+        help="Record .wav clips, screenshots, and events for each turn.",
     )
     run_p.add_argument(
         "--headless",
         action="store_true",
-        help="Run audio and responder without showing the desktop overlay (testing only).",
+        help="Run without the desktop overlay (testing only).",
     )
 
-    mon_p = sub.add_parser(
-        "monitor",
-        help="Inspect or follow recorded voice clips, transcripts, actions, & replies.",
-    )
-    mon_p.add_argument("--limit", type=int, default=40, help="Number of recent events to print.")
-    mon_p.add_argument(
-        "--follow",
-        action="store_true",
-        help="Continuously watch the newest session events.jsonl until Ctrl+C.",
-    )
+    mon_p = sub.add_parser("monitor", help="Inspect the latest session event log.")
+    mon_p.add_argument("--limit", type=int, default=40, help="Number of recent events to show.")
+    mon_p.add_argument("--follow", action="store_true", help="Tail the log until Ctrl+C.")
 
     sub.add_parser("devices", help="List detected microphone input devices.")
-    sub.add_parser("doctor", help="Check local audio, Whisper STT, and Ollama endpoint readiness.")
-    fb_p = sub.add_parser(
-        "feedback",
-        help="Inspect or resolve Fifi's queued self-improvement / RSI diagnostics.",
-    )
-    fb_p.add_argument("--all", action="store_true", help="Include already-resolved items.")
-    fb_p.add_argument("--resolve", default=None, help="Mark the matching entry ID resolved.")
-    fb_p.add_argument("--note", default="", help="Resolution note to save with --resolve.")
+    sub.add_parser("doctor", help="Check API key and audio setup.")
+
+    fb_p = sub.add_parser("feedback", help="Inspect Fifi's self-improvement queue.")
+    fb_p.add_argument("--all", action="store_true", help="Include resolved items.")
+    fb_p.add_argument("--resolve", default=None, help="Mark an entry ID as resolved.")
+    fb_p.add_argument("--note", default="", help="Note to save with --resolve.")
     return parser
 
 
 def _cmd_devices() -> int:
     devices = list_input_devices()
     if not devices:
-        print("No input microphone devices found.")
+        print("No microphone devices found.")
         return 1
     for dev in devices:
         marker = " (default)" if dev.is_default else ""
         print(
-            f"[{dev.index}] {dev.name} | channels={dev.max_input_channels} "
+            f"[{dev.index}] {dev.name} "
+            f"| channels={dev.max_input_channels} "
             f"| rate={int(dev.default_samplerate)} Hz{marker}"
         )
     return 0
@@ -102,55 +75,47 @@ def _cmd_doctor(config: FifiConfig) -> int:
     print(f"Microphones detected: {len(devices)}")
     for dev in devices:
         if dev.is_default:
-            print(f"Default mic: [{dev.index}] {dev.name}")
+            print(f"  Default mic: [{dev.index}] {dev.name}")
 
-    llm = OpenAICompatibleLLMProvider(config.llm)
-    try:
-        llm_ok = llm.healthcheck()
-    finally:
-        llm.close()
-    print(f"LLM endpoint ({config.llm.base_url}): {'OK' if llm_ok else 'OFFLINE / UNREACHABLE'}")
-    print(
-        f"Configured STT: {config.stt.provider} ({config.stt.model_size}, "
-        f"{config.stt.device}/{config.stt.compute_type})"
-    )
-    print(
-        f"Configured Wake Word: {config.audio.wake_word} "
-        f"(engine={config.audio.wake_engine}, mode={config.audio.activation_mode})"
-    )
-    return 0
+    key = config.live.api_key
+    if key:
+        print(f"GEMINI_API_KEY: set ({len(key)} chars) ✓")
+    else:
+        print("GEMINI_API_KEY: NOT SET ✗")
+        print("  → Copy .env.example to .env and add your key.")
+        print("  → Free key at https://aistudio.google.com/app/apikey")
+
+    print(f"Model: {config.live.model}")
+    print(f"Wake mode: {config.audio.activation_mode}")
+    return 0 if key else 1
 
 
 def _format_event_line(ev: dict[str, object]) -> str:
     ts = str(ev.get("ts", ""))[11:19]
     kind = str(ev.get("kind", "event"))
     if kind == "audio_clip":
-        cat = str(ev.get("category", "clip")).upper()
-        txt = str(ev.get("text", ""))
-        sim = ev.get("speaker_sim", "")
-        mp = ev.get("media_peak", "")
-        wav = str(ev.get("wav", ""))
-        return f"[{ts}] MIC-{cat} | sim={sim} media={mp} | {txt!r} -> {wav}"
-    if kind == "screen_context":
-        fg = ev.get("foreground") or ev.get("url") or "Desktop"
-        return f"[{ts}] SCREEN    | {fg}"
+        return (
+            f"[{ts}] MIC   | {str(ev.get('category', '')).upper()} "
+            f"sim={ev.get('speaker_sim', '')} | {ev.get('text', '')!r}"
+        )
     if kind == "action":
-        return f"[{ts}] ACTION    | {ev.get('action')} {ev.get('detail')} -> {ev.get('outcome')}"
+        return f"[{ts}] ACT   | {ev.get('action')} {ev.get('detail')} -> {ev.get('outcome')}"
     if kind == "reply":
         return (
-            f"[{ts}] REPLY     | {ev.get('model')} ({ev.get('latency_ms')}ms) -> {ev.get('reply')}"
+            f"[{ts}] REPLY | {ev.get('model')} "
+            f"({ev.get('latency_ms')}ms) -> {ev.get('reply')}"
         )
     if kind == "screenshot":
-        return f"[{ts}] SHOT      | phase={ev.get('phase')} | {ev.get('path')}"
+        return f"[{ts}] SHOT  | phase={ev.get('phase')} | {ev.get('path')}"
     return f"[{ts}] {kind.upper():9s} | {ev}"
 
 
 def _cmd_monitor(limit: int = 40, follow: bool = False) -> int:
     session_dir, events = load_latest_session_events(default_recordings_root(), limit=limit)
     if session_dir is None:
-        print("No captured recording sessions found yet under logs/recordings/.")
+        print("No recorded sessions found under logs/recordings/.")
         return 1
-    print(f"Monitoring session: {session_dir}")
+    print(f"Session: {session_dir}")
     for ev in events:
         print(_format_event_line(ev))
     if not follow:
@@ -182,18 +147,18 @@ def _cmd_feedback(
     )
     if resolve_id:
         ok = store.resolve(resolve_id, note=note)
-        print(f"Resolved {resolve_id}." if ok else f"No matching item found for {resolve_id}.")
+        print(f"Resolved {resolve_id}." if ok else f"No match found for {resolve_id}.")
         return 0 if ok else 1
     entries = store.list_entries(status="all" if show_all else "open", limit=50)
     if not entries:
-        print("Fifi self-improvement queue is empty.")
+        print("Self-improvement queue is empty.")
         return 0
     for item in entries:
         print(
             f"[{item.status.upper()}] {item.id} | {item.kind} -> {item.target_layer}\n"
             f"  prompt: {item.prompt}\n"
             f"  diagnosis: {item.diagnosis or '(none)'}\n"
-            f"  suggested_fix: {item.suggested_fix or '(none)'}"
+            f"  fix: {item.suggested_fix or '(none)'}"
         )
     return 0
 
@@ -223,11 +188,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode is not None:
             mode: Literal["wake_word", "continuous", "push_to_talk"] = args.mode
             config.audio.activation_mode = mode
-        if args.model_size is not None:
-            config.stt.provider = "faster_whisper"
-            config.stt.model_size = str(args.model_size).strip()
-        if args.local:
-            config.live.enabled = False
         if args.debug:
             debug_mode = True
         headless = bool(args.headless)

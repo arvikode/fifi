@@ -1,4 +1,4 @@
-"""Model-independent provider implementations and protocols."""
+"""Provider protocols and Gemini Live audio playback utilities."""
 
 from fifi.providers.base import (
     ChatMessage,
@@ -12,27 +12,19 @@ from fifi.providers.base import (
     VADGate,
     WakeWordProvider,
 )
-from fifi.providers.llm_openai import OpenAICompatibleLLMProvider
-from fifi.providers.tts import build_tts_provider
-from fifi.providers.tts_common import WindowsSAPITTSProvider
-from fifi.providers.tts_kokoro import KokoroTTSProvider
-from fifi.providers.wake_phrase import SileroVADGate, match_wake_phrase
+from fifi.providers.tts_common import CallbackAudioPlayer, StreamingCubicUpsampler
 
 __all__ = [
+    "CallbackAudioPlayer",
     "ChatMessage",
-    "KokoroTTSProvider",
     "LLMProvider",
     "LLMResponse",
-    "OpenAICompatibleLLMProvider",
     "STTProvider",
     "STTResult",
-    "SileroVADGate",
+    "StreamingCubicUpsampler",
     "TTSProvider",
     "ToolCall",
     "ToolDefinition",
     "VADGate",
     "WakeWordProvider",
-    "WindowsSAPITTSProvider",
-    "build_tts_provider",
-    "match_wake_phrase",
 ]

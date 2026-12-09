@@ -1,4 +1,4 @@
-"""Audio capture and thermal-safe voice pipeline."""
+"""Audio capture utilities."""
 
 from fifi.audio.capture import (
     AudioDeviceInfo,
@@ -7,12 +7,10 @@ from fifi.audio.capture import (
     list_input_devices,
     play_wake_chime,
 )
-from fifi.audio.pipeline import VoicePipeline
 
 __all__ = [
     "AudioDeviceInfo",
     "MicStream",
-    "VoicePipeline",
     "compute_rms",
     "list_input_devices",
     "play_wake_chime",

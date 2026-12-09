@@ -1,4 +1,4 @@
-"""Configuration models and YAML/environment loader for Fifi."""
+"""Configuration models and loader for Fifi."""
 
 from __future__ import annotations
 
@@ -11,35 +11,8 @@ from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class LLMConfig(BaseModel):
-    """Settings for a model-independent LLM provider."""
-
-    provider: Literal["openai_compatible"] = "openai_compatible"
-    base_url: str = "http://127.0.0.1:11434/v1"
-    model: str = "gemma4:e2b"
-    api_key: str = "ollama"
-    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=256, ge=1)
-    num_ctx: int = Field(default=4096, ge=512)
-    keep_alive: str = "10m"
-    think: bool | None = False
-    timeout_seconds: float = Field(default=25.0, gt=0.0)
-
-
-def _default_deep_llm() -> LLMConfig:
-    return LLMConfig(
-        model="gemma4:e2b",
-        temperature=0.2,
-        max_tokens=768,
-        num_ctx=4096,
-        keep_alive="10m",
-        think=True,
-        timeout_seconds=60.0,
-    )
-
-
 class GeminiLiveConfig(BaseModel):
-    """Settings for real-time Project Astra Gemini Live voice and screen vision."""
+    """Settings for Gemini Live real-time voice and screen-vision."""
 
     enabled: bool = True
     api_key: str = ""
@@ -58,45 +31,14 @@ class GeminiLiveConfig(BaseModel):
     vision_jpeg_quality: int = Field(default=75, ge=40, le=95)
 
 
-class STTConfig(BaseModel):
-    """Settings for local offline speech-to-text fallback."""
-
-    provider: Literal["faster_whisper"] = "faster_whisper"
-    model_size: str = "small.en"
-    device: str = "cpu"
-    compute_type: str = "int8"
-    cpu_threads: int = Field(default=6, ge=0)
-    language: str | None = "en"
-    beam_size: int = Field(default=2, ge=1)
-    vad_filter: bool = True
-    initial_prompt: str | None = None
-    hotwords: str | None = "Fifi, Hey Fifi"
-    download_root: Path | None = None
-
-
-class TTSConfig(BaseModel):
-    """Settings for local low-latency offline text-to-speech playback."""
-
-    enabled: bool = True
-    provider: Literal["kokoro", "sapi", "auto"] = "auto"
-    voice: str = "af_heart+af_bella"
-    kokoro_model_file: str = "kokoro-v1.0.onnx"
-    length_scale: float = Field(default=0.98, ge=0.5, le=2.0)
-    fillers_enabled: bool = True
-    filler_delay_ms: int = Field(default=650, ge=0, le=10000)
-    download_root: Path | None = None
-
-
 class AudioConfig(BaseModel):
-    """Settings for microphone capture, VAD gating, and wake-word detection."""
+    """Settings for microphone capture and wake-word detection."""
 
     sample_rate: int = 16000
     chunk_samples: int = 640
     device_index: int | None = None
-    wake_engine: Literal["phrase_vad", "openwakeword"] = "phrase_vad"
     wake_word: str = "hey_fifi"
     wake_phrases: list[str] = Field(default_factory=lambda: ["hey fifi", "fifi"])
-    wake_model_path: Path | None = None
     wake_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
     vad_threshold: float = Field(default=0.42, ge=0.0, le=1.0)
     activation_mode: Literal["wake_word", "continuous", "push_to_talk"] = "continuous"
@@ -107,7 +49,6 @@ class AudioConfig(BaseModel):
     extended_silence_timeout_sec: float = Field(default=2.6, gt=0.2)
     max_utterance_sec: float = Field(default=18.0, gt=1.0)
     followup_window_sec: float = Field(default=10.0, ge=0.0)
-    interim_interval_sec: float = Field(default=0.0, ge=0.0)
     pre_roll_sec: float = Field(default=0.60, ge=0.0)
     wake_chime: bool = True
     speaker_verify_enabled: bool = True
@@ -126,7 +67,7 @@ class OverlayConfig(BaseModel):
 
 
 class GestureConfig(BaseModel):
-    """Settings for toggleable CPU-only 2-hand webcam gesture controls (0 MB VRAM)."""
+    """Settings for toggleable CPU-only 2-hand webcam gesture controls."""
 
     enabled: bool = False
     camera_index: int = Field(default=0, ge=0)
@@ -190,7 +131,7 @@ class MCPConfig(BaseModel):
 
 
 class FifiConfig(BaseSettings):
-    """Top-level Fifi configuration loaded from YAML, .env, and env vars."""
+    """Top-level Fifi configuration loaded from config.yaml and .env."""
 
     model_config = SettingsConfigDict(
         env_prefix="FIFI_",
@@ -201,10 +142,6 @@ class FifiConfig(BaseSettings):
     )
 
     live: GeminiLiveConfig = Field(default_factory=GeminiLiveConfig)
-    llm: LLMConfig = Field(default_factory=LLMConfig)
-    deep_llm: LLMConfig = Field(default_factory=_default_deep_llm)
-    stt: STTConfig = Field(default_factory=STTConfig)
-    tts: TTSConfig = Field(default_factory=TTSConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
     overlay: OverlayConfig = Field(default_factory=OverlayConfig)
     gestures: GestureConfig = Field(default_factory=GestureConfig)
@@ -215,7 +152,7 @@ class FifiConfig(BaseSettings):
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> FifiConfig:
-        """Load settings from an explicit YAML file (or ./config.yaml) plus env overrides."""
+        """Load from config.yaml plus .env / environment overrides."""
         resolved = config_path if config_path is not None else Path("config.yaml")
         yaml_data: dict[str, Any] = {}
         if resolved.exists():

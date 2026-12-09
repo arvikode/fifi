@@ -1,76 +1,84 @@
 ---
 name: fifi-dev
 description: >-
-  Single source of truth for building, testing, maintaining, and continuing the Fifi
-  hands-free Windows voice assistant across sessions. Activate whenever resuming work
-  on Fifi, planning or implementing Milestones 3-7, updating models/audio/UI, or
-  recording a checkpoint after completing work.
+  Single source of truth for building, testing, and maintaining Fifi.
+  Activate at the start of any coding or planning session.
 ---
 
-# Fifi Development & Continuity Skill
+# Fifi Development Skill
 
-This skill is the **canonical workspace hub** for Fifi. All project requirements,
-architectural decisions, hardware benchmarks, and milestone status live here so any
-agent or session can resume cleanly without duplicated docs.
+## Branches
 
-## New Contributor Onboarding
+| Branch | Contents |
+|---|---|
+| `main` | **Gemini Live only.** Requires a free Google AI Studio key. No local models. |
+| `local+cloud` | Full build: Gemini Live **+** Whisper STT + Ollama LLM + Kokoro TTS + Silero VAD. |
 
-If you just cloned the repo, do this first:
+Default for new users is `main`. Point anyone who wants offline/local to `local+cloud`.
 
-1. **Copy `.env.example` → `.env`** and set `GEMINI_API_KEY` to your free key from
-   [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey).
-   That is the only credential the app needs for default (Gemini Live) mode.
-2. **Install dependencies:** `uv sync --extra dev`
-3. **Run:** `uv run fifi run` (or double-click `launch_fifi.bat`).
-4. **Local-only mode** (no API key needed): install Ollama, `ollama pull gemma4:e2b`,
-   then `uv run fifi run --local`.
+## New contributor setup (3 steps)
 
-For full setup details see [README.md](../../../../README.md).
+1. Copy `.env.example` → `.env` and set `GEMINI_API_KEY=<your key>`.
+   Get a free key at https://aistudio.google.com/app/apikey
+2. `uv sync --extra dev`
+3. `uv run fifi run`
 
-## Agent Session Onboarding
+That's it. No model downloads. No GPU needed.
+
+## Agent session onboarding
 
 Read these reference docs before designing or editing:
 
-- [Requirements](./references/REQUIREMENTS.md) — User vision, `"Hey Fifi"` wake behavior, Milestones 1-7, hardware constraints.
-- [Decisions & Benchmarks](./references/DECISIONS.md) — Empirical GPU/RAM/STT/TTS findings and pitfalls already solved.
-- [Status & Roadmap](./references/STATUS_AND_ROADMAP.md) — Completed files, cached models, and specs for Milestones 3-7.
+- [Requirements](./references/REQUIREMENTS.md)
+- [Decisions & Benchmarks](./references/DECISIONS.md)
+- [Status & Roadmap](./references/STATUS_AND_ROADMAP.md)
 
-Check Fifi's queued self-improvement diagnostics if resuming to fix bugs:
+Check the self-improvement queue when resuming to fix bugs:
 `.\.venv\Scripts\python.exe -m fifi feedback`
-(stored at `%LOCALAPPDATA%\fifi\improvement_queue.jsonl`; resolve finished items with `--resolve <id>`)
 
-Run the verification helper before and after every change:
+Run verification before and after every change:
 `.\.venv\Scripts\python.exe .agents\skills\fifi-dev\scripts\verify.py`
 
-## Hard Operational Rules
+## What is NOT in main (local+cloud branch only)
 
-- **Storage:** All models, caches, and downloaded assets go under `%LOCALAPPDATA%\fifi\`
-  on `C:\`. Never hardcode absolute paths like `C:\Users\<name>\...`.
-- **VRAM budget (4 GB target):**
-  - Keep idle GPU at **0%** — CPU `SileroVADGate` runs before any STT/LLM work.
-  - Cap `num_ctx` at `4096` and route Ollama via native `/api/chat`
-    (Ollama `/v1` ignores `options.num_ctx`).
-  - Use the dual-tier split: fast-reflex `llm` + on-demand deep-reasoning `deep_llm`.
-    Default models are `gemma4:e2b` for both tiers (fits 100% on 4 GB VRAM).
-- **No secrets in source:** API keys and tokens are loaded at runtime from `.env` or
-  environment variables. `.env` is gitignored and never committed.
-- **Windows Desktop Testing:** Agent subshells run on an isolated Windows desktop
-  (`WinSta0\exebox-...`). Tell the user to run `launch_fifi.bat` or
-  `uv run fifi run` on their real desktop (`WinSta0\Default`).
-- **Model-Independent Harness:** Never hardcode model-specific logic into the agent
-  orchestration layer. Keep adapters behind `src/fifi/providers/base.py` and
-  personalization inside `src/fifi/core/memory.py`.
+- `providers/llm_openai.py` — Ollama / OpenAI-compatible LLM adapter
+- `providers/stt_whisper.py` — faster-whisper STT
+- `providers/tts_kokoro.py`, `tts.py` — Kokoro / Piper / SAPI TTS
+- `providers/wake_phrase.py` — SileroVAD wake-phrase gate
+- `audio/pipeline.py` — VoicePipeline (local STT/VAD loop)
+- `core/responder.py` — FifiResponder (local LLM turn handler)
+- `tools/browser.py` — legacy Playwright BrowserController
 
-## Checkpoint Maintenance Protocol (Mandatory)
+## Architecture (main — Gemini Live only)
 
-After completing any milestone, architectural decision, model/config change, or major bugfix:
+```
+audio/capture.py         MicStream + wake chime
+audio/noise.py           High-pass rumble filter
+audio/speaker.py         CAM++ speaker verification (CPU)
+  └─► live/gemini_live.py         GeminiLiveAgent WebSocket
+        providers/tts_common.py   CallbackAudioPlayer (48 kHz WASAPI)
+        tools/astra_harness.py    12 desktop/browser tools
+          tools/cua_bridge.py       CUA-driver UIA
+          tools/desktop_harness.py  Win32 / uiautomation
+          tools/mcp_bridge.py       @playwright/mcp + windows-mcp
+          tools/screen.py           Screen awareness
+          tools/apps.py             App open/close
+          tools/web_research.py     Background search
+ui/overlay.py            Apple-style always-on-top HUD (PySide6)
+vision/gestures.py       CPU 2-hand MediaPipe gestures (off by default)
+```
 
-1. Work on a dedicated feature/fix branch off `main` (`git checkout -b <branch>`),
-   keeping `main` clean as the last verified working checkpoint.
-2. Run `verify.py` and confirm `ruff`, `mypy`, and `pytest` all pass.
-3. Update [Status & Roadmap](./references/STATUS_AND_ROADMAP.md) (check off completed
-   items; update module inventory and `C:\` free space if models changed).
-4. Record any new architectural decision or empirical benchmark in
-   [Decisions & Benchmarks](./references/DECISIONS.md).
-5. Update [Requirements](./references/REQUIREMENTS.md) if the user added or changed
-   scope, then merge the verified branch cleanly back into `main`.
+## Hard rules
+
+- All models and caches go under `%LOCALAPPDATA%\fifi\`. Never hardcode user paths.
+- No secrets in source. `GEMINI_API_KEY` lives in `.env` only.
+- Gemini Live uses 0% GPU. Keep it that way.
+- Never run or display the overlay from an agent subshell (`WinSta0\exebox-*`).
+  Tell the user to run `launch_fifi.bat` on their own desktop (`WinSta0\Default`).
+
+## Checkpoint protocol
+
+1. Branch off `main`: `git checkout -b <name>`
+2. `verify.py` — ruff + mypy + pytest must all pass
+3. Update `STATUS_AND_ROADMAP.md` and `DECISIONS.md`
+4. Merge back into `main` only when green

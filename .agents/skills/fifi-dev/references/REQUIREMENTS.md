@@ -15,11 +15,11 @@ Build **Fifi**, a local-first, model-independent, hands-free desktop voice assis
 - **Live feedback:** Visual animations when listening/thinking/speaking + gentle wake chime + showing transcribed speech and Fifi's replies.
 
 ## Hardware & Thermal Guardrails
-- **Storage:** Use **`C:\` ONLY** (`D:\` is a portable hard disk with latency).
-- **Hardware Specs (Verified):**
-  - RAM: `31.73 GB` total (`~16.8 GB` typically available)
-  - GPU: `NVIDIA Quadro T2000 with Max-Q Design` (`4096 MiB` / `4 GB` VRAM)
-  - CPU: Intel 10th-Gen (`12` logical cores)
+- **Storage:** Keep all models and caches under `%LOCALAPPDATA%\fifi\` on `C:\`. Never hardcode absolute user paths.
+- **Target Hardware Profile (designed and benchmarked on):**
+  - RAM: 32 GB
+  - GPU: 4 GB VRAM (NVIDIA Quadro T2000 Max-Q) — all benchmarks and VRAM budgets in DECISIONS.md use this as the reference ceiling.
+  - CPU: Intel 10th-Gen (12 logical cores)
 - **Thermal/Crash Protection:**
   - Do not overload VRAM or burn laptop thermals.
   - Keep idle GPU usage at **0%** (CPU VAD/wake gate triggers STT/LLM only on spoken bursts).

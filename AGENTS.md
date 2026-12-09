@@ -9,6 +9,7 @@ This repository builds **Fifi**, a local-first, model-independent hands-free des
 - **Git Branch & Main Checkpoint Rule:** Keep `main` exclusively on clean, verified working checkpoints (`verify.py` green). Start any future feature, refactor, or bugfix on a new branch off `main` (`git checkout -b <branch>`), verify everything cleanly, and merge back into `main`.
 
 ## Non-Negotiable Constraints
-- Use **`C:\` ONLY** for models and caches (`D:\` is a portable HDD).
-- Respect the **4 GB VRAM** Quadro T2000 Max-Q budget (`num_ctx <= 4096`, CPU VAD gating, dual-tier `qwen2.5:3b` + `qwen3.5:4b`).
+- Keep all models and caches under **`%LOCALAPPDATA%\fifi\`** (`C:\` by default on Windows). Never hardcode absolute user paths.
+- Respect the **4 GB VRAM** budget: `num_ctx <= 4096`, CPU VAD gating before STT/LLM, dual-tier fast-reflex + deep-reasoning model split.
+- Never hardcode API keys, tokens, or personal credentials anywhere in source. All secrets are loaded at runtime from `.env` or environment variables.
 - Verify every change with `.\.venv\Scripts\python.exe .agents\skills\fifi-dev\scripts\verify.py` (`ruff`, `mypy --strict`, offscreen `pytest`).

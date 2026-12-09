@@ -1,12 +1,12 @@
 ﻿# Fifi
 
-**Hands-free voice agent for Windows â€” say "Hey Fifi" and control your desktop by voice.**
+**Hands-free voice agent for Windows — say "Hey Fifi" and control your desktop by voice.**
 
 Fifi connects to Gemini Live and lets you open apps, browse the web, compose emails,
-control media, take notes, and automate your desktop â€” without touching your keyboard.
+control media, take notes, and automate your desktop — without touching your keyboard.
 
 > **This is the Gemini Live (cloud) edition.**
-> It needs only a free Google AI Studio API key â€” no local models, no GPU required.
+> It needs only a free Google AI Studio API key — no local models, no GPU required.
 >
 > Want fully offline mode with Whisper + Ollama? Switch to the
 > [`local-and-cloud`](../../tree/local-and-cloud) branch and run `fifi run --local`.
@@ -32,7 +32,7 @@ copy .env.example .env
 uv run fifi run
 ```
 
-Say **"Hey Fifi"** â€” the HUD appears and Gemini Live connects.
+Say **"Hey Fifi"** — the HUD appears and Gemini Live connects.
 
 ---
 
@@ -65,7 +65,7 @@ uv run fifi feedback       # View self-improvement queue
 
 ## Configuration
 
-Copy `config.example.yaml` â†’ `config.yaml` to change any setting.
+Copy `config.example.yaml` → `config.yaml` to change any setting.
 `config.yaml` is gitignored so it never gets committed.
 
 Key settings:
@@ -80,10 +80,10 @@ Key settings:
 
 ---
 
-## Skills â€” teaching Fifi your workflow
+## Skills — teaching Fifi your workflow
 
 Edit `src/fifi/skills/user_context.md` to describe your environment. Fifi injects
-these into every session at startup â€” no retraining needed.
+these into every session at startup — no retraining needed.
 
 You can also teach Fifi at runtime:
 
@@ -98,17 +98,17 @@ User-taught skills are saved to `%LOCALAPPDATA%\fifi\skills\` and persist across
 
 ```
 Microphone (16 kHz)
-  â””â”€â–º Speaker verification     CPU CAM++, 0% GPU
-        â””â”€â–º Gemini Live         WebSocket BidiGenerateContent
-              â”œâ”€â–º Audio out     48 kHz WASAPI callback player
-              â”œâ”€â–º Viewport in   JPEG screenshots ~1 fps
-              â””â”€â–º Tool harness  12 desktop + browser tools
-                    â”œâ”€ Desktop  open/close apps, click, type, hotkeys
-                    â”œâ”€ Browser  @playwright/mcp â€” tabs, YouTube, Gmail
-                    â”œâ”€ Windows  windows-mcp â€” UIA snapshots, window control
-                    â””â”€ Web      silent background search
-  â””â”€â–º PySide6 HUD overlay      always-on-top, non-focus-stealing
-  â””â”€â–º MediaPipe gestures        optional, CPU, 0% GPU
+  └─► Speaker verification     CPU CAM++, 0% GPU
+        └─► Gemini Live         WebSocket BidiGenerateContent
+              ├─► Audio out     48 kHz WASAPI callback player
+              ├─► Viewport in   JPEG screenshots ~1 fps
+              └─► Tool harness  12 desktop + browser tools
+                    ├─ Desktop  open/close apps, click, type, hotkeys
+                    ├─ Browser  @playwright/mcp — tabs, YouTube, Gmail
+                    ├─ Windows  windows-mcp — UIA snapshots, window control
+                    └─ Web      silent background search
+  └─► PySide6 HUD overlay      always-on-top, non-focus-stealing
+  └─► MediaPipe gestures        optional, CPU, 0% GPU
 ```
 
 For architecture decisions and the milestone roadmap, see
@@ -144,4 +144,4 @@ uv run pytest -m "not integration"
 
 ## License
 
-MIT â€” see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

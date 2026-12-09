@@ -18,7 +18,7 @@ Default for new users is `main`. Point anyone who wants offline/local to `local-
 
 ## New contributor setup (3 steps)
 
-1. Copy `.env.example` â†’ `.env` and set `GEMINI_API_KEY=<your key>`.
+1. Copy `.env.example` → `.env` and set `GEMINI_API_KEY=<your key>`.
    Get a free key at https://aistudio.google.com/app/apikey
 2. `uv sync --extra dev`
 3. `uv run fifi run`
@@ -41,21 +41,21 @@ Run verification before and after every change:
 
 ## What is NOT in main (local-and-cloud branch only)
 
-- `providers/llm_openai.py` â€” Ollama / OpenAI-compatible LLM adapter
-- `providers/stt_whisper.py` â€” faster-whisper STT
-- `providers/tts_kokoro.py`, `tts.py` â€” Kokoro / Piper / SAPI TTS
-- `providers/wake_phrase.py` â€” SileroVAD wake-phrase gate
-- `audio/pipeline.py` â€” VoicePipeline (local STT/VAD loop)
-- `core/responder.py` â€” FifiResponder (local LLM turn handler)
-- `tools/browser.py` â€” legacy Playwright BrowserController
+- `providers/llm_openai.py` — Ollama / OpenAI-compatible LLM adapter
+- `providers/stt_whisper.py` — faster-whisper STT
+- `providers/tts_kokoro.py`, `tts.py` — Kokoro / Piper / SAPI TTS
+- `providers/wake_phrase.py` — SileroVAD wake-phrase gate
+- `audio/pipeline.py` — VoicePipeline (local STT/VAD loop)
+- `core/responder.py` — FifiResponder (local LLM turn handler)
+- `tools/browser.py` — legacy Playwright BrowserController
 
-## Architecture (main â€” Gemini Live only)
+## Architecture (main — Gemini Live only)
 
 ```
 audio/capture.py         MicStream + wake chime
 audio/noise.py           High-pass rumble filter
 audio/speaker.py         CAM++ speaker verification (CPU)
-  â””â”€â–º live/gemini_live.py         GeminiLiveAgent WebSocket
+  └─► live/gemini_live.py         GeminiLiveAgent WebSocket
         providers/tts_common.py   CallbackAudioPlayer (48 kHz WASAPI)
         tools/astra_harness.py    12 desktop/browser tools
           tools/cua_bridge.py       CUA-driver UIA
@@ -79,6 +79,6 @@ vision/gestures.py       CPU 2-hand MediaPipe gestures (off by default)
 ## Checkpoint protocol
 
 1. Branch off `main`: `git checkout -b <name>`
-2. `verify.py` â€” ruff + mypy + pytest must all pass
+2. `verify.py` — ruff + mypy + pytest must all pass
 3. Update `STATUS_AND_ROADMAP.md` and `DECISIONS.md`
 4. Merge back into `main` only when green

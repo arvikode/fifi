@@ -1,6 +1,6 @@
 # Fifi Configuration Example
 # Copy to config.yaml to customise. config.yaml is gitignored and never committed.
-# The only required setting is GEMINI_API_KEY in your .env file — everything here is optional.
+# The only required setting is VOICE_API_KEY or COMPUTER_USE_API_KEY in your .env file — everything here is optional.
 
 live:
   model: gemini-4-live          # Primary model; auto-falls back if unavailable
@@ -37,5 +37,18 @@ mcp:
 
 safety:
   allow_delete: false           # Keep file deletion locked by default
+
+# Computer Use Provider (for spatial/unlabeled UI tasks like drawing)
+computer_use:
+  enabled: true
+  provider: gemini              # gemini | claude
+  model: gemini-4-hydrogen      # gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash (or claude-3-5-sonnet-20241022)
+  # api_key: ""                 # Optional: Override with specific key (defaults to COMPUTER_USE_API_KEY from .env)
+  environment: desktop          # browser, desktop, or mobile
+  safety_policy: default        # default, restricted, or permissive
+  fallback_enabled: true        # Fallback to Computer Use if CUA/Playwright fails
+  confidence_threshold: 0.75    # 0.0-1.0, higher = use Computer Use less often
+  max_turns: 50                 # Maximum turns for multi-turn conversations
+  timeout_seconds: 30.0         # HTTP timeout for API calls
 
 debug: false                    # true = save .wav clips + screenshots per turn

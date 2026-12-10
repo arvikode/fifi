@@ -1,15 +1,26 @@
 ﻿# Fifi
 
-**Hands-free voice agent for Windows — say "Hey Fifi" and control your desktop by voice.**
+**Hands-free voice agent for Windows — control your desktop by voice with AI-powered Computer Use.**
 
-Fifi connects to Gemini Live and lets you open apps, browse the web, compose emails,
-control media, take notes, and automate your desktop — without touching your keyboard.
+Fifi uses voice recognition and vision-based automation to let you open apps, browse the web, 
+compose emails, control media, take notes, draw, and automate your desktop — without touching your keyboard.
 
-> **This is the Gemini Live (cloud) edition.**
-> It needs only a free Google AI Studio API key — no local models, no GPU required.
+> **This is the main (cloud-based) edition.**
+> Uses Gemini Live for voice and supports multiple Computer Use providers (Gemini, Claude).
+> No local models, no GPU required.
 >
-> Want fully offline mode with Whisper + Ollama? Switch to the
-> [`local-and-cloud`](../../tree/local-and-cloud) branch and run `fifi run --local`.
+> Want fully offline mode with local models? Switch to the
+> [`local-and-cloud`](../../tree/local-and-cloud) branch.
+
+---
+
+## Features
+
+- 🎤 **Voice Control** - Gemini Live real-time transcription
+- 🖱️ **3-Tier Automation** - CLI, Desktop (CUA), Browser (Playwright)
+- 🎨 **Computer Use** - Vision-based drawing and spatial tasks (Gemini or Claude)
+- 🔄 **Smart Routing** - 90% free actions, 10% AI-powered
+- 🔒 **Privacy-First** - No telemetry, local processing where possible
 
 ---
 
@@ -23,11 +34,13 @@ cd fifi
 # 2. Install
 uv sync --extra dev
 
-# 3. Add your API key
+# 3. Add your API keys
 copy .env.example .env
-# Open .env and set GEMINI_API_KEY=<your key>
-# Free key at https://aistudio.google.com/app/apikey
-
+# Edit .env and set:
+#   VOICE_API_KEY=your_key
+#   COMPUTER_USE_API_KEY=your_key
+# Get Gemini keys free at https://aistudio.google.com/app/apikey
+# Or get Claude keys at https://console.anthropic.com/
 # 4. Run
 uv run fifi run
 ```

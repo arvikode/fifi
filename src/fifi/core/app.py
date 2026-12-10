@@ -1,4 +1,4 @@
-"""Desktop orchestrator — Gemini Live mode."""
+"""Desktop orchestrator — Voice agent with 3-tier automation."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ _MODES: tuple[Literal["wake_word", "continuous", "push_to_talk"], ...] = (
 
 
 class FifiDesktopApp:
-    """Runs the Fifi HUD and Gemini Live agent."""
+    """Runs the Fifi HUD and voice agent with 3-tier automation."""
 
     def __init__(self, config: FifiConfig, *, debug: bool | None = None) -> None:
         self._config = config
@@ -108,6 +108,38 @@ class FifiDesktopApp:
             vision_model=config.live.vision_model,
             cua_bridge=self._cua_bridge,
         )
+
+        # Initialize Computer Use provider (Phase 1 + 2)
+        self._computer_use: GeminiComputerUseProvider | None = None
+        if config.computer_use.enabled and config.live.api_key:
+            try:
+                from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
+
+                self._computer_use = GeminiComputerUseProvider(
+                    api_key=config.live.api_key,
+                    model=config.computer_use.model,
+                    environment=config.computer_use.environment,
+                    safety_policy=config.computer_use.safety_policy,
+                    log=self._log,
+                    timeout_seconds=config.computer_use.timeout_seconds,
+                )
+                self._log.log(f"[FIFI COMPUTER USE] Initialized {config.computer_use.model}")
+            except Exception as e:
+                self._log.log(f"[FIFI COMPUTER USE] Init failed: {e}")
+                self._computer_use = None
+
+        # Initialize Tier Orchestrator (Phase 1 + 2 + 3)
+        from fifi.core.tier_orchestrator import TierOrchestrator
+
+        self._orchestrator = TierOrchestrator(
+            screen_engine=self._astra_harness._screen,
+            cua_bridge=self._cua_bridge,
+            mcp_bridge=self._mcp_bridge,
+            astra_harness=self._astra_harness,
+            computer_use=self._computer_use,
+            log=self._log,
+        )
+
         self._live_agent = GeminiLiveAgent(
             live_config=config.live,
             audio_config=config.audio,
@@ -232,7 +264,7 @@ class FifiDesktopApp:
 
         tray.quit_requested.connect(_on_quit)
 
-        self._log.log(f"[FIFI] Starting Gemini Live ({self._config.live.model})...")
+        self._log.log(f"[FIFI] Starting voice provider ({self._config.live.model})...")
         voice_error: list[Exception] = []
 
         def _warmup_mic() -> None:
@@ -317,10 +349,10 @@ class FifiDesktopApp:
                         self._astra_harness.register_own_hwnd(own_hwnd)
                     self._log.log(f"[FIFI] Ready. Log: {self._log.path}")
                 else:
-                    self._log.log("[FIFI] Headless Gemini Live mode ready.")
+                    self._log.log("[FIFI] Headless voice mode ready.")
                 overlay.state_signal.emit(
                     AgentState.IDLE,
-                    f"Gemini Live ({self._config.live.model}) — speak anytime",
+                    f"Voice provider ({self._config.live.model}) — speak anytime",
                 )
 
         try:

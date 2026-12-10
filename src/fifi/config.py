@@ -12,7 +12,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class GeminiLiveConfig(BaseModel):
-    """Settings for Gemini Live real-time voice and screen-vision."""
+    """Settings for voice provider (Gemini Live by default)."""
 
     enabled: bool = True
     api_key: str = ""
@@ -130,6 +130,21 @@ class MCPConfig(BaseModel):
     call_timeout_seconds: float = Field(default=30.0, gt=1.0)
 
 
+class ComputerUseConfig(BaseModel):
+    """Gemini Computer Use settings for spatial/unlabeled UI tasks."""
+
+    enabled: bool = True
+    provider: str = "gemini"
+    model: str = "gemini-4-hydrogen"
+    api_key: str = ""  # Optional separate key; falls back to GEMINI_API_KEY
+    environment: str = "desktop"
+    safety_policy: str = "default"
+    fallback_enabled: bool = True
+    confidence_threshold: float = 0.75
+    max_turns: int = 50
+    timeout_seconds: float = 30.0
+
+
 class FifiConfig(BaseSettings):
     """Top-level Fifi configuration loaded from config.yaml and .env."""
 
@@ -147,6 +162,7 @@ class FifiConfig(BaseSettings):
     gestures: GestureConfig = Field(default_factory=GestureConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
+    computer_use: ComputerUseConfig = Field(default_factory=ComputerUseConfig)
     debug: bool = False
     memory_path: Path | None = None
 
@@ -160,16 +176,89 @@ class FifiConfig(BaseSettings):
             if isinstance(raw, dict):
                 yaml_data = raw
         cfg = cls(**yaml_data)
+        
+        # Load API key for voice provider
         if not cfg.live.api_key:
-            env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            # Try generic VOICE_API_KEY first
+            env_key = os.environ.get("VOICE_API_KEY", "").strip()
             if not env_key:
                 env_file = Path(".env")
                 if env_file.is_file():
                     for ln in env_file.read_text(encoding="utf-8").splitlines():
                         s = ln.strip()
-                        if s.startswith("GEMINI_API_KEY="):
+                        if s.startswith("VOICE_API_KEY="):
                             env_key = s.split("=", 1)[1].strip().strip("\"'")
                             break
+            
+            # Fall back to GEMINI_API_KEY (backward compatibility + provider-specific)
+            if not env_key:
+                env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+                if not env_key:
+                    env_file = Path(".env")
+                    if env_file.is_file():
+                        for ln in env_file.read_text(encoding="utf-8").splitlines():
+                            s = ln.strip()
+                            if s.startswith("GEMINI_API_KEY="):
+                                env_key = s.split("=", 1)[1].strip().strip("\"'")
+                                break
+            
             if env_key:
                 cfg.live.api_key = env_key
+        
+        # Load COMPUTER_USE_API_KEY (or provider-specific key, or fall back to GEMINI_API_KEY)
+        if not cfg.computer_use.api_key:
+            cu_key = ""
+            
+            # Check provider-specific key first (for backward compatibility and explicit usage)
+            if cfg.computer_use.provider == "claude":
+                # Try ANTHROPIC_API_KEY for Claude
+                cu_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+                if not cu_key:
+                    env_file = Path(".env")
+                    if env_file.is_file():
+                        for ln in env_file.read_text(encoding="utf-8").splitlines():
+                            s = ln.strip()
+                            if s.startswith("ANTHROPIC_API_KEY="):
+                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
+                                break
+            
+            # Try generic COMPUTER_USE_API_KEY
+            if not cu_key:
+                cu_key = os.environ.get("COMPUTER_USE_API_KEY", "").strip()
+                if not cu_key:
+                    env_file = Path(".env")
+                    if env_file.is_file():
+                        for ln in env_file.read_text(encoding="utf-8").splitlines():
+                            s = ln.strip()
+                            if s.startswith("COMPUTER_USE_API_KEY="):
+                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
+                                break
+            
+            # Try legacy GEMINI_COMPUTER_USE_API_KEY (backward compatibility)
+            if not cu_key:
+                cu_key = os.environ.get("GEMINI_COMPUTER_USE_API_KEY", "").strip()
+                if not cu_key:
+                    env_file = Path(".env")
+                    if env_file.is_file():
+                        for ln in env_file.read_text(encoding="utf-8").splitlines():
+                            s = ln.strip()
+                            if s.startswith("GEMINI_COMPUTER_USE_API_KEY="):
+                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
+                                break
+            
+            # Fall back to shared GEMINI_API_KEY if no dedicated key
+            if not cu_key:
+                cu_key = cfg.live.api_key or os.environ.get("GEMINI_API_KEY", "").strip()
+                if not cu_key:
+                    env_file = Path(".env")
+                    if env_file.is_file():
+                        for ln in env_file.read_text(encoding="utf-8").splitlines():
+                            s = ln.strip()
+                            if s.startswith("GEMINI_API_KEY="):
+                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
+                                break
+            
+            if cu_key:
+                cfg.computer_use.api_key = cu_key
+        
         return cfg

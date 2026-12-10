@@ -1,4 +1,4 @@
-"""Provider protocols and Gemini Live audio playback utilities."""
+"""Provider protocols for voice and computer use."""
 
 from fifi.providers.base import (
     ChatMessage,

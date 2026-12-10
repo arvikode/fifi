@@ -79,11 +79,12 @@ def _cmd_doctor(config: FifiConfig) -> int:
 
     key = config.live.api_key
     if key:
-        print(f"GEMINI_API_KEY: set ({len(key)} chars) ✓")
+        print(f"VOICE_API_KEY: set ({len(key)} chars) ✓")
     else:
-        print("GEMINI_API_KEY: NOT SET ✗")
-        print("  → Copy .env.example to .env and add your key.")
-        print("  → Free key at https://aistudio.google.com/app/apikey")
+        print("VOICE_API_KEY: NOT SET ✗")
+        print("  → Copy .env.example to .env and add your VOICE_API_KEY.")
+        print("  → Gemini: https://aistudio.google.com/app/apikey")
+        print("  → Claude: https://console.anthropic.com/settings/keys")
 
     print(f"Model: {config.live.model}")
     print(f"Wake mode: {config.audio.activation_mode}")

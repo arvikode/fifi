@@ -19,9 +19,11 @@ from numpy.typing import NDArray
 from fifi.audio.capture import MicStream, compute_rms, play_wake_chime
 from fifi.audio.noise import FirstOrderHighPass
 from fifi.audio.speaker import WindowsAudioMeter
+from fifi.audio.voice_gate import VoiceOwnerGate
 from fifi.config import AudioConfig, GeminiLiveConfig
 
 if TYPE_CHECKING:
+    from fifi.audio.speaker import SpeakerVerifier
     from fifi.core.memory import UserMemoryStore
     from fifi.core.recorder import SessionRecorder
     from fifi.core.session_log import SessionLogger
@@ -111,6 +113,34 @@ def _should_suppress_reply(
         and prompt_key == last_prompt_key
         and actions_since_reply == 0
     )
+
+
+_SUCCESS_CLAIM_RE = re.compile(
+    r"\b(done|closed|opened|filled|saved|sent|switched|typed|completed|"
+    r"success(?:ful(?:ly)?)?|placed|drew|created|set)\b",
+    re.IGNORECASE,
+)
+_FAILURE_ACK_RE = re.compile(
+    r"\b(couldn'?t|could not|can'?t|cannot|failed|unable|didn'?t|did not|"
+    r"still open|not able|apolog|sorry|no luck|wrong)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_failure(text: str) -> bool:
+    """True when a tool outcome reports a failed or unverified action."""
+    low = (text or "").lower()
+    return any(marker in low for marker in _FAILURE_MARKERS)
+
+
+def _claims_success(text: str) -> bool:
+    """True when a spoken reply asserts that something was accomplished."""
+    return bool(_SUCCESS_CLAIM_RE.search(text or ""))
+
+
+def _acknowledges_failure(text: str) -> bool:
+    """True when a spoken reply already admits something went wrong."""
+    return bool(_FAILURE_ACK_RE.search(text or ""))
 
 
 def _verification_directive(outcome_text: str) -> str:
@@ -205,8 +235,9 @@ def build_fifi_system_prompt(
         "2. OBSERVE FIRST BEFORE ACTING: You already see the latest desktop screenshot in "
         "[0..1000] coordinates. Before opening new URLs/apps or guessing locations, check what is "
         "currently open (`inspect_screen(query=...)`, `browser_action(action='list_tabs')`, or "
-        "`window_control(action='list_open')`). On 'scroll down'/'scroll up', call "
-        "`scroll_screen` ONCE and stop.\n"
+        "`window_control(action='list_open')`). If the user questions what is open or closed, "
+        "re-check with those tools before answering; never guess. On 'scroll down'/'scroll up', "
+        "call `scroll_screen` ONCE and stop.\n"
         "3. APPS, CHROME TABS & YOUTUBE DIRECTLY: Always use "
         "`window_control(action='open'|'switch', app_name=...)` for desktop apps — NEVER click "
         "Windows Search/taskbar via `type_text`. "
@@ -249,6 +280,7 @@ class GeminiLiveAgent:
         skills: SkillKnowledgeStore | None = None,
         mic: MicStream | None = None,
         audio_meter: WindowsAudioMeter | None = None,
+        speaker_verifier: SpeakerVerifier | None = None,
         tools: Sequence[ToolDefinition] | None = None,
         playback_factory: Callable[[int, threading.Event], CallbackAudioPlayer] | None = None,
     ) -> None:
@@ -262,6 +294,18 @@ class GeminiLiveAgent:
         self._skills = skills
         self._mic = mic
         self._audio_meter = audio_meter
+        self._owner_gate: VoiceOwnerGate | None = (
+            VoiceOwnerGate(
+                speaker_verifier,
+                sample_rate=audio_config.sample_rate,
+                speech_rms_threshold=audio_config.speech_rms_threshold,
+                min_similarity=audio_config.speaker_verify_threshold,
+                enabled=self._owner_gate_enabled,
+                log=self._log.log,
+            )
+            if speaker_verifier is not None
+            else None
+        )
         self._tools = list(tools) if tools is not None else fifi_tool_definitions()
         self._playback_factory = playback_factory or (
             lambda sr, stop_evt: CallbackAudioPlayer(
@@ -298,6 +342,21 @@ class GeminiLiveAgent:
         self._awaiting_tool_reply = False
         self._tool_running = False
         self._resumption_handle: str | None = None
+        self._turn_failure_text = ""
+
+    def _owner_gate_enabled(self) -> bool:
+        """Whether the voice-owner gate should run for this chunk."""
+        cfg = self._audio_cfg
+        if not cfg.speaker_verify_enabled or cfg.speaker_verify_mode == "off":
+            return False
+        if cfg.speaker_verify_mode == "always":
+            return True
+        if self._audio_meter is None:
+            return False
+        try:
+            return float(self._audio_meter.peak_level()) >= 0.015
+        except Exception:
+            return False
 
     @property
     def muted(self) -> bool:
@@ -525,6 +584,11 @@ class GeminiLiveAgent:
                         if chunk is None or chunk.size == 0 or self._muted:
                             continue
 
+                        if self._owner_gate is not None:
+                            chunk = await asyncio.to_thread(self._owner_gate.filter, chunk)
+                            if chunk.size == 0:
+                                continue
+
                         now = time.monotonic()
                         rms = compute_rms(chunk)
                         is_speaking_now = self._is_speaking_output()
@@ -703,6 +767,7 @@ class GeminiLiveAgent:
         self._last_prompt = full_user
         self._last_reply_prompt_key = ""
         self._actions_since_reply = 0
+        self._turn_failure_text = ""
         self._last_turn_seq += 1
         self._harness.set_turn_context(self._last_turn_seq, full_user)
         self._push_to_talk_active.clear()
@@ -797,6 +862,7 @@ class GeminiLiveAgent:
             self._flush_user_transcript()
             reply = "".join(self._model_tx_parts).strip()
             self._model_tx_parts.clear()
+            reply = self._honest_reply(reply)
             now = time.monotonic()
             suppress = bool(reply) and _should_suppress_reply(
                 self._recent_replies,
@@ -845,6 +911,21 @@ class GeminiLiveAgent:
                 self._bus.publish(
                     StateChangedEvent(AgentState.IDLE, "Fifi live — speak anytime")
                 )
+            self._turn_failure_text = ""
+
+    def _honest_reply(self, reply: str) -> str:
+        """Replace a success claim with the real failure when the last tool failed."""
+        failure = self._turn_failure_text
+        if (
+            not reply
+            or not failure
+            or not _claims_success(reply)
+            or _acknowledges_failure(reply)
+        ):
+            return reply
+        short = failure.splitlines()[0][:140]
+        self._log.log(f"[FIFI REPLY CORRECTED | {self._active_model}] {reply}")
+        return f"I couldn't complete that last step: {short}"
 
     def _enqueue_audio_output(self, pcm_24k_bytes: bytes) -> None:
         if not pcm_24k_bytes:
@@ -929,13 +1010,18 @@ class GeminiLiveAgent:
                 self._bus.publish(
                     ActionEvent(kind=cname, detail=str(cargs), outcome=short_out)
                 )
+                response_payload: dict[str, Any] = {
+                    "result": outcome.text + _verification_directive(outcome.text)
+                }
+                if _looks_like_failure(outcome.text):
+                    response_payload["error"] = "ACTION FAILED"
+                    if not self._turn_failure_text:
+                        self._turn_failure_text = outcome.text
                 responses.append(
                     {
                         "id": cid,
                         "name": cname,
-                        "response": {
-                            "result": outcome.text + _verification_directive(outcome.text)
-                        },
+                        "response": response_payload,
                     }
                 )
 

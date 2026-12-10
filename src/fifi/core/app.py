@@ -17,7 +17,8 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from fifi.audio.capture import MicStream, list_input_devices, play_wake_chime
-from fifi.audio.speaker import WindowsAudioMeter
+from fifi.audio.speaker import SpeakerVerifier, WindowsAudioMeter
+from fifi.audio.voice_gate import enroll_from_recordings
 from fifi.config import FifiConfig
 from fifi.core.episodic_memory import EpisodicMemoryStore
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
@@ -99,6 +100,7 @@ class FifiDesktopApp:
             self._vault.unlock()
 
         self._audio_meter = WindowsAudioMeter()
+        self._speaker_verifier = SpeakerVerifier()
         self._mic = MicStream(
             sample_rate=config.audio.sample_rate,
             chunk_samples=config.audio.chunk_samples,
@@ -174,6 +176,7 @@ class FifiDesktopApp:
             skills=self._skills,
             mic=self._mic,
             audio_meter=self._audio_meter,
+            speaker_verifier=self._speaker_verifier,
         )
 
         self._gesture_mon_lock = threading.Lock()
@@ -318,10 +321,36 @@ class FifiDesktopApp:
                     self._gesture_pipeline.ensure_loaded()
                     self._log.log("[FIFI] Hand gestures ready.")
 
+        def _warmup_voice_owner() -> None:
+            if not self._config.audio.speaker_verify_enabled:
+                return
+            with contextlib.suppress(Exception):
+                self._speaker_verifier.ensure_loaded()
+                if self._speaker_verifier.is_enrolled:
+                    self._log.log(
+                        "[FIFI] Voice lock ready "
+                        f"({self._speaker_verifier.sample_count} samples)."
+                    )
+                    return
+                count = enroll_from_recordings(
+                    self._speaker_verifier,
+                    Path("logs") / "recordings",
+                    log=self._log.log,
+                )
+                if count:
+                    self._log.log(f"[FIFI] Voice lock enrolled from {count} past clip(s).")
+                else:
+                    self._log.log(
+                        "[FIFI] Voice lock: no past clips found; enrolling from live speech."
+                    )
+
         init_threads = [
             threading.Thread(target=_warmup_mic, name="fifi-init-mic", daemon=True),
             threading.Thread(
                 target=_warmup_gestures, name="fifi-init-gestures", daemon=True
+            ),
+            threading.Thread(
+                target=_warmup_voice_owner, name="fifi-init-voice-owner", daemon=True
             ),
         ]
         for thr in init_threads:

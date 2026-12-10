@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from fifi.live.gemini_live import (
+    _acknowledges_failure,
+    _claims_success,
     _is_duplicate_reply,
+    _looks_like_failure,
     _normalize_reply,
     _should_suppress_reply,
     _verification_directive,
@@ -62,3 +65,17 @@ def test_verification_directive_only_on_failure_markers() -> None:
         directive = _verification_directive(text)
         assert "did NOT succeed" in directive
         assert "Do not claim success" in directive
+
+
+def test_failure_and_success_classifiers() -> None:
+    assert _looks_like_failure("Could not find tab matching 'Gmail'.")
+    assert _looks_like_failure("mspaint is still open")
+    assert not _looks_like_failure("Clicked Compose.")
+
+    assert _claims_success("I've closed Paint for you.")
+    assert _claims_success("The email is filled in.")
+    assert not _claims_success("What would you like to do next?")
+
+    assert _acknowledges_failure("I couldn't close Paint.")
+    assert _acknowledges_failure("Sorry, that didn't work.")
+    assert not _acknowledges_failure("Done, Paint is closed.")

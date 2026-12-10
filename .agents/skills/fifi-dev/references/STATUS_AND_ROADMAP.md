@@ -23,6 +23,8 @@ LLM/STT/TTS inference.
   self-curated `memory_or_notes` with approval gates.
 - **PII vault:** DPAPI-encrypted at rest, capability tokens resolved locally, consent for sensitive
   fields, redacted output, no-value audit log, credential-like keys refused.
+- **Voice lock:** owner-only mic gate backed by CPU speaker verification, seeded from past
+  `user_*.wav` recordings when available and otherwise enrolled from live speech.
 - **Skills and notes:** relevance-ranked Markdown playbooks and structured `NoteManager` pointers
   synced to Notepad.
 - **Screen awareness:** `ScreenAwarenessEngine` with UIA + browser ARIA context, shared by the
@@ -33,7 +35,7 @@ LLM/STT/TTS inference.
 ### Verification
 - `ruff check src tests`
 - `mypy --strict src`
-- `pytest -m "not integration"` (offscreen)
+- `pytest -m "not integration"` (offscreen, 90 tests)
 
 `verify.py` is the gate for every checkpoint; `main` only holds green checkpoints.
 

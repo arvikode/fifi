@@ -137,6 +137,35 @@ def test_fill_from_vault_never_echoes_the_value(tmp_path: Path) -> None:
     assert typed[0]["label"] == "To"
 
 
+def test_near_duplicate_retries_are_blocked() -> None:
+    harness = _harness({"title": "Paint", "process": "mspaint.exe"})
+    for x in (100, 110):
+        out = harness.execute_tool("click_screen", {"x": x, "y": 200, "label": "Canvas"})
+        assert not out.text.startswith("[STOP:")
+
+    third = harness.execute_tool("click_screen", {"x": 120, "y": 200, "label": "Canvas"})
+    assert third.text.startswith("[STOP:")
+    assert "attempted 2 times" in third.text
+
+
+def test_close_target_prefers_the_app_named_by_the_user(monkeypatch: Any) -> None:
+    harness = _harness({"title": "Save As - Paint", "process": "explorer.exe"})
+    harness.set_turn_context(1, "Just close the Paint.")
+    closed: list[str] = []
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness.close_desktop_app",
+        lambda app_name, force=False: closed.append(app_name) or f"Closed {app_name}.",
+    )
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _seconds: None)
+
+    harness.execute_tool("window_control", {"action": "close"})
+    assert closed == ["mspaint"]
+
+    harness.set_turn_context(2, "close this")
+    harness.execute_tool("window_control", {"action": "close"})
+    assert closed[-1] == "explorer"
+
+
 def test_fill_from_vault_without_vault_is_refused() -> None:
     harness = _harness({"title": "Gmail", "process": "chrome.exe"})
     outcome = harness._handle_fill_from_vault({"vault_key": "email"})

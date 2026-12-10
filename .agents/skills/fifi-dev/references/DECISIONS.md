@@ -83,3 +83,29 @@ history.
   gates stop automation. `verify.py` (`ruff`, `mypy --strict`, offscreen `pytest`) must pass before
   any checkpoint.
 - **Why:** Keeps `main` runnable, auditable, and safe to hand to a user.
+
+## 10. Loop families, failure-aware replies, and owner-only voice
+- **Decision (after `20261210_223523_389`):**
+  1. **Generalized loop guard:** beyond exact-argument idempotency, the harness keys a coarse
+     "action family" (tool + target, e.g. `window_control:switch:mspaint`, `click_screen:Recent`)
+     and blocks a third attempt while the world fingerprint is unchanged. One bad turn can no
+     longer cycle `switch Paint` / `alt+f` / `inspect_screen` indefinitely.
+  2. **Failure-aware replies:** failed outcomes carry `[VERIFY]` and `response.error` back to the
+     model; if the model still claims success without acknowledging the failure, the published
+     reply is replaced with `"I couldn't complete that last step: ..."`.
+  3. **Close target from the user's words:** an empty/`active` close resolves the app named in the
+     prompt (`"just close the Paint"` -> `mspaint`) before falling back to the foreground process,
+     so a save dialog owned by `explorer` can't retarget the close.
+  4. **Typing safety:** when focus cannot be confirmed, a click that produced no visible change
+     refuses the typing; after typing, a known focus conflict auto-undoes with `Ctrl+Z`.
+  5. **Owner-only mic (`VoiceOwnerGate`):** when speaker verification is enabled, speech is
+     buffered ~0.55 s, verified by the CPU speaker model, and only then forwarded to Gemini Live;
+     non-owner audio becomes silence, with a bounded fail-open so a bad voiceprint can't deafen
+     Fifi. `enroll_from_recordings` seeds the voiceprint from past `user_*.wav` clips (none exist in
+     the current logs, so it falls back to enrolling from live speech). `speaker_verify_mode`
+     defaults to `always`.
+  6. **State questions:** the prompt requires re-checking `inspect_screen` / `list_open` before
+     answering "is it open/closed?" instead of guessing.
+- **Why:** These are the concrete failure modes from the latest debug run; each fix is covered by
+  unit tests, and the live desktop/UIA behavior still needs a real session to confirm.
+

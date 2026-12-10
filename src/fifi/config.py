@@ -53,7 +53,7 @@ class AudioConfig(BaseModel):
     wake_chime: bool = True
     speaker_verify_enabled: bool = True
     speaker_verify_threshold: float = Field(default=0.40, ge=0.1, le=0.95)
-    speaker_verify_mode: Literal["always", "when_media_playing", "off"] = "when_media_playing"
+    speaker_verify_mode: Literal["always", "when_media_playing", "off"] = "always"
 
 
 class OverlayConfig(BaseModel):

@@ -16,7 +16,7 @@ audio:
   device_index: null            # null = default Windows microphone
   wake_chime: true
   barge_in_enabled: true        # Interrupt Fifi mid-reply by speaking
-  speaker_verify_mode: when_media_playing  # always | when_media_playing | off
+  speaker_verify_mode: always  # always | when_media_playing | off
 
 overlay:
   anchor: top_center            # top_center | bottom_center

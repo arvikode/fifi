@@ -828,6 +828,19 @@ _CHROME_TAB_ALIASES: dict[str, tuple[str, ...]] = {
     "ai studio": ("ai studio", "aistudio"),
 }
 
+_PROMPT_APP_HINTS: tuple[tuple[str, str], ...] = (
+    ("paint", "mspaint"),
+    ("mspaint", "mspaint"),
+    ("notepad", "notepad"),
+    ("calculator", "calculator"),
+    ("calc", "calculator"),
+    ("chrome", "chrome"),
+    ("browser", "chrome"),
+    ("explorer", "explorer"),
+    ("terminal", "WindowsTerminal"),
+    ("cmd", "cmd"),
+)
+
 
 def _enumerate_chrome_tabs_via_uia() -> list[tuple[int, str, Any]]:
     """Collect `(hwnd, tab_title, uia_node)` across all visible Chrome windows."""
@@ -1340,6 +1353,8 @@ class FifiHarness:
         self._turn_seq = 0
         self._last_user_prompt = ""
         self._turn_scroll_counts: dict[str, int] = {}
+        self._turn_family_counts: dict[str, int] = {}
+        self._turn_family_state: dict[str, str] = {}
         self._pending_force_close: dict[str, float] = {}
         self._last_live_jpeg: bytes | None = None
         self._last_skill_context_key = ""
@@ -1358,6 +1373,8 @@ class FifiHarness:
         if turn_seq != self._turn_seq:
             self._turn_seq = turn_seq
             self._turn_scroll_counts.clear()
+            self._turn_family_counts.clear()
+            self._turn_family_state.clear()
             self._action_ledger.reset()
         if prompt.strip():
             self._last_user_prompt = prompt.strip()
@@ -1561,10 +1578,48 @@ class FifiHarness:
                         "state has not changed. Do not repeat it; re-plan or ask the user.]"
                     )
                 )
+            family = self._action_family(name, params)
+            if family:
+                count = self._turn_family_counts.get(family, 0)
+                if count >= 2 and self._turn_family_state.get(family) == state_fp:
+                    return HarnessToolOutcome(
+                        text=(
+                            f"[STOP: {name} was already attempted {count} times with no "
+                            "screen change. Do not repeat it; re-plan or ask the user.]"
+                        )
+                    )
+                self._turn_family_counts[family] = count + 1
+                self._turn_family_state[family] = state_fp
             self._action_ledger.record(action_key, state_fp, "dispatched")
         outcome = self._execute_tool_inner(name, params)
         self._remember_episode(name, params, outcome)
         return outcome
+
+    @staticmethod
+    def _action_family(name: str, params: dict[str, Any]) -> str:
+        """Coarse intent key so near-duplicate retries are caught, not just exact ones."""
+        if name == "window_control":
+            action = params.get("action", "")
+            app = str(params.get("app_name", "")).lower()
+            return f"window_control:{action}:{app}"
+        if name == "browser_action":
+            return (
+                f"browser_action:{params.get('action', '')}:"
+                f"{str(params.get('value', '')).lower()[:40]}"
+            )
+        if name == "click_screen":
+            label = str(params.get("label") or "").strip().lower()
+            return f"click_screen:{label or (params.get('x'), params.get('y'))}"
+        if name == "type_text":
+            return (
+                f"type_text:{str(params.get('label', '')).lower()}:"
+                f"{str(params.get('text', ''))[:24]}"
+            )
+        if name in {"inspect_screen", "press_hotkey", "media_control"}:
+            return (
+                f"{name}:{params.get('keys') or params.get('action') or params.get('query') or ''}"
+            )
+        return ""
 
     def _remember_episode(
         self, name: str, params: dict[str, Any], outcome: HarnessToolOutcome
@@ -1858,6 +1913,26 @@ class FifiHarness:
                 time.sleep(0.08)
 
             focused_now = self._focus_label_fn().strip()
+            if label and not focused_now and used_xy is not None and pre is not None:
+                post_click = self._capture_fn()
+                clicked_diff = jpegs_mean_diff(
+                    pre.jpeg_bytes,
+                    post_click.jpeg_bytes if post_click else None,
+                )
+                if clicked_diff < 0.10:
+                    summary = self.describe_viewport_and_apps()
+                    return HarnessToolOutcome(
+                        text=(
+                            f"[WARN: Refused to type {text!r}: focus could not be confirmed for "
+                            f"'{label}' and the click produced no visible change. Check the "
+                            "screenshot and target the field properly.]\n"
+                            f"{summary}"
+                        ),
+                        screenshot_jpeg=post_click.jpeg_bytes if post_click else None,
+                        viewport_summary=summary,
+                        screenshot_width=post_click.width if post_click else 0,
+                        screenshot_height=post_click.height if post_click else 0,
+                    )
             if label and focused_now and _focus_conflicts_with_label(label, focused_now):
                 post_focus = self._capture_fn()
                 summary = self.describe_viewport_and_apps()
@@ -1909,6 +1984,25 @@ class FifiHarness:
                 if used_xy is not None
                 else diff
             )
+            focused_after = self._focus_label_fn().strip()
+            if (
+                ok
+                and label
+                and focused_after
+                and _focus_conflicts_with_label(label, focused_after)
+            ):
+                send_desktop_hotkey("ctrl+z")
+                time.sleep(0.08)
+                return HarnessToolOutcome(
+                    text=(
+                        f"[WARN: Typed {text!r} while focus was '{focused_after}' instead of "
+                        f"'{label}'; auto-undid with Ctrl+Z. Nothing wrong was kept.]\n{summary}"
+                    ),
+                    screenshot_jpeg=post.jpeg_bytes if post else None,
+                    viewport_summary=summary,
+                    screenshot_width=post.width if post else 0,
+                    screenshot_height=post.height if post else 0,
+                )
             warn_note = ""
             if (
                 ok
@@ -2465,6 +2559,14 @@ class FifiHarness:
         match = next((t for t in tabs if low in t[1]), None)
         return match[0] if match else None
 
+    def _app_target_from_prompt(self) -> str:
+        """Prefer the app the user named over whatever happens to be foreground."""
+        low = self._last_user_prompt.lower()
+        for word, target in _PROMPT_APP_HINTS:
+            if re.search(rf"\b{re.escape(word)}\b", low):
+                return target
+        return ""
+
     def _handle_fill_from_vault(self, params: dict[str, Any]) -> HarnessToolOutcome:
         """Resolve a vault token locally and type it without exposing the value."""
         key = str(params.get("vault_key") or "").strip()
@@ -2509,9 +2611,11 @@ class FifiHarness:
         if act == "close" and (
             not target or target.lower() in {"active", "this", "current", "window"}
         ):
-            _, _, fg_proc, _ = self._fg_fn()
-            if fg_proc:
-                target = fg_proc.removesuffix(".exe")
+            target = self._app_target_from_prompt()
+            if not target:
+                _, _, fg_proc, _ = self._fg_fn()
+                if fg_proc:
+                    target = fg_proc.removesuffix(".exe")
         if act == "list_open":
             return HarnessToolOutcome(text=self.describe_viewport_and_apps())
         if act == "open":

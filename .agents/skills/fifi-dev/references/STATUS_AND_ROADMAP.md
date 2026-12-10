@@ -5,8 +5,9 @@
 ## Current Status: Project Astra–Style Gemini Live Mode, Milestones 1–2, Universal OS/Browser Harness, & Default-Off 2-Hand Gestures Implemented
 
 ### 2026-12-10 Checkpoint (`fix-debug-run-issues`)
-- Consolidated the issues from debug runs `20261210_184930_153`, `20261210_153846_167`, and `20261210_200015_369`: unified Chrome tab discovery/switching with the user's real browser, added the unsaved-close confirmation gate, suppressed duplicate Live replies from the vision pump, warmed greetings and real rule persistence, wired one shared `ScreenAwarenessEngine` (ScreenSnapshot routing), fixed `0x0` screenshot telemetry, and removed the unused Live-mode speaker verifier. Full rationale: `DECISIONS.md` §28.
-- Verification is green: `ruff check src tests`, `mypy --strict src` (38 files), and `pytest -m "not integration"` (26 passed; legacy local-pipeline tests conditionally skipped via `tests/conftest.py`).
+- Consolidated the issues from debug runs `20261210_184930_153`, `20261210_153846_167`, `20261210_200015_369`, and `20261210_214208_132`: unified Chrome tab discovery/switching with the user's real browser, added the unsaved-close confirmation gate, suppressed duplicate Live replies from the vision pump, warmed greetings and real rule persistence, wired one shared `ScreenAwarenessEngine` (ScreenSnapshot routing), fixed `0x0` screenshot telemetry, and removed the unused Live-mode speaker verifier. Full rationale: `DECISIONS.md` §28.
+- Added the next layer after `20261210_214208_132`: `WorldStateTracker` (foreground/background windows, Chrome tabs, dialogs, fingerprint/diff), harness idempotency guard + `PlanExecutor`, failure-aware `[VERIFY]` tool responses and duplicate-reply suppression, tier-2 `EpisodicMemoryStore` (SQLite, credential-sanitized), and a DPAPI-encrypted `PiiVault` with local capability tokens, consent, redaction, and no-value audit logs. Rationale: `DECISIONS.md` §29.
+- Verification is green: `ruff check src tests`, `mypy --strict src` (42 files), and `pytest -m "not integration"` (65 passed; legacy local-pipeline tests conditionally skipped via `tests/conftest.py`).
 
 ### What Is Built & Working
 - **Repository, Continuity & CI:**

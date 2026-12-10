@@ -19,12 +19,14 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from fifi.audio.capture import MicStream, list_input_devices, play_wake_chime
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import FifiConfig
+from fifi.core.episodic_memory import EpisodicMemoryStore
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.memory import UserMemoryStore
 from fifi.core.notes import NoteManager
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
 from fifi.core.skills import SkillKnowledgeStore
+from fifi.core.vault import DpapiCipher, PiiVault
 from fifi.events import (
     ActionEvent,
     AgentState,
@@ -87,6 +89,14 @@ class FifiDesktopApp:
         self._skills = SkillKnowledgeStore(user_dir=fifi_dir / "skills")
         self._notes = NoteManager(notes_dir=fifi_dir / "notes")
         self._improvements = ImprovementStore(path=fifi_dir / "improvement_queue.jsonl")
+        self._episodic = EpisodicMemoryStore(fifi_dir / "episodes.db")
+        self._vault = PiiVault(
+            fifi_dir / "vault.json",
+            DpapiCipher(),
+            audit_path=fifi_dir / "vault.audit.jsonl",
+        )
+        with contextlib.suppress(Exception):
+            self._vault.unlock()
 
         self._audio_meter = WindowsAudioMeter()
         self._mic = MicStream(
@@ -118,6 +128,8 @@ class FifiDesktopApp:
             live_api_key=config.live.api_key,
             vision_model=config.live.vision_model,
             cua_bridge=self._cua_bridge,
+            episodic=self._episodic,
+            vault=self._vault,
         )
 
         # Initialize Computer Use provider (Phase 1 + 2)
@@ -368,6 +380,7 @@ class FifiDesktopApp:
             self._mic.stop()
             if self._mcp_bridge is not None:
                 self._mcp_bridge.close()
+            self._episodic.close()
             tray.hide()
 
     # ── wake / barge-in / error ──────────────────────────────────────────────

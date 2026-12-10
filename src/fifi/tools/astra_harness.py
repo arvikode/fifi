@@ -24,12 +24,16 @@ from PIL import Image, ImageGrab
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import SafetyConfig
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
+from fifi.core.planner import ActionLedger
 from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_astra
+from fifi.core.world_state import TabNode, WorldStateTracker
 from fifi.providers.base import ToolDefinition
 
 if TYPE_CHECKING:
+    from fifi.core.episodic_memory import EpisodicMemoryStore
     from fifi.core.memory import UserMemoryStore
     from fifi.core.notes import NoteManager
+    from fifi.core.vault import PiiVault
 from fifi.tools.apps import close_desktop_app, open_desktop_app
 from fifi.tools.cua_bridge import CuaDriverBridge
 from fifi.tools.desktop_harness import (
@@ -560,6 +564,24 @@ _AFFIRMATIVE_REPLY_RE = re.compile(
     r"^\s*(?:yes|yeah|yep|yup|sure|go ahead|do it|ok|okay|please)[.!]?\s*$",
     re.IGNORECASE,
 )
+
+_FAILURE_MARKERS = (
+    "[warn",
+    "could not",
+    "still open",
+    "failed",
+    "no open",
+    "not found",
+    "unable to",
+    "unknown tool",
+    "doesn't appear to be open",
+)
+
+
+def _looks_like_failure(text: str) -> bool:
+    """Heuristic: did a tool outcome describe a failed or unverified action?"""
+    low = (text or "").lower()
+    return any(marker in low for marker in _FAILURE_MARKERS)
 _FLASH_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
@@ -1186,6 +1208,39 @@ def astra_tool_definitions() -> list[ToolDefinition]:
                 "required": ["action"],
             },
         ),
+        ToolDefinition(
+            name="fill_from_vault",
+            description=(
+                "Fill the focused form field with a value from the user's local PII vault by "
+                "key (never reveals the value). Use only when the user asked you to fill that "
+                "field."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "vault_key": {
+                        "type": "string",
+                        "description": "Stored key such as 'support_email' or 'phone'",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Editable field label ('To', 'Subject', 'Message body')",
+                    },
+                    "press_enter": {
+                        "type": "boolean",
+                        "description": "Press Enter after filling",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": (
+                            "True only when the user explicitly confirmed using this "
+                            "sensitive value"
+                        ),
+                    },
+                },
+                "required": ["vault_key"],
+            },
+        ),
     ]
 
 
@@ -1224,6 +1279,9 @@ class AstraHarness:
         | None = None,
         focus_label_fn: Callable[[], str] | None = None,
         cua_bridge: CuaDriverBridge | None = None,
+        episodic: EpisodicMemoryStore | None = None,
+        vault: PiiVault | None = None,
+        world_state: WorldStateTracker | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
@@ -1231,6 +1289,10 @@ class AstraHarness:
         self._notes = notes
         self._skills = skills
         self._improvements = improvements
+        self._episodic = episodic
+        self._vault = vault
+        self._world = world_state or WorldStateTracker()
+        self._action_ledger = ActionLedger()
         self._audio_meter = audio_meter or WindowsAudioMeter()
         self._search_engine = search_engine
         self._capture_fn = capture_fn or (
@@ -1296,15 +1358,24 @@ class AstraHarness:
         if turn_seq != self._turn_seq:
             self._turn_seq = turn_seq
             self._turn_scroll_counts.clear()
+            self._action_ledger.reset()
         if prompt.strip():
             self._last_user_prompt = prompt.strip()
 
     def capture_screen(self) -> ViewportCapture | None:
         return self._capture_fn()
 
+    def _refresh_world_state(self) -> tuple[int, str, str, tuple[int, int, int, int]]:
+        """Cheaply reconcile foreground + open windows into the state graph."""
+        hwnd, title, proc, rect = self._fg_fn()
+        with contextlib.suppress(Exception):
+            self._world.update_foreground(hwnd, title, proc, rect)
+            self._world.update_open_windows(self._windows_fn(self._own_hwnds, 8))
+        return hwnd, title, proc, rect
+
     def describe_viewport_and_apps(self) -> str:
         """Strictly distinguish active viewport window vs open background windows."""
-        _hwnd, fg_title, fg_proc, _rect = self._fg_fn()
+        _hwnd, fg_title, fg_proc, _rect = self._refresh_world_state()
         open_wins = self._windows_fn(self._own_hwnds, 8)
         fg_desc = fg_title or fg_proc or "Desktop"
         url_hint = ""
@@ -1461,7 +1532,56 @@ class AstraHarness:
                 return flash_xy, "Flash"
         return None, ""
 
+    _GUARDED_TOOLS: frozenset[str] = frozenset(
+        {
+            "click_screen",
+            "drag_screen",
+            "type_text",
+            "press_hotkey",
+            "window_control",
+            "browser_action",
+            "media_control",
+            "fill_from_vault",
+        }
+    )
+
     def execute_tool(self, name: str, args: dict[str, Any] | None = None) -> HarnessToolOutcome:
+        """Run one tool call, blocking repeats against an unchanged world state."""
+        params = dict(args or {})
+        self._refresh_world_state()
+        action_key = f"{name}:{json.dumps(params, sort_keys=True, default=str)}"
+        state_fp = self._world.fingerprint()
+        if name in self._GUARDED_TOOLS:
+            prior = self._action_ledger.should_block(action_key, state_fp)
+            if prior is not None:
+                return HarnessToolOutcome(
+                    text=(
+                        f"[STOP: already ran {name} with these arguments and the screen "
+                        "state has not changed. Do not repeat it; re-plan or ask the user.]"
+                    )
+                )
+            self._action_ledger.record(action_key, state_fp, "dispatched")
+        outcome = self._execute_tool_inner(name, params)
+        self._remember_episode(name, params, outcome)
+        return outcome
+
+    def _remember_episode(
+        self, name: str, params: dict[str, Any], outcome: HarnessToolOutcome
+    ) -> None:
+        if self._episodic is None:
+            return
+        with contextlib.suppress(Exception):
+            self._episodic.remember(
+                self._last_user_prompt or name,
+                app=self._world.active_app(),
+                actions=f"{name} {json.dumps(params, sort_keys=True, default=str)[:120]}",
+                outcome=outcome.text[:200],
+                success=not _looks_like_failure(outcome.text),
+            )
+
+    def _execute_tool_inner(
+        self, name: str, args: dict[str, Any] | None = None
+    ) -> HarnessToolOutcome:
         """Run one structured Astra tool call and attach fresh verification state."""
         params = dict(args or {})
         if name == "inspect_screen":
@@ -1475,8 +1595,29 @@ class AstraHarness:
                 if tree:
                     cua_tree = f"\nCUA UI TREE ({fg_title or fg_proc}):\n{tree}"
             skill_hint = self._maybe_skill_hint(f"{fg_title} {query}")
+            world_ctx = self._world.compact_summary()
+            episodic_ctx = (
+                self._episodic.render_prompt_context(self._last_user_prompt)
+                if self._episodic is not None
+                else ""
+            )
+            vault_ctx = (
+                self._vault.render_prompt_context()
+                if self._vault is not None and self._vault.is_unlocked
+                else ""
+            )
+            blocks = [
+                block
+                for block in (
+                    f"WORLD STATE:\n{world_ctx}" if world_ctx else "",
+                    episodic_ctx,
+                    vault_ctx,
+                )
+                if block
+            ]
+            extra_ctx = "".join(f"\n{block}" for block in blocks)
             return HarnessToolOutcome(
-                text=f"{summary}{cua_tree}{skill_hint}",
+                text=f"{summary}{cua_tree}{skill_hint}{extra_ctx}",
                 screenshot_jpeg=cap.jpeg_bytes if cap else None,
                 viewport_summary=summary,
                 screenshot_width=cap.width if cap else 0,
@@ -1844,6 +1985,9 @@ class AstraHarness:
                 force=bool(params.get("force", False)),
             )
 
+        if name == "fill_from_vault":
+            return self._handle_fill_from_vault(params)
+
         if name == "calculator_math":
             expr = str(params.get("expression") or "").strip()
             if not expr:
@@ -2050,6 +2194,7 @@ class AstraHarness:
         if act == "list_tabs":
             tabs = _enumerate_chrome_tabs_via_uia()
             if tabs:
+                self._world.update_tabs(TabNode(hwnd, name) for hwnd, name, _node in tabs)
                 summary_tabs = "; ".join(f"[{i + 1}] {t[1][:52]}" for i, t in enumerate(tabs[:10]))
                 return HarnessToolOutcome(
                     text=f"Open Chrome tabs: {summary_tabs}\n{self.describe_viewport_and_apps()}"
@@ -2318,6 +2463,42 @@ class AstraHarness:
                 return tabs[idx][0]
         match = next((t for t in tabs if low in t[1]), None)
         return match[0] if match else None
+
+    def _handle_fill_from_vault(self, params: dict[str, Any]) -> HarnessToolOutcome:
+        """Resolve a vault token locally and type it without exposing the value."""
+        key = str(params.get("vault_key") or "").strip()
+        label = str(params.get("label") or "").strip()
+        if self._vault is None:
+            return HarnessToolOutcome(text="PII vault is not available in this session.")
+        try:
+            if not self._vault.is_unlocked:
+                self._vault.unlock()
+            value = self._vault.resolve(key, confirmed=bool(params.get("confirm", False)))
+        except Exception as exc:
+            return HarnessToolOutcome(text=f"Could not read the PII vault: {exc}")
+        if value is None:
+            return HarnessToolOutcome(
+                text=(
+                    f"Vault value {key!r} was not used (missing, locked, or not confirmed). "
+                    "Ask the user before filling sensitive fields."
+                )
+            )
+        type_args: dict[str, Any] = {
+            "text": value,
+            "press_enter": bool(params.get("press_enter", False)),
+            "clear_first": False,
+        }
+        if label:
+            type_args["label"] = label
+        outcome = self._execute_tool_inner("type_text", type_args)
+        return HarnessToolOutcome(
+            text=outcome.text.replace(value, f"vault:{key}"),
+            screenshot_jpeg=outcome.screenshot_jpeg,
+            viewport_summary=outcome.viewport_summary,
+            blocked_captcha=outcome.blocked_captcha,
+            screenshot_width=outcome.screenshot_width,
+            screenshot_height=outcome.screenshot_height,
+        )
 
     def _handle_window_control(
         self, raw_action: str, app_name: str, *, force: bool = False

@@ -1,0 +1,230 @@
+"""Bounded world-state graph for desktop and browser context.
+
+The tracker keeps a compact, thread-safe model of what is currently on screen:
+the foreground window, open background windows, Chrome tabs, and dialogs.  It is
+deliberately dependency-free so it can be fed from Win32/UIA, MCP, or tests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from fifi.tools.screen import ScreenSnapshot
+
+_MAX_SUMMARY_WINDOWS = 8
+_MAX_SUMMARY_TABS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class WindowNode:
+    """A top-level desktop window."""
+
+    hwnd: int
+    process: str
+    title: str
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    @property
+    def app(self) -> str:
+        """Lower-case executable stem, e.g. ``mspaint`` for ``mspaint.exe``."""
+        return self.process.removesuffix(".exe").lower()
+
+
+@dataclass(frozen=True, slots=True)
+class TabNode:
+    """A browser tab belonging to a Chrome window."""
+
+    window_hwnd: int
+    title: str
+    url: str = ""
+
+    @property
+    def search_text(self) -> str:
+        return f"{self.title} {self.url}".lower()
+
+
+@dataclass(slots=True)
+class WorldState:
+    """Immutable-ish snapshot of the tracked world."""
+
+    foreground: WindowNode | None = None
+    open_windows: list[str] = field(default_factory=list)
+    tabs: list[TabNode] = field(default_factory=list)
+    dialogs: list[str] = field(default_factory=list)
+    updated_at: float = 0.0
+
+
+class WorldStateTracker:
+    """Maintains and diffs the current world state in a thread-safe way."""
+
+    def __init__(
+        self,
+        *,
+        max_windows: int = 32,
+        max_tabs: int = 48,
+        max_dialogs: int = 8,
+    ) -> None:
+        self._max_windows = max_windows
+        self._max_tabs = max_tabs
+        self._max_dialogs = max_dialogs
+        self._lock = threading.Lock()
+        self._foreground: WindowNode | None = None
+        self._open_windows: list[str] = []
+        self._tabs: list[TabNode] = []
+        self._dialogs: list[str] = []
+        self._fingerprint = ""
+        self._last_summary = ""
+
+    # -- updates ---------------------------------------------------------
+    def update_foreground(
+        self,
+        hwnd: int,
+        title: str,
+        process: str,
+        rect: tuple[int, int, int, int] = (0, 0, 0, 0),
+    ) -> None:
+        """Record the focused window."""
+        node = WindowNode(int(hwnd), process or "", title or "", rect)
+        with self._lock:
+            self._foreground = node
+            self._open_windows = [
+                w for w in self._open_windows if w != (title or "")
+            ]
+
+    def update_open_windows(self, labels: Iterable[str]) -> None:
+        """Record visible background window labels (most recent first)."""
+        cleaned = [str(label).strip() for label in labels if str(label).strip()]
+        with self._lock:
+            self._open_windows = cleaned[: self._max_windows]
+
+    def update_tabs(self, tabs: Iterable[TabNode]) -> None:
+        """Replace the known browser tabs, de-duplicating by window + title."""
+        seen: set[tuple[int, str]] = set()
+        cleaned: list[TabNode] = []
+        for tab in tabs:
+            key = (tab.window_hwnd, tab.title)
+            if key in seen or not tab.title.strip():
+                continue
+            seen.add(key)
+            cleaned.append(tab)
+            if len(cleaned) >= self._max_tabs:
+                break
+        with self._lock:
+            self._tabs = cleaned
+
+    def set_dialogs(self, dialogs: Iterable[str]) -> None:
+        """Record visible modal dialog titles."""
+        cleaned = [str(d).strip() for d in dialogs if str(d).strip()]
+        with self._lock:
+            self._dialogs = cleaned[: self._max_dialogs]
+
+    def apply_snapshot(self, snapshot: ScreenSnapshot) -> None:
+        """Fold a ``ScreenSnapshot`` from ``ScreenAwarenessEngine`` into the graph."""
+        self.update_foreground(
+            snapshot.foreground_hwnd,
+            snapshot.foreground_title,
+            snapshot.foreground_process,
+            snapshot.foreground_rect,
+        )
+        self.update_open_windows(snapshot.open_windows)
+        if snapshot.browser_tabs:
+            self.update_tabs(
+                TabNode(snapshot.foreground_hwnd, title)
+                for title in snapshot.browser_tabs
+            )
+
+    # -- reads -----------------------------------------------------------
+    def snapshot(self) -> WorldState:
+        """Return a shallow copy safe to read outside the lock."""
+        with self._lock:
+            return WorldState(
+                foreground=self._foreground,
+                open_windows=list(self._open_windows),
+                tabs=list(self._tabs),
+                dialogs=list(self._dialogs),
+                updated_at=time.time(),
+            )
+
+    def active_app(self) -> str:
+        """Return the foreground app stem (``chrome``, ``mspaint``...)."""
+        with self._lock:
+            return self._foreground.app if self._foreground else ""
+
+    def find_tabs(self, query: str) -> list[TabNode]:
+        """Return tabs whose title or URL contains any query word."""
+        needle = query.strip().lower()
+        if not needle:
+            return []
+        words = [w for w in needle.replace("_", " ").split() if len(w) >= 2]
+        with self._lock:
+            tabs = list(self._tabs)
+        scored: list[tuple[int, TabNode]] = []
+        for tab in tabs:
+            text = tab.search_text
+            score = sum(1 for word in words if word in text)
+            if needle in text:
+                score += 2
+            if score:
+                scored.append((score, tab))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [tab for _score, tab in scored]
+
+    def fingerprint(self) -> str:
+        """Stable hash of the salient state, used for idempotency guards."""
+        with self._lock:
+            fg = self._foreground
+            parts = [
+                f"fg={fg.hwnd}:{fg.process}:{fg.title}" if fg else "fg=",
+                "wins=" + "|".join(self._open_windows),
+                "tabs=" + "|".join(f"{t.window_hwnd}:{t.title}" for t in self._tabs),
+                "dlg=" + "|".join(self._dialogs),
+            ]
+        digest = hashlib.sha1("\n".join(parts).encode("utf-8", "replace"))
+        return digest.hexdigest()[:16]
+
+    def diff(self) -> list[str]:
+        """Human-readable changes since the previous ``diff()`` call."""
+        with self._lock:
+            previous = self._last_summary
+            current = self._render_locked()
+            self._last_summary = current
+        if not previous:
+            return [current] if current else []
+        old_lines = set(previous.splitlines())
+        new_lines = set(current.splitlines())
+        return sorted(new_lines - old_lines)
+
+    def compact_summary(self, max_chars: int = 1200) -> str:
+        """Render the state as compact prompt context."""
+        with self._lock:
+            text = self._render_locked()
+        if len(text) <= max_chars:
+            return text
+        return text[: max(0, max_chars - 3)].rstrip() + "..."
+
+    # -- internals -------------------------------------------------------
+    def _render_locked(self) -> str:
+        lines: list[str] = []
+        fg = self._foreground
+        if fg is not None:
+            lines.append(f"FOREGROUND: {fg.title or '(untitled)'} [{fg.process}] hwnd={fg.hwnd}")
+        else:
+            lines.append("FOREGROUND: (unknown)")
+        if self._open_windows:
+            lines.append(
+                "OPEN WINDOWS: " + "; ".join(self._open_windows[:_MAX_SUMMARY_WINDOWS])
+            )
+        if self._tabs:
+            tabs = "; ".join(
+                f"[{i + 1}] {t.title[:60]}" for i, t in enumerate(self._tabs[:_MAX_SUMMARY_TABS])
+            )
+            lines.append(f"CHROME TABS: {tabs}")
+        if self._dialogs:
+            lines.append("DIALOGS: " + "; ".join(self._dialogs))
+        return "\n".join(lines)

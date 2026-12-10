@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -51,6 +52,53 @@ _LIVE_WS_URI = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
+
+_FAILURE_MARKERS = (
+    "[warn",
+    "could not",
+    "still open",
+    "failed",
+    "not found",
+    "no open",
+    "unable to",
+)
+
+
+def _normalize_reply(text: str) -> str:
+    """Lower-case, alphanumeric-only form used for duplicate detection."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _is_duplicate_reply(
+    recent: Sequence[tuple[str, str, float]],
+    prompt: str,
+    reply: str,
+    now: float,
+    *,
+    window: float = 10.0,
+) -> bool:
+    """True when the same prompt already produced the same reply recently."""
+    reply_key = _normalize_reply(reply)
+    if not reply_key:
+        return False
+    prompt_key = _normalize_reply(prompt)
+    for prior_prompt, prior_reply, at in reversed(recent):
+        if now - at > window:
+            break
+        if prior_prompt == prompt_key and prior_reply == reply_key:
+            return True
+    return False
+
+
+def _verification_directive(outcome_text: str) -> str:
+    """Append an explicit do-not-claim-success note after a failed tool outcome."""
+    low = (outcome_text or "").lower()
+    if any(marker in low for marker in _FAILURE_MARKERS):
+        return (
+            "\n[VERIFY: this action did NOT succeed. Do not claim success; explain what "
+            "failed and what you will try next.]"
+        )
+    return ""
 
 
 def encode_realtime_audio(pcm16: bytes, sample_rate: int) -> str:
@@ -215,6 +263,7 @@ class GeminiLiveAgent:
         self._last_speech_at = 0.0
         self._last_action_at = 0.0
         self._last_reply_at = 0.0
+        self._recent_replies: list[tuple[str, str, float]] = []
         self._active_model = live_config.model
 
         self._user_tx_parts: list[str] = []
@@ -721,9 +770,19 @@ class GeminiLiveAgent:
             self._flush_user_transcript()
             reply = "".join(self._model_tx_parts).strip()
             self._model_tx_parts.clear()
-            if reply:
+            now = time.monotonic()
+            duplicate = bool(reply) and _is_duplicate_reply(
+                self._recent_replies, self._last_prompt, reply, now
+            )
+            if reply and not duplicate:
                 self._awaiting_tool_reply = False
-                self._last_reply_at = time.monotonic()
+                self._last_reply_at = now
+                self._recent_replies.append(
+                    (_normalize_reply(self._last_prompt), _normalize_reply(reply), now)
+                )
+                self._recent_replies = [
+                    item for item in self._recent_replies if now - item[2] <= 15.0
+                ]
                 self._log.log(f"[FIFI REPLY | {self._active_model}] {reply}")
                 self._recorder.record_event(
                     "reply",
@@ -740,6 +799,11 @@ class GeminiLiveAgent:
                         latency_ms=0.0,
                         model=self._active_model,
                     )
+                )
+            elif duplicate:
+                self._awaiting_tool_reply = False
+                self._log.log(
+                    f"[FIFI REPLY SUPPRESSED duplicate | {self._active_model}] {reply}"
                 )
             if reply or not self._awaiting_tool_reply:
                 self._awaiting_tool_reply = False
@@ -834,7 +898,9 @@ class GeminiLiveAgent:
                     {
                         "id": cid,
                         "name": cname,
-                        "response": {"result": outcome.text},
+                        "response": {
+                            "result": outcome.text + _verification_directive(outcome.text)
+                        },
                     }
                 )
 

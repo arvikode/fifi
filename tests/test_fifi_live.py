@@ -1,4 +1,4 @@
-"""Unit tests for lean Astra Gemini Live voice/vision runtime and desktop action harness."""
+"""Unit tests for lean Fifi Gemini Live voice/vision runtime and desktop action harness."""
 
 from __future__ import annotations
 
@@ -23,19 +23,19 @@ from fifi.core.skills import SkillKnowledgeStore
 from fifi.events import ActionEvent, EventBus, ResponseEvent, TranscriptEvent
 from fifi.live.gemini_live import (
     GeminiLiveAgent,
-    build_astra_system_prompt,
+    build_fifi_system_prompt,
     encode_realtime_audio,
     to_gemini_tool_schema,
 )
 from fifi.providers.tts_common import StreamingCubicUpsampler
-from fifi.tools.astra_harness import (
-    AstraHarness,
+from fifi.tools.cua_bridge import CuaDriverBridge
+from fifi.tools.fifi_harness import (
+    FifiHarness,
     ViewportCapture,
-    astra_tool_definitions,
+    fifi_tool_definitions,
     jpegs_region_diff,
     normalize_to_screen_px,
 )
-from fifi.tools.cua_bridge import CuaDriverBridge
 
 
 def test_fifi_config_load_reads_gemini_key_and_keeps_gestures_off_by_default(
@@ -54,7 +54,7 @@ def test_fifi_config_load_reads_gemini_key_and_keeps_gestures_off_by_default(
     assert loaded.live.api_key == "test-secret-abc"
 
 
-def test_astra_harness_viewport_separation_coords_safety_and_media(
+def test_fifi_harness_viewport_separation_coords_safety_and_media(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     fake_jpg = b"\xff\xd8\xff\xe0TESTJPEG"
@@ -72,22 +72,22 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
 
     drags: list[tuple[int, int, int, int]] = []
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.focus_window_reliable",
+        "fifi.tools.fifi_harness.focus_window_reliable",
         lambda hint: 101 if "chrome" in hint.lower() else 0,
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_desktop_hotkey",
+        "fifi.tools.fifi_harness.send_desktop_hotkey",
         lambda keys: typed.append((f"HK:{keys}", False)) or f"Sent {keys}",
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_unicode_text",
+        "fifi.tools.fifi_harness.send_unicode_text",
         lambda txt, press_enter=False: typed.append((txt, press_enter)) or True,
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_hotkey",
+        "fifi.tools.fifi_harness.send_hotkey",
         lambda *vks: sent_vks.append(vks) or True,
     )
-    monkeypatch.setattr("fifi.tools.astra_harness.time.sleep", lambda _s: None)
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _s: None)
 
     class _FakeMeter:
         def __init__(self) -> None:
@@ -97,7 +97,7 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
             self.checks += 1
             return 0.25
 
-    harness = AstraHarness(
+    harness = FifiHarness(
         safety=SafetyConfig(allow_delete=False, confirm_destructive=True),
         memory=UserMemoryStore(path=tmp_path / "mem.json"),
         audio_meter=_FakeMeter(),  # type: ignore[arg-type]
@@ -199,7 +199,7 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
     # Taskbar app typing and address-bar URL typing redirect to reliable tools safely.
     opened_apps: list[str] = []
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.open_desktop_app",
+        "fifi.tools.fifi_harness.open_desktop_app",
         lambda name: opened_apps.append(name) or f"Opened {name}.",
     )
     tb_out = harness.execute_tool(
@@ -226,7 +226,7 @@ def test_astra_harness_viewport_separation_coords_safety_and_media(
         ]
     )
     ref_clicks: list[tuple[int, int]] = []
-    healed_harness = AstraHarness(
+    healed_harness = FifiHarness(
         capture_fn=lambda: next(cap_seq, cap),
         fg_fn=lambda: (101, "Inbox - Gmail", "chrome.exe", (0, 0, 1920, 1080)),
         windows_fn=lambda _o, _l: ["Inbox - Gmail"],
@@ -292,7 +292,7 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     fake_jpg = b"\xff\xd8\xff\xe0POST_CLICK"
     cap = ViewportCapture(jpeg_bytes=fake_jpg, origin_x=0, origin_y=0, width=1280, height=720)
     clicks: list[tuple[int, int]] = []
-    harness = AstraHarness(
+    harness = FifiHarness(
         capture_fn=lambda: cap,
         fg_fn=lambda: (1, "YouTube - Google Chrome", "chrome.exe", (0, 0, 1280, 720)),
         windows_fn=lambda _o, _l: ["YouTube - Google Chrome"],
@@ -311,7 +311,7 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     )
 
     # Tool schema converts cleanly to Gemini schema and setup includes instructions.
-    schemas = [to_gemini_tool_schema(t) for t in astra_tool_definitions()]
+    schemas = [to_gemini_tool_schema(t) for t in fifi_tool_definitions()]
     assert any(s["name"] == "click_screen" and s["parameters"]["type"] == "OBJECT" for s in schemas)
     setup = agent.build_setup_payload("gemini-4-live")["setup"]
     assert setup["model"] == "models/gemini-4-live"
@@ -320,13 +320,13 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     assert vad_cfg["silenceDurationMs"] == 750
     voice_cfg = setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
     assert "Aoede" in voice_cfg["voiceName"]
-    assert "OBSERVE FIRST BEFORE ACTING" in build_astra_system_prompt()
+    assert "OBSERVE FIRST BEFORE ACTING" in build_fifi_system_prompt()
 
     async def _inline_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)
 
     monkeypatch.setattr("fifi.live.gemini_live.asyncio.to_thread", _inline_to_thread)
-    monkeypatch.setattr("fifi.tools.astra_harness.time.sleep", lambda _s: None)
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _s: None)
 
     class _FakeSendQueue:
         def __init__(self) -> None:
@@ -430,7 +430,7 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     assert 0.14 <= (agent._speaking_until - agent._audio_tail_at) <= 0.16
     agent._interrupt_playback()
 
-    # App boots lean Astra Live mode cleanly when live.api_key is populated.
+    # App boots lean Fifi Live mode cleanly when live.api_key is populated.
     cfg = FifiConfig(
         memory_path=tmp_path / "app_mem.json",
         live=GeminiLiveConfig(enabled=True, api_key="test-key"),
@@ -442,27 +442,27 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
         assert app._orchestrator is not None
         assert app._gesture_pipeline.enabled is False
     finally:
-        if app._astra_harness is not None:
-            app._astra_harness.close()
+        if app._fifi_harness is not None:
+            app._fifi_harness.close()
         if app._mcp_bridge is not None:
             app._mcp_bridge.close()
 
 
 def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> None:
-    monkeypatch.setattr("fifi.tools.astra_harness.time.sleep", lambda _s: None)
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _s: None)
     monkeypatch.setattr("fifi.tools.apps.time.sleep", lambda _s: None)
 
     typed: list[tuple[str, bool]] = []
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_unicode_text",
+        "fifi.tools.fifi_harness.send_unicode_text",
         lambda text, press_enter=True: typed.append((text, press_enter)) or True,
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_desktop_hotkey",
+        "fifi.tools.fifi_harness.send_desktop_hotkey",
         lambda keys: typed.append((f"HK:{keys}", False)) or f"Pressed {keys}.",
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_hotkey",
+        "fifi.tools.fifi_harness.send_hotkey",
         lambda vk: typed.append((f"VK:{hex(vk)}", False)) or True,
     )
 
@@ -483,7 +483,7 @@ def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> No
     clicks: list[tuple[int, int]] = []
     scrolls: list[tuple[str, int]] = []
     refine_calls: list[tuple[str, tuple[int, int]]] = []
-    harness = AstraHarness(
+    harness = FifiHarness(
         capture_fn=lambda: next(cap_iter, cap_typed),
         fg_fn=lambda: (22, "Inbox - Gmail", "chrome.exe", (0, 0, 1920, 1080)),
         windows_fn=lambda _o, _l: ["Inbox - Gmail"],
@@ -576,7 +576,7 @@ def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> No
     typed.clear()
     uia_clicks: list[tuple[int, int]] = []
     flash_called: list[str] = []
-    uia_harness = AstraHarness(
+    uia_harness = FifiHarness(
         capture_fn=lambda: cap_typed,
         fg_fn=lambda: (22, "Inbox - Gmail", "chrome.exe", (0, 0, 1920, 1080)),
         windows_fn=lambda _o, _l: ["Inbox - Gmail"],
@@ -594,7 +594,7 @@ def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> No
     assert typed == [("Subject ok", False)]
 
     typed.clear()
-    conflict_harness = AstraHarness(
+    conflict_harness = FifiHarness(
         capture_fn=lambda: cap_typed,
         fg_fn=lambda: (22, "Inbox - Gmail", "chrome.exe", (0, 0, 1920, 1080)),
         windows_fn=lambda _o, _l: ["Inbox - Gmail"],
@@ -613,9 +613,9 @@ def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> No
 def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    monkeypatch.setattr("fifi.tools.astra_harness.time.sleep", lambda _s: None)
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _s: None)
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.focus_window_reliable",
+        "fifi.tools.fifi_harness.focus_window_reliable",
         lambda hint: 22 if "chrome" in hint.lower() else 0,
     )
     monkeypatch.setattr(
@@ -684,19 +684,19 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
     post_jpg = buf_post.getvalue()
     assert jpegs_region_diff(pre_jpg, post_jpg, 802, 446) > 0.35
 
-    # 3) AstraHarness wires CUA + SkillKnowledgeStore + ImprovementStore + smart tab reuse.
+    # 3) FifiHarness wires CUA + SkillKnowledgeStore + ImprovementStore + smart tab reuse.
     typed_seq: list[tuple[str, bool]] = []
     clicks_seq: list[tuple[int, int]] = []
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_desktop_hotkey",
+        "fifi.tools.fifi_harness.send_desktop_hotkey",
         lambda k: typed_seq.append((f"HK:{k}", False)) or f"Pressed {k}",
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_hotkey",
+        "fifi.tools.fifi_harness.send_hotkey",
         lambda vk: typed_seq.append((f"VK:{hex(vk)}", False)) or True,
     )
     monkeypatch.setattr(
-        "fifi.tools.astra_harness.send_unicode_text",
+        "fifi.tools.fifi_harness.send_unicode_text",
         lambda t, press_enter=True: typed_seq.append((t, press_enter)) or True,
     )
     cap_pre = ViewportCapture(jpeg_bytes=pre_jpg, origin_x=0, origin_y=0, width=1920, height=1080)
@@ -706,7 +706,7 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
     skills = SkillKnowledgeStore(user_dir=tmp_path / "user_skills")
     imps = ImprovementStore(path=tmp_path / "imp.jsonl")
     tabs_requested: list[str] = []
-    harness = AstraHarness(
+    harness = FifiHarness(
         skills=skills,
         improvements=imps,
         cua_bridge=cua,
@@ -724,7 +724,7 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
 
     # On-page YouTube Search types cleanly inside CUA-located Search field when on YouTube.
     yt_caps = iter([cap_pre, cap_post])
-    yt_harness = AstraHarness(
+    yt_harness = FifiHarness(
         skills=skills,
         improvements=imps,
         cua_bridge=cua,
@@ -742,7 +742,7 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
 
     # Inspect screen with query returns CUA UI TREE, and small text edit suppresses false [WARN].
     caps_subj = iter([cap_pre, cap_pre, cap_post])
-    gmail_harness = AstraHarness(
+    gmail_harness = FifiHarness(
         skills=skills,
         improvements=imps,
         cua_bridge=cua,
@@ -793,7 +793,7 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
     assert any(e.kind == "user_correction" for e in imps.list_entries())
 
     # 4) System prompt adapts Skills cleanly & StreamingCubicUpsampler eliminates chunk-seam clicks.
-    prompt = build_astra_system_prompt(skills=skills)
+    prompt = build_fifi_system_prompt(skills=skills)
     assert "click_screen" in prompt
     assert "browser_skip_ad" not in prompt
 

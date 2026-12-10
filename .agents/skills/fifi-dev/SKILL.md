@@ -40,13 +40,10 @@ Fifi is a hands-free voice agent for Windows that uses:
 
 | Branch | Description | Use Case |
 |--------|-------------|----------|
-| **`main`** | Gemini Live only (cloud-based) | Most users, simplest setup |
-| `local-and-cloud` | Gemini + local models (Whisper, Ollama, Kokoro) | Offline capability |
+| **`main`** | Gemini Live cloud runtime (canonical) | Most users, simplest setup |
 | `feat/gemini-live-only` | Experimental Gemini features | Testing |
 
 **Default**: `main` branch (this document)
-
-**Point users to `local-and-cloud` ONLY if they need offline mode.**
 
 ---
 
@@ -282,7 +279,7 @@ puppet/
 │   ├── tools/
 │   │   ├── cua_bridge.py       # Windows UIA automation
 │   │   ├── mcp_bridge.py       # MCP server bridge
-│   │   └── astra_harness.py    # 12 automation tools
+│   │   └── fifi_harness.py    # 12 automation tools
 │   └── config.py               # Configuration loading
 ├── tests/
 │   └── test_tier_integration.py
@@ -483,7 +480,7 @@ Write-Host "Estimated cost: `$$cost"
 
 1. **[references/REQUIREMENTS.md](./references/REQUIREMENTS.md)**
    - System requirements
-   - Constraints (4GB VRAM, Windows-only, etc.)
+   - Constraints (Windows-only, cloud-first, etc.)
    - Non-negotiable rules
 
 2. **[references/DECISIONS.md](./references/DECISIONS.md)**
@@ -586,23 +583,12 @@ Write-Host "Computer Use: $(($cu/$total*100).ToString('0.0'))% (target: <15%)"
 
 ---
 
-## Branch-Specific Notes
+## Runtime Notes
 
-### What's NOT in `main` (only in `local-and-cloud`)
-
-These files do NOT exist on `main` branch:
-- `providers/llm_openai.py` - Ollama LLM adapter
-- `providers/stt_whisper.py` - Whisper STT
-- `providers/tts_kokoro.py`, `tts.py` - Local TTS
-- `providers/wake_phrase.py` - SileroVAD wake phrase
-- `audio/pipeline.py` - Local voice pipeline
-- `core/responder.py` - Local LLM responder
-- `tools/browser.py` - Legacy Playwright controller
-
-**Main branch uses**:
-- Gemini Live for voice (no local alternatives)
-- MCP servers for automation (CUA + Playwright via MCP)
-- Computer Use for spatial tasks (no local vision model)
+`main` is cloud-first and runs entirely on the Gemini Live runtime:
+- Gemini Live for voice input and spoken output.
+- MCP servers for automation (CUA + Playwright via MCP).
+- Computer Use for spatial tasks.
 
 ---
 

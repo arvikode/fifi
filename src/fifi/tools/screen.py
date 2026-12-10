@@ -1,4 +1,4 @@
-"""Always-on Windows foreground screen & UI Automation awareness engine (0 MB VRAM)."""
+"""Always-on Windows foreground screen & UI Automation awareness engine (CPU-only)."""
 
 from __future__ import annotations
 

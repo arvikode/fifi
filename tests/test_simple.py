@@ -61,7 +61,7 @@ def test_orchestrator():
         screen_engine=None,
         cua_bridge=None,
         mcp_bridge=None,
-        astra_harness=None,
+        fifi_harness=None,
         computer_use=None,
     )
     

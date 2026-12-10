@@ -5,12 +5,8 @@
 Fifi uses voice recognition and vision-based automation to let you open apps, browse the web, 
 compose emails, control media, take notes, draw, and automate your desktop — without touching your keyboard.
 
-> **This is the main (cloud-based) edition.**
+> **Fifi is cloud-first.**
 > Uses Gemini Live for voice and supports multiple Computer Use providers (Gemini, Claude).
-> No local models, no GPU required.
->
-> Want fully offline mode with local models? Switch to the
-> [`local-and-cloud`](../../tree/local-and-cloud) branch.
 
 ---
 
@@ -126,19 +122,6 @@ Microphone (16 kHz)
 
 For architecture decisions and the milestone roadmap, see
 `.agents/skills/fifi-dev/references/`.
-
----
-
-## Offline / local model mode
-
-Switch to the [`local-and-cloud`](../../tree/local-and-cloud) branch for the full
-dual-mode build: Gemini Live **plus** Whisper STT, Ollama LLM, and Kokoro TTS.
-
-```powershell
-git checkout local-and-cloud
-uv sync --extra dev
-uv run fifi run --local   # force offline mode
-```
 
 ---
 

@@ -1,4 +1,4 @@
-"""Zero-VRAM CPU Speaker Verification (CAM++ ONNX) & Windows CoreAudio output meter."""
+"""CPU speaker verification & Windows CoreAudio output meter."""
 
 from __future__ import annotations
 

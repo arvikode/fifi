@@ -51,7 +51,7 @@ def test_orchestrator_initialization():
         screen_engine=None,
         cua_bridge=None,
         mcp_bridge=None,
-        astra_harness=None,
+        fifi_harness=None,
         computer_use=None,
     )
     assert orchestrator is not None
@@ -83,7 +83,7 @@ def test_orchestrator_multi_turn_flag():
         screen_engine=None,
         cua_bridge=None,
         mcp_bridge=None,
-        astra_harness=None,
+        fifi_harness=None,
         computer_use=None,
     )
 

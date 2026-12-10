@@ -1,4 +1,4 @@
-"""Toggleable CPU-only 2-hand webcam gesture controls (`0 MB VRAM`) via MediaPipe."""
+"""Toggleable CPU-only 2-hand webcam gesture controls via MediaPipe."""
 
 from __future__ import annotations
 

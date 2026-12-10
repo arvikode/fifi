@@ -11,8 +11,8 @@ from fifi.core.tier_router import ExecutionTier, route_intent
 if TYPE_CHECKING:
     from fifi.core.session_log import SessionLogger
     from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
-    from fifi.tools.astra_harness import AstraHarness
     from fifi.tools.cua_bridge import CuaDriverBridge
+    from fifi.tools.fifi_harness import FifiHarness
     from fifi.tools.mcp_bridge import MCPToolBridge
     from fifi.tools.screen import ScreenAwarenessEngine
 
@@ -49,7 +49,7 @@ class TierOrchestrator:
         screen_engine: ScreenAwarenessEngine | None = None,
         cua_bridge: CuaDriverBridge | None = None,
         mcp_bridge: MCPToolBridge | None = None,
-        astra_harness: AstraHarness | None = None,
+        fifi_harness: FifiHarness | None = None,
         computer_use: GeminiComputerUseProvider | None = None,
         log: SessionLogger | None = None,
     ) -> None:
@@ -60,14 +60,14 @@ class TierOrchestrator:
             screen_engine: Screen awareness (window context, UIA elements).
             cua_bridge: CUA driver for desktop UIA (Tier 2).
             mcp_bridge: Playwright + Windows MCP bridge (Tier 2/3).
-            astra_harness: Existing AstraHarness with 12 tools (CLI/Desktop/Browser).
+            fifi_harness: Existing FifiHarness with 12 tools (CLI/Desktop/Browser).
             computer_use: Gemini Computer Use provider (fallback).
             log: Session logger.
         """
         self._screen = screen_engine
         self._cua = cua_bridge
         self._mcp = mcp_bridge
-        self._harness = astra_harness
+        self._harness = fifi_harness
         self._computer_use = computer_use
         self._log = log
 
@@ -193,7 +193,7 @@ class TierOrchestrator:
                 error="No CLI harness available",
             )
 
-        # Delegate to existing AstraHarness CLI tools
+        # Delegate to existing FifiHarness CLI tools
         # (time queries, file ops, system monitoring)
         # For now, return placeholder
         return TierExecutionResult(
@@ -258,7 +258,7 @@ class TierOrchestrator:
 
         if screenshot is None:
             # Capture screenshot if not provided
-            from fifi.tools.astra_harness import capture_viewport_screenshot
+            from fifi.tools.fifi_harness import capture_viewport_screenshot
 
             capture = capture_viewport_screenshot()
             if capture is None:
@@ -273,7 +273,7 @@ class TierOrchestrator:
             viewport_height = capture.height
         else:
             # Get viewport dimensions from screen engine
-            from fifi.tools.astra_harness import get_virtual_screen_bounds
+            from fifi.tools.fifi_harness import get_virtual_screen_bounds
 
             _, _, viewport_width, viewport_height = get_virtual_screen_bounds()
 

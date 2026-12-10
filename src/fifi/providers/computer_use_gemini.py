@@ -320,7 +320,7 @@ class GeminiComputerUseProvider:
         """
         import time
 
-        from fifi.tools.astra_harness import capture_viewport_screenshot
+        from fifi.tools.fifi_harness import capture_viewport_screenshot
 
         max_turns = max_turns if max_turns is not None else 50
         actions: list[ComputerUseResult] = []
@@ -425,8 +425,8 @@ def execute_computer_use_action(
         if result.action == "mouse_click":
             if px is None or py is None:
                 return {"success": False, "error": "No coordinates"}
-            # Use existing _perform_win32_mouse_click from astra_harness
-            from fifi.tools.astra_harness import _perform_win32_mouse_click
+            # Use existing _perform_win32_mouse_click from fifi_harness
+            from fifi.tools.fifi_harness import _perform_win32_mouse_click
 
             success = _perform_win32_mouse_click(
                 px, py, button=result.button or "left", clicks=result.clicks
@@ -474,7 +474,7 @@ def execute_computer_use_action(
             ex = round(result.end_x_norm * viewport_width)
             ey = round(result.end_y_norm * viewport_height)
 
-            from fifi.tools.astra_harness import _perform_win32_mouse_drag
+            from fifi.tools.fifi_harness import _perform_win32_mouse_drag
 
             success = _perform_win32_mouse_drag(px, py, ex, ey)
             return {"success": success, "error": None if success else "Drag failed"}

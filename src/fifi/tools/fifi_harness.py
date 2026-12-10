@@ -1,4 +1,4 @@
-"""Lightweight Project Astra desktop viewport capture and universal OS/browser action harness."""
+"""Lightweight Project Fifi desktop viewport capture and universal OS/browser action harness."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import SafetyConfig
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.planner import ActionLedger
-from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_astra
+from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_fifi
 from fifi.core.world_state import TabNode, WorldStateTracker
 from fifi.providers.base import ToolDefinition
 
@@ -141,7 +141,7 @@ class ViewportCapture:
 
 @dataclass(frozen=True, slots=True)
 class HarnessToolOutcome:
-    """Result returned by AstraHarness back to Gemini Live with optional fresh visual."""
+    """Result returned by FifiHarness back to Gemini Live with optional fresh visual."""
 
     text: str
     screenshot_jpeg: bytes | None = None
@@ -935,8 +935,8 @@ def _switch_chrome_tab_via_uia(
     return f"No open Chrome tab matched {query!r}. Open tabs: {titles}."
 
 
-def astra_tool_definitions() -> list[ToolDefinition]:
-    """Return the lean universal Astra toolset (vision-grounded desktop + browser control)."""
+def fifi_tool_definitions() -> list[ToolDefinition]:
+    """Return the lean universal Fifi toolset (vision-grounded desktop + browser control)."""
     return [
         ToolDefinition(
             name="inspect_screen",
@@ -1244,7 +1244,7 @@ def astra_tool_definitions() -> list[ToolDefinition]:
     ]
 
 
-class AstraHarness:
+class FifiHarness:
     """Executes clean vision-grounded Windows desktop, browser, media, and memory tools."""
 
     def __init__(
@@ -1371,6 +1371,7 @@ class AstraHarness:
         with contextlib.suppress(Exception):
             self._world.update_foreground(hwnd, title, proc, rect)
             self._world.update_open_windows(self._windows_fn(self._own_hwnds, 8))
+            self._world.update_focus(self._focus_label_fn())
         return hwnd, title, proc, rect
 
     def describe_viewport_and_apps(self) -> str:
@@ -1457,7 +1458,7 @@ class AstraHarness:
             open_windows=self._windows_fn(self._own_hwnds, 6),
             max_chars=750,
         )
-        adapted = adapt_skills_context_for_astra(ctx).strip()
+        adapted = adapt_skills_context_for_fifi(ctx).strip()
         if not adapted:
             return ""
         self._last_skill_context_key = ctx_key
@@ -1582,7 +1583,7 @@ class AstraHarness:
     def _execute_tool_inner(
         self, name: str, args: dict[str, Any] | None = None
     ) -> HarnessToolOutcome:
-        """Run one structured Astra tool call and attach fresh verification state."""
+        """Run one structured Fifi tool call and attach fresh verification state."""
         params = dict(args or {})
         if name == "inspect_screen":
             cap = self._capture_fn()

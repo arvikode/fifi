@@ -5,6 +5,7 @@ from __future__ import annotations
 from fifi.live.gemini_live import (
     _is_duplicate_reply,
     _normalize_reply,
+    _should_suppress_reply,
     _verification_directive,
 )
 
@@ -29,6 +30,24 @@ def test_duplicate_reply_expires() -> None:
 def test_empty_reply_is_never_a_duplicate() -> None:
     recent = [(_normalize_reply("x"), _normalize_reply(""), 100.0)]
     assert not _is_duplicate_reply(recent, "x", "", 101.0)
+
+
+def test_paraphrase_after_no_new_action_is_suppressed() -> None:
+    prompt = "Fill the email."
+    prompt_key = _normalize_reply(prompt)
+    recent = [(prompt_key, _normalize_reply("I've filled the email."), 100.0)]
+    # Different wording, same prompt, and no tool ran since the last reply.
+    assert _should_suppress_reply(
+        recent, prompt_key, prompt, "The email is ready to send.", 104.0, 0
+    )
+    # New evidence (a tool action) allows another reply.
+    assert not _should_suppress_reply(
+        recent, prompt_key, prompt, "The email is ready to send.", 104.0, 1
+    )
+    # A new user prompt always allows a reply.
+    assert not _should_suppress_reply(
+        recent, "", "Send it.", "Sending now.", 104.0, 0
+    )
 
 
 def test_verification_directive_only_on_failure_markers() -> None:

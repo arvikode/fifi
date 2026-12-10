@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from fifi.core.vault import PiiVault
-from fifi.tools.astra_harness import AstraHarness, HarnessToolOutcome, ViewportCapture
+from fifi.tools.fifi_harness import FifiHarness, HarnessToolOutcome, ViewportCapture
 
 
 class FakeCipher:
@@ -32,8 +32,9 @@ def _harness(
     *,
     vault: PiiVault | None = None,
     episodic: Any = None,
-) -> AstraHarness:
-    return AstraHarness(
+    focus: dict[str, str] | None = None,
+) -> FifiHarness:
+    return FifiHarness(
         capture_fn=_capture,
         fg_fn=lambda: (
             1,
@@ -44,7 +45,7 @@ def _harness(
         windows_fn=lambda _own, _limit: [foreground["title"]],
         click_fn=lambda _px, _py, _btn, _cnt: True,
         uia_target_fn=lambda *_args: None,
-        focus_label_fn=lambda: "",
+        focus_label_fn=(lambda: focus["label"]) if focus is not None else (lambda: ""),
         vault=vault,
         episodic=episodic,
     )
@@ -84,6 +85,29 @@ def test_new_turn_resets_the_loop_guard() -> None:
 
     harness.set_turn_context(2, "click the canvas")
     assert not harness.execute_tool("click_screen", args).text.startswith("[STOP:")
+
+
+def test_focus_change_counts_as_state_change() -> None:
+    focus = {"label": "Search box"}
+    harness = _harness({"title": "Gmail", "process": "chrome.exe"}, focus=focus)
+    args = {"x": 300, "y": 300, "label": "Subject"}
+
+    harness.execute_tool("click_screen", args)
+    assert harness.execute_tool("click_screen", args).text.startswith("[STOP:")
+
+    focus["label"] = "Subject"
+    retry = harness.execute_tool("click_screen", args)
+    assert not retry.text.startswith("[STOP:")
+
+
+def test_type_text_refuses_when_focus_conflicts() -> None:
+    focus = {"label": "To recipients"}
+    harness = _harness({"title": "Gmail", "process": "chrome.exe"}, focus=focus)
+    outcome = harness.execute_tool(
+        "type_text", {"text": "hello", "label": "Subject", "x": 300, "y": 300}
+    )
+    assert outcome.text.startswith("[WARN: Refused to type")
+    assert "instead of 'Subject'" in outcome.text
 
 
 def test_fill_from_vault_never_echoes_the_value(tmp_path: Path) -> None:

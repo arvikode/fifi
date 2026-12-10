@@ -1,4 +1,4 @@
-"""Fifi — local-first, model-independent hands-free desktop voice agent."""
+"""Fifi — cloud-first, model-independent hands-free desktop voice agent."""
 
 __all__ = ["__version__"]
 

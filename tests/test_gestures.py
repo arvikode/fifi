@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from fifi.config import FifiConfig, GestureConfig, MCPConfig, TTSConfig
+from fifi.config import FifiConfig, GestureConfig, MCPConfig
 from fifi.core.app import FifiDesktopApp
 from fifi.core.improvement import ImprovementStore
 from fifi.core.recorder import SessionRecorder, load_latest_session_events
@@ -165,7 +165,6 @@ def test_open_palm_app_handler_stops_fifi_or_pauses_media(
     del tmp_path
     app = FifiDesktopApp(
         FifiConfig(
-            tts=TTSConfig(enabled=False),
             mcp=MCPConfig(enabled=False),
         )
     )
@@ -179,13 +178,21 @@ def test_open_palm_app_handler_stops_fifi_or_pauses_media(
 
     try:
         # 1) When Fifi is speaking, open palm stops Fifi immediately without touching music.
-        app._pipeline.set_speaking(True)
+        speaking = {"value": True}
+        paused: list[bool] = []
+        monkeypatch.setattr(
+            app._live_agent, "_is_speaking_output", lambda: speaking["value"]
+        )
+        monkeypatch.setattr(
+            app._live_agent, "interrupt_and_pause", lambda: paused.append(True) or True
+        )
         app._handle_gesture(GestureEvent(gesture="open_palm", confidence=0.92))
-        assert app._pipeline._speaking is False
+        assert paused == [True]
         assert media_pauses == []
         assert actions and actions[-1].kind == "gesture_stop"
 
         # 2) When Fifi is idle and music is playing (media_peak >= 0.015), pause media.
+        speaking["value"] = False
         monkeypatch.setattr(app._audio_meter, "peak_level", lambda: 0.25)
         app._handle_gesture(GestureEvent(gesture="open_palm", confidence=0.90))
         assert media_pauses == [True]
@@ -197,8 +204,6 @@ def test_open_palm_app_handler_stops_fifi_or_pauses_media(
         assert media_pauses == [True]
     finally:
         app._gesture_pipeline.stop()
-        app._deep_llm.close()
-        app._llm.close()
 
 
 class _ScriptedAnalyzer:
@@ -331,13 +336,12 @@ def test_debug_gesture_monitoring_records_near_miss_and_rsi(
 ) -> None:
     app = FifiDesktopApp(
         FifiConfig(
-            tts=TTSConfig(enabled=False),
             mcp=MCPConfig(enabled=False),
         ),
         debug=True,
     )
     app._recorder = SessionRecorder(root_dir=tmp_path, enabled=True)
-    app._responder._improvements = ImprovementStore(path=tmp_path / "rsi.jsonl")
+    app._improvements = ImprovementStore(path=tmp_path / "rsi.jsonl")
     clock_val = [100.0]
     monkeypatch.setattr("fifi.core.app.time.monotonic", lambda: clock_val[0])
 
@@ -373,7 +377,7 @@ def test_debug_gesture_monitoring_records_near_miss_and_rsi(
         )
         app._on_gesture_observation(frame, trig_obs)
 
-        open_rsi = app._responder._improvements.list_entries(status="open")
+        open_rsi = app._improvements.list_entries(status="open")
         assert len(open_rsi) == 1
         assert "Open Palm gesture missed" in open_rsi[0].prompt
 
@@ -383,8 +387,6 @@ def test_debug_gesture_monitoring_records_near_miss_and_rsi(
         assert any(ev.get("snapshot_kind") == "trigger" for ev in snaps)
     finally:
         app._gesture_pipeline.stop()
-        app._deep_llm.close()
-        app._llm.close()
 
 
 def _make_pose(
@@ -568,7 +570,6 @@ def test_desktop_app_executes_synaptics_scroll_click_and_window_gestures(
 ) -> None:
     app = FifiDesktopApp(
         FifiConfig(
-            tts=TTSConfig(enabled=False),
             mcp=MCPConfig(enabled=False),
         )
     )
@@ -617,5 +618,3 @@ def test_desktop_app_executes_synaptics_scroll_click_and_window_gestures(
         assert any(a.kind == "gesture_window" and a.detail == "task_view" for a in actions)
     finally:
         app._gesture_pipeline.stop()
-        app._deep_llm.close()
-        app._llm.close()

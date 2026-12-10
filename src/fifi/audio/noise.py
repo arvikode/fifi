@@ -123,7 +123,7 @@ class NoiseProfileTracker:
         aggressiveness: float = 1.15,
         floor: float = 0.18,
     ) -> NDArray[np.float32]:
-        """Apply overlap-add Wiener noise suppression for Silero VAD & CAM++ verification."""
+        """Apply overlap-add Wiener noise suppression for VAD & speaker verification."""
         x = np.asarray(pcm, dtype=np.float32).reshape(-1)
         n_fft = self._n_fft
         if x.size < n_fft:

@@ -92,6 +92,16 @@ def test_diff_reports_new_lines() -> None:
     assert any("CHROME TABS" in line for line in changes)
 
 
+def test_focus_is_part_of_state_and_fingerprint() -> None:
+    tracker = WorldStateTracker()
+    tracker.update_foreground(1, "Gmail", "chrome.exe")
+    before = tracker.fingerprint()
+    tracker.update_focus("To recipients")
+    assert tracker.fingerprint() != before
+    assert tracker.snapshot().focused_label == "To recipients"
+    assert "FOCUSED CONTROL: To recipients" in tracker.compact_summary()
+
+
 def test_summary_truncates_to_budget() -> None:
     tracker = WorldStateTracker()
     tracker.update_foreground(1, "x" * 500, "app.exe")

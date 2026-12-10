@@ -213,8 +213,8 @@ class SkillKnowledgeStore:
         return "Workflow skills & context:\n" + "\n".join(chunks)
 
 
-def adapt_skills_context_for_astra(ctx: str) -> str:
-    """Translate local/MCP playbook tool hints cleanly to Astra Live tool calls."""
+def adapt_skills_context_for_fifi(ctx: str) -> str:
+    """Translate local/MCP playbook tool hints cleanly to Fifi Live tool calls."""
     if not ctx:
         return ""
     replacements: tuple[tuple[str, str], ...] = (

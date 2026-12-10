@@ -331,7 +331,7 @@ def parse_playwright_snapshot(
 
 
 def _phonetic_fuzzy_norm(text: str) -> str:
-    """Fold repeated vowels and common Whisper consonant/vowel confusions gently."""
+    """Fold repeated vowels and common ASR consonant/vowel confusions gently."""
     compact = "".join(re.findall(r"[a-z0-9]+", text.lower()))
     compact = re.sub(r"([aeiou])\1+", r"\1", compact)
     compact = compact.replace("oo", "u").replace("ou", "u").replace("v", "w").replace("q", "k")
@@ -376,7 +376,7 @@ def _score_title_match(query: str, title: str) -> float:
         return 0.92
 
     t_words = t_clean.split()
-    # Token overlap + fuzzy per-word similarity handles Whisper spellings cleanly.
+    # Token overlap + fuzzy per-word similarity handles ASR spellings cleanly.
     tok_scores: list[float] = []
     for qw in q_words:
         q_ph = _phonetic_fuzzy_norm(qw)

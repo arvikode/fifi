@@ -79,7 +79,7 @@ def test_overlay_fixed_width_expandable_transcript_and_live_stream(qtbot: object
     # Action chip + streaming response chunks build live before final response arrives.
     overlay.action_signal.emit("browser_search", "site=youtube", "Searched YouTube for lo fi.")
     overlay.response_chunk_signal.emit(
-        "open youtube and search lo fi", "Opening YouTube.", "qwen2.5:3b"
+        "open youtube and search lo fi", "Opening YouTube.", "gemini-4-live"
     )
     assert overlay._reply_label.text() == "Opening YouTube."
     assert len(overlay._turn_widgets) == 2

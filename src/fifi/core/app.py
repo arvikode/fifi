@@ -42,8 +42,8 @@ from fifi.events import (
     WakeDetectedEvent,
 )
 from fifi.live import GeminiLiveAgent
-from fifi.tools.astra_harness import AstraHarness
 from fifi.tools.cua_bridge import CuaDriverBridge
+from fifi.tools.fifi_harness import FifiHarness
 from fifi.tools.screen import ScreenAwarenessEngine
 
 if TYPE_CHECKING:
@@ -116,7 +116,7 @@ class FifiDesktopApp:
             ),
             poll_interval_sec=0.9,
         )
-        self._astra_harness = AstraHarness(
+        self._fifi_harness = FifiHarness(
             mcp_bridge=self._mcp_bridge,
             safety=config.safety,
             memory=self._memory,
@@ -158,7 +158,7 @@ class FifiDesktopApp:
             screen_engine=self._screen,
             cua_bridge=self._cua_bridge,
             mcp_bridge=self._mcp_bridge,
-            astra_harness=self._astra_harness,
+            fifi_harness=self._fifi_harness,
             computer_use=self._computer_use,
             log=self._log,
         )
@@ -166,7 +166,7 @@ class FifiDesktopApp:
         self._live_agent = GeminiLiveAgent(
             live_config=config.live,
             audio_config=config.audio,
-            harness=self._astra_harness,
+            harness=self._fifi_harness,
             bus=self._bus,
             log=self._log,
             recorder=self._recorder,
@@ -360,7 +360,7 @@ class FifiDesktopApp:
                     overlay.show()
                     with contextlib.suppress(Exception):
                         own_hwnd = int(overlay.winId())
-                        self._astra_harness.register_own_hwnd(own_hwnd)
+                        self._fifi_harness.register_own_hwnd(own_hwnd)
                     self._log.log(f"[FIFI] Ready. Log: {self._log.path}")
                 else:
                     self._log.log("[FIFI] Headless voice mode ready.")
@@ -374,7 +374,7 @@ class FifiDesktopApp:
         finally:
             self._overlay = None
             self._live_agent.stop()
-            self._astra_harness.close()
+            self._fifi_harness.close()
             self._gesture_pipeline.stop()
             self._log_gesture_session_summary()
             self._mic.stop()

@@ -1,4 +1,4 @@
-"""Real-time bidirectional Gemini Live WebSocket client for Project Astra UX."""
+"""Real-time bidirectional Gemini Live WebSocket client for Project Fifi UX."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from fifi.core.recorder import SessionRecorder
     from fifi.core.session_log import SessionLogger
     from fifi.core.skills import SkillKnowledgeStore
-from fifi.core.skills import adapt_skills_context_for_astra
+from fifi.core.skills import adapt_skills_context_for_fifi
 from fifi.events import (
     ActionEvent,
     AgentState,
@@ -41,10 +41,10 @@ from fifi.events import (
 )
 from fifi.providers.base import ToolDefinition
 from fifi.providers.tts_common import CallbackAudioPlayer, StreamingCubicUpsampler
-from fifi.tools.astra_harness import (
-    AstraHarness,
+from fifi.tools.fifi_harness import (
+    FifiHarness,
     HarnessToolOutcome,
-    astra_tool_definitions,
+    fifi_tool_definitions,
     jpegs_mean_diff,
 )
 
@@ -88,6 +88,29 @@ def _is_duplicate_reply(
         if prior_prompt == prompt_key and prior_reply == reply_key:
             return True
     return False
+
+
+def _should_suppress_reply(
+    recent: Sequence[tuple[str, str, float]],
+    last_prompt_key: str,
+    prompt: str,
+    reply: str,
+    now: float,
+    actions_since_reply: int,
+    *,
+    window: float = 15.0,
+) -> bool:
+    """Suppress exact repeats and paraphrases that follow no new tool evidence."""
+    if not reply.strip():
+        return False
+    if _is_duplicate_reply(recent, prompt, reply, now, window=window):
+        return True
+    prompt_key = _normalize_reply(prompt)
+    return bool(
+        last_prompt_key
+        and prompt_key == last_prompt_key
+        and actions_since_reply == 0
+    )
 
 
 def _verification_directive(outcome_text: str) -> str:
@@ -156,7 +179,7 @@ def to_gemini_tool_schema(tool: ToolDefinition) -> dict[str, Any]:
     return decl
 
 
-def build_astra_system_prompt(
+def build_fifi_system_prompt(
     memory: UserMemoryStore | None = None,
     skills: SkillKnowledgeStore | None = None,
 ) -> str:
@@ -167,12 +190,12 @@ def build_astra_system_prompt(
         raw_skills = skills.select_prompt_context(
             "desktop browser gmail youtube notes", max_chars=1400
         )
-        skills_ctx = adapt_skills_context_for_astra(raw_skills).strip()
+        skills_ctx = adapt_skills_context_for_fifi(raw_skills).strip()
     extra_ctx = "\n".join(part for part in (mem_ctx, skills_ctx) if part.strip())
     now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
     return (
         "You are Fifi, an always-available, sharp, real-time multimodal Windows desktop and Chrome "
-        "assistant inspired by Project Astra.\n"
+        "assistant inspired by Project Fifi.\n"
         f"Local time: {now_str}.\n"
         f"{extra_ctx}\n"
         "CORE BEHAVIOR RULES:\n"
@@ -218,7 +241,7 @@ class GeminiLiveAgent:
         *,
         live_config: GeminiLiveConfig,
         audio_config: AudioConfig,
-        harness: AstraHarness,
+        harness: FifiHarness,
         bus: EventBus,
         log: SessionLogger,
         recorder: SessionRecorder,
@@ -239,7 +262,7 @@ class GeminiLiveAgent:
         self._skills = skills
         self._mic = mic
         self._audio_meter = audio_meter
-        self._tools = list(tools) if tools is not None else astra_tool_definitions()
+        self._tools = list(tools) if tools is not None else fifi_tool_definitions()
         self._playback_factory = playback_factory or (
             lambda sr, stop_evt: CallbackAudioPlayer(
                 sample_rate=sr, stop_event=stop_evt, channels=2, blocksize=1024, latency=0.06
@@ -264,6 +287,8 @@ class GeminiLiveAgent:
         self._last_action_at = 0.0
         self._last_reply_at = 0.0
         self._recent_replies: list[tuple[str, str, float]] = []
+        self._last_reply_prompt_key = ""
+        self._actions_since_reply = 0
         self._active_model = live_config.model
 
         self._user_tx_parts: list[str] = []
@@ -312,7 +337,7 @@ class GeminiLiveAgent:
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._run_thread,
-            name="fifi-astra-live",
+            name="fifi-live",
             daemon=True,
         )
         self._thread.start()
@@ -382,7 +407,7 @@ class GeminiLiveAgent:
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
             "systemInstruction": {
-                "parts": [{"text": build_astra_system_prompt(self._memory, self._skills)}]
+                "parts": [{"text": build_fifi_system_prompt(self._memory, self._skills)}]
             },
             "tools": [
                 {"functionDeclarations": [to_gemini_tool_schema(t) for t in self._tools]}
@@ -461,8 +486,8 @@ class GeminiLiveAgent:
             self._speaking_until = 0.0
             self._awaiting_tool_reply = False
             self._tool_running = False
-            self._log.log(f"[FIFI LIVE] Connected to {model_id} (Astra Audio+Vision ready).")
-            self._bus.publish(StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime"))
+            self._log.log(f"[FIFI LIVE] Connected to {model_id} (Fifi Audio+Vision ready).")
+            self._bus.publish(StateChangedEvent(AgentState.IDLE, "Fifi live — speak anytime"))
 
             # Push immediate initial viewport frame silently via realtimeInput.video.
             await self._send_viewport_frame(ws)
@@ -676,6 +701,8 @@ class GeminiLiveAgent:
             return
         self._user_tx_parts.clear()
         self._last_prompt = full_user
+        self._last_reply_prompt_key = ""
+        self._actions_since_reply = 0
         self._last_turn_seq += 1
         self._harness.set_turn_context(self._last_turn_seq, full_user)
         self._push_to_talk_active.clear()
@@ -771,12 +798,19 @@ class GeminiLiveAgent:
             reply = "".join(self._model_tx_parts).strip()
             self._model_tx_parts.clear()
             now = time.monotonic()
-            duplicate = bool(reply) and _is_duplicate_reply(
-                self._recent_replies, self._last_prompt, reply, now
+            suppress = bool(reply) and _should_suppress_reply(
+                self._recent_replies,
+                self._last_reply_prompt_key,
+                self._last_prompt,
+                reply,
+                now,
+                self._actions_since_reply,
             )
-            if reply and not duplicate:
+            if reply and not suppress:
                 self._awaiting_tool_reply = False
                 self._last_reply_at = now
+                self._last_reply_prompt_key = _normalize_reply(self._last_prompt)
+                self._actions_since_reply = 0
                 self._recent_replies.append(
                     (_normalize_reply(self._last_prompt), _normalize_reply(reply), now)
                 )
@@ -800,7 +834,7 @@ class GeminiLiveAgent:
                         model=self._active_model,
                     )
                 )
-            elif duplicate:
+            elif suppress:
                 self._awaiting_tool_reply = False
                 self._log.log(
                     f"[FIFI REPLY SUPPRESSED duplicate | {self._active_model}] {reply}"
@@ -809,7 +843,7 @@ class GeminiLiveAgent:
                 self._awaiting_tool_reply = False
                 self._upsampler.reset()
                 self._bus.publish(
-                    StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime")
+                    StateChangedEvent(AgentState.IDLE, "Fifi live — speak anytime")
                 )
 
     def _enqueue_audio_output(self, pcm_24k_bytes: bytes) -> None:
@@ -856,6 +890,7 @@ class GeminiLiveAgent:
         latest_jpeg: bytes | None = None
 
         self._tool_running = True
+        self._actions_since_reply += len(calls)
         try:
             for call in calls:
                 cid = str(call.get("id") or "")
@@ -884,10 +919,10 @@ class GeminiLiveAgent:
                                 )
 
                 short_out = outcome.text.splitlines()[0] if outcome.text else "Done."
-                self._log.log(f"[FIFI ACTION | astra:{cname}] {cargs} -> {short_out[:140]}")
+                self._log.log(f"[FIFI ACTION | fifi:{cname}] {cargs} -> {short_out[:140]}")
                 self._recorder.record_event(
                     "action",
-                    action=f"astra:{cname}",
+                    action=f"fifi:{cname}",
                     detail=str(cargs),
                     outcome=outcome.text[:240],
                 )

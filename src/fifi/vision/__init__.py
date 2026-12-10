@@ -1,4 +1,4 @@
-"""Toggleable CPU-only 2-hand webcam gesture controls (0 MB VRAM)."""
+"""Toggleable CPU-only 2-hand webcam gesture controls."""
 
 from __future__ import annotations
 

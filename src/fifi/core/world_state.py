@@ -57,6 +57,7 @@ class WorldState:
     open_windows: list[str] = field(default_factory=list)
     tabs: list[TabNode] = field(default_factory=list)
     dialogs: list[str] = field(default_factory=list)
+    focused_label: str = ""
     updated_at: float = 0.0
 
 
@@ -78,6 +79,7 @@ class WorldStateTracker:
         self._open_windows: list[str] = []
         self._tabs: list[TabNode] = []
         self._dialogs: list[str] = []
+        self._focused_label = ""
         self._fingerprint = ""
         self._last_summary = ""
 
@@ -124,6 +126,11 @@ class WorldStateTracker:
         with self._lock:
             self._dialogs = cleaned[: self._max_dialogs]
 
+    def update_focus(self, label: str) -> None:
+        """Record the UIA label of the currently focused control."""
+        with self._lock:
+            self._focused_label = (label or "").strip()
+
     def apply_snapshot(self, snapshot: ScreenSnapshot) -> None:
         """Fold a ``ScreenSnapshot`` from ``ScreenAwarenessEngine`` into the graph."""
         self.update_foreground(
@@ -148,6 +155,7 @@ class WorldStateTracker:
                 open_windows=list(self._open_windows),
                 tabs=list(self._tabs),
                 dialogs=list(self._dialogs),
+                focused_label=self._focused_label,
                 updated_at=time.time(),
             )
 
@@ -184,6 +192,7 @@ class WorldStateTracker:
                 "wins=" + "|".join(self._open_windows),
                 "tabs=" + "|".join(f"{t.window_hwnd}:{t.title}" for t in self._tabs),
                 "dlg=" + "|".join(self._dialogs),
+                f"focus={self._focused_label}",
             ]
         digest = hashlib.sha1("\n".join(parts).encode("utf-8", "replace"))
         return digest.hexdigest()[:16]
@@ -227,4 +236,6 @@ class WorldStateTracker:
             lines.append(f"CHROME TABS: {tabs}")
         if self._dialogs:
             lines.append("DIALOGS: " + "; ".join(self._dialogs))
+        if self._focused_label:
+            lines.append(f"FOCUSED CONTROL: {self._focused_label}")
         return "\n".join(lines)

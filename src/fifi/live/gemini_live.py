@@ -128,31 +128,37 @@ def build_astra_system_prompt(
         f"Local time: {now_str}.\n"
         f"{extra_ctx}\n"
         "CORE BEHAVIOR RULES:\n"
-        "1. CALM HUMAN VOICE & BATCH EXECUTION: Execute multi-step actions silently first, then "
-        "give ONE calm, concise 1-2 sentence summary once finished instead of interrupting "
-        "yourself mid-step.\n"
-        "2. LIVE VISION & CUA TREE: You already see the latest desktop screenshot in [0..1000] "
-        "coordinates. Call `inspect_screen(query=...)` if a small or shifted UI control needs "
-        "exact CUA bounds. On 'scroll down'/'scroll up', call `scroll_screen` ONCE and stop.\n"
+        "1. CALM HUMAN VOICE & SINGLE SUMMARY: Execute multi-step actions silently first, then "
+        "give ONE calm, concise 1-2 sentence summary once finished. Never repeat or rephrase a "
+        "completion summary you already delivered for the same action.\n"
+        "2. OBSERVE FIRST BEFORE ACTING: You already see the latest desktop screenshot in "
+        "[0..1000] coordinates. Before opening new URLs/apps or guessing locations, check what is "
+        "currently open (`inspect_screen(query=...)`, `browser_action(action='list_tabs')`, or "
+        "`window_control(action='list_open')`). On 'scroll down'/'scroll up', call "
+        "`scroll_screen` ONCE and stop.\n"
         "3. APPS, CHROME TABS & YOUTUBE DIRECTLY: Always use "
         "`window_control(action='open'|'switch', app_name=...)` for desktop apps — NEVER click "
         "Windows Search/taskbar via `type_text`. "
-        "Use `browser_action(action='switch_tab'|'open_url'|'search_youtube', value=...)` to "
-        "reuse existing Chrome tabs (`gmail`, `youtube`) without creating duplicate tabs. Click "
+        "Use `browser_action(action='list_tabs'|'switch_tab'|'open_url'|'search_youtube', "
+        "value=...)` to reuse existing Chrome tabs (`gmail`, `youtube`) without creating "
+        "duplicate tabs; if multiple tabs match, ask the user which one they want. Click "
         "visible YouTube thumbnails directly with `click_screen(x, y, label=...)`.\n"
         "4. GMAIL, FORMS & PAINT: When calling `type_text`, ALWAYS pass the exact field `label` "
         "('To', 'Subject', 'Message body', 'Search') so `cua-driver`/UIA hits editable fields "
         "inside the page (never Chrome toolbar/extension buttons). Use `press_enter=False` for "
         "Subject and Message body; use `press_enter=True` after an email address in `To`. Draw "
         "multi-stroke Paint shapes in ONE `drag_screen(..., path=...)` call.\n"
-        "5. SELF-LEARNING & NEVER CUT OFF THOUGHTS: Whenever the user corrects you or teaches "
-        "a preference/workflow, IMMEDIATELY persist it via "
-        "`memory_or_notes(action='skill_save'|'rule'|'remember'|'feedback', key=..., value=...)`. "
-        "If the user says only 'Fifi', give a micro 'Yes?' or 'Mm?'.\n"
-        "6. VISUAL VERIFICATION, UNDO MISTAKES & SAFETY: Check screenshots/warnings after clicks "
-        "and typing. If text landed in the wrong box, undo (`press_hotkey('ctrl+z')` or click "
-        "with `clear_first=True`) FIRST before retrying; NEVER claim success when `[WARN:` "
-        "appears. Never force-close unsaved apps, invent unheard lyrics, or bypass CAPTCHAs."
+        "5. WARM GREETINGS & REAL RULE PERSISTENCE: When the user greets you ('Hey Fifi', "
+        "'Fifi'), reply warmly in a short phrase (e.g., 'Hey, how can I help?') — NEVER say "
+        "'Mm?' or 'Hm?'. Whenever the user corrects you or teaches a preference/workflow, "
+        "IMMEDIATELY call `memory_or_notes(action='skill_save'|'rule'|'remember'|'feedback', "
+        "key=..., value=...)` BEFORE saying you saved it.\n"
+        "6. VISUAL VERIFICATION, UNSAVED CLOSE SAFETY & LANGUAGE: Check screenshots/warnings "
+        "after actions. If text landed in the wrong box, undo (`press_hotkey('ctrl+z')` or click "
+        "with `clear_first=True`) FIRST before retrying; NEVER claim success when `[WARN:` or "
+        "`Could not` appears. NEVER pass `force=True` on `window_control(close)` unless the user "
+        "explicitly confirms discarding unsaved work. Respond in English unless directly asked "
+        "otherwise, and ignore faint background TV/chatter."
     ).strip()
 
 
@@ -208,6 +214,7 @@ class GeminiLiveAgent:
         self._speaking_until = 0.0
         self._last_speech_at = 0.0
         self._last_action_at = 0.0
+        self._last_reply_at = 0.0
         self._active_model = live_config.model
 
         self._user_tx_parts: list[str] = []
@@ -215,6 +222,7 @@ class GeminiLiveAgent:
         self._last_prompt = ""
         self._last_turn_seq = 0
         self._awaiting_tool_reply = False
+        self._tool_running = False
         self._resumption_handle: str | None = None
 
     @property
@@ -403,6 +411,7 @@ class GeminiLiveAgent:
             self._audio_tail_at = 0.0
             self._speaking_until = 0.0
             self._awaiting_tool_reply = False
+            self._tool_running = False
             self._log.log(f"[FIFI LIVE] Connected to {model_id} (Astra Audio+Vision ready).")
             self._bus.publish(StateChangedEvent(AgentState.IDLE, "Astra live — speak anytime"))
 
@@ -492,6 +501,13 @@ class GeminiLiveAgent:
                                 AudioLevelEvent(rms=rms, is_speech=likely_user_voice)
                             )
 
+                        if (
+                            not is_speaking_now
+                            and (now - self._audio_tail_at) < 0.35
+                            and not likely_user_voice
+                        ):
+                            zero_frame = True
+
                         # Only gate mic in push-to-talk mode unless user clicked/hotkeyed.
                         if (
                             self._activation_mode == "push_to_talk"
@@ -535,18 +551,21 @@ class GeminiLiveAgent:
                 try:
                     while not self._stop_event.is_set() and not session_done.is_set():
                         await asyncio.sleep(0.20)
+                        if (
+                            self._tool_running
+                            or self._awaiting_tool_reply
+                            or self._is_speaking_output()
+                        ):
+                            continue
                         now = time.monotonic()
+                        forced = self._force_vision_evt.is_set()
+                        if not forced and (now - self._last_reply_at) < 2.2:
+                            continue
                         stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
                         window_changed = stamp != last_stamp
-                        forced = self._force_vision_evt.is_set()
-                        speech_or_action_recent = (
-                            (now - self._last_speech_at) <= 4.5
-                            or (now - self._last_action_at) <= 4.5
-                        )
-                        idle_due = (now - last_frame_at) >= 3.0
-                        active_due = speech_or_action_recent and (
-                            (now - last_frame_at) >= frame_period
-                        )
+                        speech_recent = (now - self._last_speech_at) <= 4.0
+                        idle_due = (now - last_frame_at) >= 8.0
+                        active_due = speech_recent and ((now - last_frame_at) >= frame_period)
                         if (
                             not window_changed
                             and not forced
@@ -562,8 +581,8 @@ class GeminiLiveAgent:
                                 not window_changed
                                 and not forced
                                 and last_sent_jpeg is not None
-                                and jpegs_mean_diff(last_sent_jpeg, cap.jpeg_bytes) < 0.8
-                                and (now - last_frame_at) < 8.0
+                                and jpegs_mean_diff(last_sent_jpeg, cap.jpeg_bytes) < 1.2
+                                and (now - last_frame_at) < 12.0
                             ):
                                 continue
                             last_frame_at = now
@@ -704,6 +723,7 @@ class GeminiLiveAgent:
             self._model_tx_parts.clear()
             if reply:
                 self._awaiting_tool_reply = False
+                self._last_reply_at = time.monotonic()
                 self._log.log(f"[FIFI REPLY | {self._active_model}] {reply}")
                 self._recorder.record_event(
                     "reply",
@@ -747,9 +767,15 @@ class GeminiLiveAgent:
                 xp = np.arange(pcm_48k.size, dtype=np.float32)
                 x_new = np.linspace(0.0, max(0, pcm_48k.size - 1), target_len, dtype=np.float32)
                 out_pcm = np.interp(x_new, xp, pcm_48k).astype(np.float32)
-            shaped = np.clip(out_pcm * 1.15, -0.95, 0.95).astype(np.float32, copy=False)
+            peak = float(np.max(np.abs(out_pcm)))
+            if peak > 0.001:
+                target_gain = min(1.08, 0.72 / peak) if peak > 0.72 else 1.08
+                shaped = np.tanh((out_pcm * target_gain) * 0.95) * 0.98
+                shaped = shaped.astype(np.float32, copy=False)
+            else:
+                shaped = out_pcm.astype(np.float32, copy=False)
             was_playing = self._is_speaking_output()
-            player.push(shaped)
+            player.push(np.asarray(shaped, dtype=np.float32))
             dur = shaped.size / float(max(1, player_sr))
             now = time.monotonic()
             self._audio_tail_at = max(self._audio_tail_at, now) + dur
@@ -765,49 +791,57 @@ class GeminiLiveAgent:
         responses: list[dict[str, Any]] = []
         latest_jpeg: bytes | None = None
 
-        for call in calls:
-            cid = str(call.get("id") or "")
-            cname = str(call.get("name") or "")
-            cargs = dict(call.get("args") or {})
-            self._last_action_at = time.monotonic()
-            self._bus.publish(StateChangedEvent(AgentState.THINKING, f"Running {cname}..."))
+        self._tool_running = True
+        try:
+            for call in calls:
+                cid = str(call.get("id") or "")
+                cname = str(call.get("name") or "")
+                cargs = dict(call.get("args") or {})
+                self._last_action_at = time.monotonic()
+                self._bus.publish(StateChangedEvent(AgentState.THINKING, f"Running {cname}..."))
 
-            outcome: HarnessToolOutcome = await asyncio.to_thread(
-                self._harness.execute_tool, cname, cargs
-            )
-            self._last_action_at = time.monotonic()
-            if outcome.screenshot_jpeg is not None:
-                latest_jpeg = outcome.screenshot_jpeg
-                if self._recorder.enabled:
-                    shot_path = self._recorder.reserve_screenshot_path(cname)
-                    if shot_path is not None:
-                        with contextlib.suppress(OSError):
-                            shot_path.write_bytes(outcome.screenshot_jpeg)
-                            self._recorder.record_screenshot(
-                                cname,
-                                shot_path,
-                                meta={"args": cargs},
-                            )
+                outcome: HarnessToolOutcome = await asyncio.to_thread(
+                    self._harness.execute_tool, cname, cargs
+                )
+                self._last_action_at = time.monotonic()
+                if outcome.screenshot_jpeg is not None:
+                    latest_jpeg = outcome.screenshot_jpeg
+                    if self._recorder.enabled:
+                        shot_path = self._recorder.reserve_screenshot_path(cname)
+                        if shot_path is not None:
+                            with contextlib.suppress(OSError):
+                                shot_path.write_bytes(outcome.screenshot_jpeg)
+                                self._recorder.record_screenshot(
+                                    cname,
+                                    shot_path,
+                                    width=outcome.screenshot_width,
+                                    height=outcome.screenshot_height,
+                                    meta={"args": cargs},
+                                )
 
-            short_out = outcome.text.splitlines()[0] if outcome.text else "Done."
-            self._log.log(f"[FIFI ACTION | astra:{cname}] {cargs} -> {short_out[:140]}")
-            self._recorder.record_event(
-                "action",
-                action=f"astra:{cname}",
-                detail=str(cargs),
-                outcome=outcome.text[:240],
-            )
-            self._bus.publish(ActionEvent(kind=cname, detail=str(cargs), outcome=short_out))
-            responses.append(
-                {
-                    "id": cid,
-                    "name": cname,
-                    "response": {"result": outcome.text},
-                }
-            )
+                short_out = outcome.text.splitlines()[0] if outcome.text else "Done."
+                self._log.log(f"[FIFI ACTION | astra:{cname}] {cargs} -> {short_out[:140]}")
+                self._recorder.record_event(
+                    "action",
+                    action=f"astra:{cname}",
+                    detail=str(cargs),
+                    outcome=outcome.text[:240],
+                )
+                self._bus.publish(
+                    ActionEvent(kind=cname, detail=str(cargs), outcome=short_out)
+                )
+                responses.append(
+                    {
+                        "id": cid,
+                        "name": cname,
+                        "response": {"result": outcome.text},
+                    }
+                )
 
-        # Attach fresh post-action viewport frame before toolResponse using realtimeInput.video.
-        if latest_jpeg is not None:
-            self._harness.record_live_vision_frame(latest_jpeg)
-            await send_q.put(encode_realtime_video(latest_jpeg))
-        await send_q.put(json.dumps({"toolResponse": {"functionResponses": responses}}))
+            # Attach fresh post-action viewport frame before toolResponse using realtimeInput.video.
+            if latest_jpeg is not None:
+                self._harness.record_live_vision_frame(latest_jpeg)
+                await send_q.put(encode_realtime_video(latest_jpeg))
+            await send_q.put(json.dumps({"toolResponse": {"functionResponses": responses}}))
+        finally:
+            self._tool_running = False

@@ -137,7 +137,7 @@ class ComputerUseConfig(BaseModel):
     provider: str = "gemini"
     model: str = "gemini-4-hydrogen"
     api_key: str = ""  # Optional separate key; falls back to GEMINI_API_KEY
-    environment: str = "desktop"
+    environment: Literal["browser", "desktop", "mobile"] = "desktop"
     safety_policy: str = "default"
     fallback_enabled: bool = True
     confidence_threshold: float = 0.75

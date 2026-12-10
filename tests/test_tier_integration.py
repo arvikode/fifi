@@ -33,8 +33,13 @@ def test_routing_patterns():
 
     for user_input, expected_tier in test_cases:
         decision = route_intent(user_input, None, 0, 0)
-        assert decision.tier.value == expected_tier, f"Failed: {user_input} → {decision.tier.value} (expected {expected_tier})"
-        print(f"✅ {user_input:30} → {decision.tier.value:15} (confidence={decision.confidence:.2f})")
+        assert decision.tier.value == expected_tier, (
+            f"Failed: {user_input} → {decision.tier.value} (expected {expected_tier})"
+        )
+        print(
+            f"✅ {user_input:30} → {decision.tier.value:15} "
+            f"(confidence={decision.confidence:.2f})"
+        )
 
 
 def test_orchestrator_initialization():
@@ -55,12 +60,11 @@ def test_orchestrator_initialization():
 
 def test_computer_use_provider_imports():
     """Test that Computer Use provider can be imported."""
-    try:
-        from fifi.providers.computer_use_gemini import GeminiComputerUseProvider, ComputerUseResult
-        print("✅ Computer Use provider imports successfully")
-    except ImportError as e:
-        print(f"❌ Computer Use provider import failed: {e}")
-        raise
+    from fifi.providers.computer_use_gemini import ComputerUseResult, GeminiComputerUseProvider
+
+    assert GeminiComputerUseProvider is not None
+    assert ComputerUseResult is not None
+    print("✅ Computer Use provider imports successfully")
 
 
 def test_multi_turn_method_exists():
@@ -83,13 +87,12 @@ def test_orchestrator_multi_turn_flag():
         computer_use=None,
     )
 
-    # Test that execute accepts multi_turn parameter
-    # (Will fail without Computer Use provider, but that's expected)
-    try:
-        result = orchestrator.execute("test", multi_turn=False)
-    except:
-        pass  # Expected to fail without providers
-    
+    # Verify execute accepts multi_turn without invoking providers
+    import inspect
+
+    sig = inspect.signature(orchestrator.execute)
+    assert "multi_turn" in sig.parameters
+
     print("✅ Orchestrator accepts multi_turn flag")
 
 

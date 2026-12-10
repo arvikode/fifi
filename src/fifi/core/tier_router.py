@@ -1,4 +1,4 @@
-"""3-tier intent router: CLI (headless) → Desktop (CUA) → Browser (Playwright) → Gemini Computer Use (vision).
+"""3-tier intent router: CLI -> Desktop (CUA) -> Browser (Playwright) -> Computer Use.
 
 Architecture:
     Gemini 4 Live (voice) → Intent Router → 3-tier execution:
@@ -21,7 +21,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from fifi.tools.screen import WindowInfo
+    from fifi.tools.screen import ScreenSnapshot
 
 
 class ExecutionTier(Enum):
@@ -108,8 +108,7 @@ _DESKTOP_GUI_APPS: frozenset[str] = frozenset(
 
 def route_intent(
     user_input: str,
-    *,
-    foreground_window: WindowInfo | None = None,
+    foreground_window: ScreenSnapshot | None = None,
     cua_elements_found: int = 0,
     aria_elements_found: int = 0,
 ) -> RoutingDecision:
@@ -140,11 +139,11 @@ def route_intent(
     # Context awareness: foreground app biases tier selection
     in_browser = (
         foreground_window is not None
-        and foreground_window.process_name.lower() in _BROWSER_PROCESSES
+        and foreground_window.foreground_process.lower() in _BROWSER_PROCESSES
     )
     in_desktop_app = (
         foreground_window is not None
-        and foreground_window.process_name.lower() in _DESKTOP_GUI_APPS
+        and foreground_window.foreground_process.lower() in _DESKTOP_GUI_APPS
     )
 
     # Tier 4: Computer Use (spatial) - check early to override labeled-UI tiers

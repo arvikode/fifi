@@ -34,9 +34,11 @@ from fifi.tools.apps import close_desktop_app, open_desktop_app
 from fifi.tools.cua_bridge import CuaDriverBridge
 from fifi.tools.desktop_harness import (
     _dpi_aware_context,
+    _focus_hwnd,
     control_desktop_window,
     execute_calculator_via_uia,
     focus_window_reliable,
+    list_matching_windows,
     send_desktop_hotkey,
 )
 from fifi.tools.mcp_bridge import MCPToolBridge
@@ -141,6 +143,8 @@ class HarnessToolOutcome:
     screenshot_jpeg: bytes | None = None
     viewport_summary: str = ""
     blocked_captcha: bool = False
+    screenshot_width: int = 0
+    screenshot_height: int = 0
 
 
 def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
@@ -547,6 +551,15 @@ _MULTI_SCROLL_CUE_RE = re.compile(
     r"far|row|pages|lot|continuously|again|further|all the way)\b",
     re.IGNORECASE,
 )
+_FORCE_CLOSE_CONFIRM_RE = re.compile(
+    r"\b(don'?t save|dont save|do not save|discard|without saving|"
+    r"force\s*close|kill\s*it|close\s+anyway|yes\b.*\bclose|confirm)\b",
+    re.IGNORECASE,
+)
+_AFFIRMATIVE_REPLY_RE = re.compile(
+    r"^\s*(?:yes|yeah|yep|yup|sure|go ahead|do it|ok|okay|please)[.!]?\s*$",
+    re.IGNORECASE,
+)
 _FLASH_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
@@ -784,72 +797,120 @@ def refine_click_target_via_flash(
             http.close()
 
 
+_CHROME_TAB_ALIASES: dict[str, tuple[str, ...]] = {
+    "gmail": ("gmail", "inbox", "mail"),
+    "inbox": ("inbox", "gmail", "mail"),
+    "mail": ("gmail", "inbox", "mail"),
+    "yt": ("youtube",),
+    "youtube": ("youtube",),
+    "ai studio": ("ai studio", "aistudio"),
+}
+
+
+def _enumerate_chrome_tabs_via_uia() -> list[tuple[int, str, Any]]:
+    """Collect `(hwnd, tab_title, uia_node)` across all visible Chrome windows."""
+    if sys.platform != "win32":
+        return []
+    wins = list_matching_windows("chrome")
+    if not wins:
+        hwnd = focus_window_reliable("chrome")
+        if hwnd:
+            wins = [(hwnd, "", "chrome.exe")]
+    if not wins:
+        return []
+
+    found: list[tuple[int, str, Any]] = []
+    seen_keys: set[tuple[int, str]] = set()
+    skip_types = {
+        "DocumentControl",
+        "ToolBarControl",
+        "ScrollBarControl",
+        "StatusBarControl",
+        "MenuBarControl",
+    }
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            for hwnd, _wtitle, _proc in wins[:4]:
+                root = auto.ControlFromHandle(hwnd)
+                if root is None:
+                    continue
+                queue_nodes: list[tuple[Any, int]] = [(root, 0)]
+                visited = 0
+                while queue_nodes and visited < 600:
+                    node, depth = queue_nodes.pop(0)
+                    visited += 1
+                    ctype = str(getattr(node, "ControlTypeName", "") or "")
+                    cname = str(getattr(node, "Name", "") or "").strip()
+                    if ctype == "TabItemControl" and cname:
+                        key = (hwnd, cname)
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            found.append((hwnd, cname, node))
+                    elif depth < 14 and ctype not in skip_types:
+                        with contextlib.suppress(Exception):
+                            for child in node.GetChildren():
+                                queue_nodes.append((child, depth + 1))
+    except Exception:
+        return found
+    return found
+
+
 def _switch_chrome_tab_via_uia(
     query: str,
     click_fn: Callable[[int, int, str, int], bool],
 ) -> str | None:
-    """Switch directly to a named Chrome tab via shallow Windows UIA TabItem lookup."""
+    """Switch to a matching Chrome tab across open Chrome windows via Windows UIA."""
     if sys.platform != "win32":
-        return None
-    hwnd = focus_window_reliable("chrome")
-    if not hwnd:
         return None
     raw_q = query.strip().lower()
     if raw_q in {"", "next", "prev", "previous", "other"} or raw_q.isdigit():
         return None
-
-    alias_terms: dict[str, tuple[str, ...]] = {
-        "gmail": ("gmail", "inbox", "mail"),
-        "inbox": ("inbox", "gmail", "mail"),
-        "mail": ("gmail", "inbox", "mail"),
-        "yt": ("youtube",),
-        "youtube": ("youtube",),
-        "ai studio": ("ai studio", "aistudio"),
-    }
-    needles = alias_terms.get(raw_q, (raw_q,))
-    try:
-        import uiautomation as auto
-
-        tabs: list[tuple[str, Any]] = []
-        with auto.UIAutomationInitializerInThread():
-            root = auto.ControlFromHandle(hwnd)
-            if root is None:
-                return None
-            queue_nodes: list[tuple[Any, int]] = [(root, 0)]
-            visited = 0
-            while queue_nodes and visited < 180:
-                node, depth = queue_nodes.pop(0)
-                visited += 1
-                ctype = str(getattr(node, "ControlTypeName", "") or "")
-                cname = str(getattr(node, "Name", "") or "").strip()
-                if ctype == "TabItemControl" and cname:
-                    tabs.append((cname, node))
-                elif depth < 6 and ctype not in {"DocumentControl", "CustomControl"}:
-                    with contextlib.suppress(Exception):
-                        for child in node.GetChildren():
-                            queue_nodes.append((child, depth + 1))
-
-            if not tabs:
-                return None
-            for tab_name, tab_node in tabs:
-                low_name = tab_name.lower()
-                if any(n in low_name for n in needles):
-                    with contextlib.suppress(Exception):
-                        sel = tab_node.GetSelectionItemPattern()
-                        if sel is not None:
-                            sel.Select()
-                            return f"Switched Chrome tab to '{tab_name}'."
-                    with contextlib.suppress(Exception):
-                        rc = tab_node.BoundingRectangle
-                        if rc and rc.width() > 4 and rc.height() > 4:
-                            cx = int((rc.left + rc.right) // 2)
-                            cy = int((rc.top + rc.bottom) // 2)
-                            if click_fn(cx, cy, "left", 1):
-                                return f"Switched Chrome tab to '{tab_name}'."
-            titles = ", ".join(t[0][:36] for t in tabs[:7])
-            return f"No open Chrome tab matched {query!r}. Open tabs: {titles}."
-    except Exception:
+    needles = _CHROME_TAB_ALIASES.get(raw_q, (raw_q,))
+    tabs = _enumerate_chrome_tabs_via_uia()
+    if not tabs:
         return None
+
+    matches: list[tuple[int, str, Any]] = [
+        (hwnd, tab_name, tab_node)
+        for hwnd, tab_name, tab_node in tabs
+        if any(n in tab_name.lower() for n in needles)
+    ]
+    if len(matches) >= 2:
+        exact = [m for m in matches if m[1].lower() == raw_q]
+        if len(exact) == 1:
+            matches = exact
+        else:
+            choices = "; ".join(f"[{i + 1}] {m[1][:48]}" for i, m in enumerate(matches[:5]))
+            return (
+                f"Found {len(matches)} open Chrome tabs matching {query!r}: {choices}. "
+                "Ask the user which tab they want before switching or opening a new page."
+            )
+
+    if len(matches) == 1:
+        hwnd, tab_name, tab_node = matches[0]
+        with contextlib.suppress(Exception):
+            _focus_hwnd(hwnd)
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                sel = tab_node.GetSelectionItemPattern()
+                if sel is not None:
+                    sel.Select()
+                    return f"Switched Chrome tab to '{tab_name}'."
+                rc = tab_node.BoundingRectangle
+                if rc and rc.width() > 4 and rc.height() > 4:
+                    cx = int((rc.left + rc.right) // 2)
+                    cy = int((rc.top + rc.bottom) // 2)
+                    if click_fn(cx, cy, "left", 1):
+                        return f"Switched Chrome tab to '{tab_name}'."
+        except Exception:
+            pass
+
+    titles = ", ".join(t[1][:40] for t in tabs[:8])
+    return f"No open Chrome tab matched {query!r}. Open tabs: {titles}."
 
 
 def astra_tool_definitions() -> list[ToolDefinition]:
@@ -1013,10 +1074,11 @@ def astra_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="browser_action",
             description=(
-                "PREFERRED way to control Chrome: open_url (top-level sites like youtube.com or "
-                "gmail.com — NEVER guess deep /watch?v= video URLs; use click_screen on visible "
-                "videos!), search_youtube, search_web, back, forward, refresh, new_tab, close_tab, "
-                "switch_tab (finds tab by name like 'Gmail' or 'Inbox')."
+                "PREFERRED way to control Chrome: list_tabs (check open tabs first!), "
+                "switch_tab (finds tab by name like 'Gmail' or 'Inbox'), open_url (top-level "
+                "sites like youtube.com or gmail.com — NEVER guess deep /watch?v= video URLs; "
+                "use click_screen on visible videos!), search_youtube, search_web, back, "
+                "forward, refresh, new_tab, close_tab."
             ),
             parameters={
                 "type": "object",
@@ -1024,8 +1086,8 @@ def astra_tool_definitions() -> list[ToolDefinition]:
                     "action": {
                         "type": "string",
                         "description": (
-                            "open_url, search_youtube, search_web, back, forward, refresh, "
-                            "new_tab, close_tab, or switch_tab"
+                            "list_tabs, switch_tab, open_url, search_youtube, search_web, "
+                            "back, forward, refresh, new_tab, or close_tab"
                         ),
                     },
                     "value": {
@@ -1216,6 +1278,7 @@ class AstraHarness:
         self._turn_seq = 0
         self._last_user_prompt = ""
         self._turn_scroll_counts: dict[str, int] = {}
+        self._pending_force_close: dict[str, float] = {}
         self._last_live_jpeg: bytes | None = None
         self._last_skill_context_key = ""
 
@@ -1416,6 +1479,8 @@ class AstraHarness:
                 text=f"{summary}{cua_tree}{skill_hint}",
                 screenshot_jpeg=cap.jpeg_bytes if cap else None,
                 viewport_summary=summary,
+                screenshot_width=cap.width if cap else 0,
+                screenshot_height=cap.height if cap else 0,
             )
 
         if name == "click_screen":
@@ -1506,6 +1571,8 @@ class AstraHarness:
                 text=f"{msg}{warn_note}{skill_hint}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if name == "drag_screen":
@@ -1535,6 +1602,8 @@ class AstraHarness:
                 text=f"{msg}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if name == "scroll_screen":
@@ -1558,6 +1627,8 @@ class AstraHarness:
                         ),
                         screenshot_jpeg=cur.jpeg_bytes if cur else None,
                         viewport_summary=summary,
+                        screenshot_width=cur.width if cur else 0,
+                        screenshot_height=cur.height if cur else 0,
                     )
                 self._turn_scroll_counts[direction] = done_count + 1
             px, py, _pre = self._safe_click_bounds(x_val, y_val)
@@ -1575,6 +1646,8 @@ class AstraHarness:
                 text=msg,
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if name == "type_text":
@@ -1654,6 +1727,8 @@ class AstraHarness:
                     ),
                     screenshot_jpeg=post_focus.jpeg_bytes if post_focus else None,
                     viewport_summary=summary,
+                    screenshot_width=post_focus.width if post_focus else 0,
+                    screenshot_height=post_focus.height if post_focus else 0,
                 )
 
             if clear_first:
@@ -1735,6 +1810,8 @@ class AstraHarness:
                 ),
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if name == "press_hotkey":
@@ -1746,6 +1823,8 @@ class AstraHarness:
                 text=msg,
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=self.describe_viewport_and_apps(),
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if name == "media_control":
@@ -1776,6 +1855,8 @@ class AstraHarness:
             return HarnessToolOutcome(
                 text=res,
                 screenshot_jpeg=post.jpeg_bytes if post else None,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if name == "web_research":
@@ -1956,9 +2037,29 @@ class AstraHarness:
                 return alias
         return ""
 
+    def _should_use_playwright_mcp(self) -> bool:
+        """Only route to Playwright MCP when attached to user Chrome or already active."""
+        if self._mcp is None or not self._mcp.playwright_enabled:
+            return False
+        return self._mcp.playwright_active or self._mcp.can_reuse_existing_chrome()
+
     def _handle_browser_action(self, raw_action: str, value: str) -> HarnessToolOutcome:
         act = raw_action.strip().lower().replace("-", "_").replace(" ", "_")
-        use_pw = self._mcp is not None and self._mcp.playwright_enabled
+        use_pw = self._should_use_playwright_mcp()
+
+        if act == "list_tabs":
+            tabs = _enumerate_chrome_tabs_via_uia()
+            if tabs:
+                summary_tabs = "; ".join(f"[{i + 1}] {t[1][:52]}" for i, t in enumerate(tabs[:10]))
+                return HarnessToolOutcome(
+                    text=f"Open Chrome tabs: {summary_tabs}\n{self.describe_viewport_and_apps()}"
+                )
+            if use_pw and self._mcp is not None:
+                listed = self._mcp.call_tool("browser_tabs", {"action": "list"})
+                return HarnessToolOutcome(text=f"{listed}\n{self.describe_viewport_and_apps()}")
+            return HarnessToolOutcome(
+                text=f"No Chrome tabs detected right now.\n{self.describe_viewport_and_apps()}"
+            )
 
         if act in {"open_url", "search_youtube", "search_web"}:
             url = self._build_url(act, value)
@@ -1974,6 +2075,8 @@ class AstraHarness:
                     text=f"Navigated Chrome to {urllib.parse.urlparse(url).netloc}.\n{summary}",
                     screenshot_jpeg=post.jpeg_bytes if post else None,
                     viewport_summary=summary,
+                    screenshot_width=post.width if post else 0,
+                    screenshot_height=post.height if post else 0,
                 )
             _hwnd, fg_title, fg_proc, _ = self._fg_fn()
             focused_hwnd = focus_window_reliable("chrome")
@@ -1986,9 +2089,16 @@ class AstraHarness:
             # Reuse an existing matching Chrome tab for direct URLs (Gmail, YouTube, GitHub...).
             if act == "open_url" and focused_hwnd:
                 tab_alias = self._infer_tab_alias_for_url(url)
-                if tab_alias and tab_alias not in fg_title.lower():
+                alias_words = _CHROME_TAB_ALIASES.get(tab_alias, (tab_alias,)) if tab_alias else ()
+                already_on_tab = bool(
+                    tab_alias and any(w in fg_title.lower() for w in alias_words)
+                )
+                if tab_alias and not already_on_tab:
                     switched = self._tab_switch_fn(tab_alias)
-                    if switched is not None and switched.startswith("Switched Chrome tab"):
+                    if switched is not None and (
+                        switched.startswith("Switched Chrome tab")
+                        or switched.startswith("Found ")
+                    ):
                         time.sleep(0.18)
                         post = self._capture_fn()
                         summary = self.describe_viewport_and_apps()
@@ -1997,6 +2107,8 @@ class AstraHarness:
                             text=f"{switched}{skill_hint}\n{summary}",
                             screenshot_jpeg=post.jpeg_bytes if post else None,
                             viewport_summary=summary,
+                            screenshot_width=post.width if post else 0,
+                            screenshot_height=post.height if post else 0,
                         )
 
             # On YouTube, type cleanly inside YouTube's on-page Search bar before reloading URLs.
@@ -2046,6 +2158,8 @@ class AstraHarness:
                                 ),
                                 screenshot_jpeg=post.jpeg_bytes if post else None,
                                 viewport_summary=summary,
+                                screenshot_width=post.width if post else 0,
+                                screenshot_height=post.height if post else 0,
                             )
 
             if was_already_open and "new tab" not in fg_title.lower() and (
@@ -2072,27 +2186,51 @@ class AstraHarness:
                 text=f"Opened {host} in Chrome.{skill_hint}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
                 viewport_summary=summary,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
         if act == "switch_tab":
-            if value.strip():
-                uia_msg = self._tab_switch_fn(value)
+            clean_val = value.strip()
+            if clean_val and clean_val.lower() not in {"next", "prev", "previous", "other"}:
+                uia_msg = self._tab_switch_fn(clean_val)
                 if uia_msg is not None:
                     time.sleep(0.20)
                     post = self._capture_fn()
+                    summary = self.describe_viewport_and_apps()
                     return HarnessToolOutcome(
-                        text=f"{uia_msg}\n{self.describe_viewport_and_apps()}",
+                        text=f"{uia_msg}\n{summary}",
                         screenshot_jpeg=post.jpeg_bytes if post else None,
-                        viewport_summary=self.describe_viewport_and_apps(),
+                        viewport_summary=summary,
+                        screenshot_width=post.width if post else 0,
+                        screenshot_height=post.height if post else 0,
                     )
-            if value.strip().isdigit() and 1 <= int(value.strip()) <= 8:
-                msg = send_desktop_hotkey(f"ctrl+{value.strip()}")
+            if clean_val.isdigit() and 1 <= int(clean_val) <= 8:
+                msg = send_desktop_hotkey(f"ctrl+{clean_val}")
                 time.sleep(0.20)
                 post = self._capture_fn()
+                summary = self.describe_viewport_and_apps()
                 return HarnessToolOutcome(
-                    text=f"{msg}\n{self.describe_viewport_and_apps()}",
+                    text=f"{msg}\n{summary}",
                     screenshot_jpeg=post.jpeg_bytes if post else None,
-                    viewport_summary=self.describe_viewport_and_apps(),
+                    viewport_summary=summary,
+                    screenshot_width=post.width if post else 0,
+                    screenshot_height=post.height if post else 0,
+                )
+            if not use_pw and clean_val and clean_val.lower() not in {
+                "next",
+                "prev",
+                "previous",
+                "other",
+            }:
+                summary = self.describe_viewport_and_apps()
+                return HarnessToolOutcome(
+                    text=(
+                        f"Could not read open Chrome tabs to match {value!r}. "
+                        "Inspect the screenshot or ask the user which tab to open.\n"
+                        f"{summary}"
+                    ),
+                    viewport_summary=summary,
                 )
 
         if use_pw and self._mcp is not None:
@@ -2121,31 +2259,40 @@ class AstraHarness:
                 return HarnessToolOutcome(text=blocker, blocked_captcha=True)
             time.sleep(0.35)
             post = self._capture_fn()
+            summary = self.describe_viewport_and_apps()
             return HarnessToolOutcome(
                 text=f"Completed browser {act}.",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
-                viewport_summary=self.describe_viewport_and_apps(),
+                viewport_summary=summary,
+                screenshot_width=post.width if post else 0,
+                screenshot_height=post.height if post else 0,
             )
 
-        hotkey_map = {
-            "back": "alt+left",
-            "forward": "alt+right",
-            "refresh": "f5",
-            "reload": "f5",
-            "new_tab": "ctrl+t",
-            "close_tab": "ctrl+w",
-            "switch_tab": "ctrl+tab",
-        }
-        hk = hotkey_map.get(act)
+        if act == "switch_tab" and value.strip().lower() in {"prev", "previous"}:
+            hk: str | None = "ctrl+shift+tab"
+        else:
+            hotkey_map = {
+                "back": "alt+left",
+                "forward": "alt+right",
+                "refresh": "f5",
+                "reload": "f5",
+                "new_tab": "ctrl+t",
+                "close_tab": "ctrl+w",
+                "switch_tab": "ctrl+tab",
+            }
+            hk = hotkey_map.get(act)
         if hk is None:
             return HarnessToolOutcome(text=f"Unknown browser_action '{raw_action}'.")
         msg = send_desktop_hotkey(hk)
         time.sleep(0.22)
         post = self._capture_fn()
+        summary = self.describe_viewport_and_apps()
         return HarnessToolOutcome(
             text=msg,
             screenshot_jpeg=post.jpeg_bytes if post else None,
-            viewport_summary=self.describe_viewport_and_apps(),
+            viewport_summary=summary,
+            screenshot_width=post.width if post else 0,
+            screenshot_height=post.height if post else 0,
         )
 
     @staticmethod
@@ -2203,15 +2350,36 @@ class AstraHarness:
                 else f"Could not find open window matching {target!r}."
             )
         elif act == "close":
+            close_target = target or "active"
+            app_key = close_target.strip().lower()
+            now_mono = time.monotonic()
+            pending_ts = self._pending_force_close.get(app_key)
+            has_pending = pending_ts is not None and (now_mono - pending_ts) <= 120.0
+            confirmed_discard = bool(_FORCE_CLOSE_CONFIRM_RE.search(self._last_user_prompt))
+            confirmed_pending = has_pending and bool(
+                _AFFIRMATIVE_REPLY_RE.match(self._last_user_prompt)
+            )
+            allow_force = bool(force) and (confirmed_discard or confirmed_pending)
+
             if (
-                target.lower() in {"chrome", "browser"}
-                and self._mcp
-                and self._mcp.playwright_enabled
+                close_target.lower() in {"chrome", "browser", "google chrome"}
+                and self._mcp is not None
+                and self._mcp.playwright_active
             ):
                 self._mcp.call_tool("browser_close", {})
-                res = "Closed Chrome."
+            if close_target.lower() in {"chrome", "browser", "google chrome"}:
+                if sys.platform == "win32" and not list_matching_windows("chrome"):
+                    self._pending_force_close.pop(app_key, None)
+                    res = "Closed Chrome."
+                else:
+                    res = close_desktop_app("chrome", force=allow_force)
             else:
-                res = close_desktop_app(target or "active", force=force)
+                res = close_desktop_app(close_target, force=allow_force)
+
+            if "still open" in res.lower():
+                self._pending_force_close[app_key] = now_mono
+            else:
+                self._pending_force_close.pop(app_key, None)
         elif act in {
             "maximize",
             "minimize",
@@ -2227,8 +2395,11 @@ class AstraHarness:
 
         time.sleep(0.22)
         post = self._capture_fn()
+        summary = self.describe_viewport_and_apps()
         return HarnessToolOutcome(
-            text=f"{res}\n{self.describe_viewport_and_apps()}",
+            text=f"{res}\n{summary}",
             screenshot_jpeg=post.jpeg_bytes if post else None,
-            viewport_summary=self.describe_viewport_and_apps(),
+            viewport_summary=summary,
+            screenshot_width=post.width if post else 0,
+            screenshot_height=post.height if post else 0,
         )

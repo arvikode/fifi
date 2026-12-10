@@ -320,7 +320,7 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     assert vad_cfg["silenceDurationMs"] == 750
     voice_cfg = setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
     assert "Aoede" in voice_cfg["voiceName"]
-    assert "LIVE VISION" in build_astra_system_prompt()
+    assert "OBSERVE FIRST BEFORE ACTING" in build_astra_system_prompt()
 
     async def _inline_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)
@@ -437,10 +437,9 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     )
     app = FifiDesktopApp(cfg)
     try:
-        assert app._use_astra_live is True
-        assert app._mcp_bridge is None
-        assert app._live_agent is not None
-        assert app._tts is None
+        assert isinstance(app._live_agent, GeminiLiveAgent)
+        assert app._screen is not None
+        assert app._orchestrator is not None
         assert app._gesture_pipeline.enabled is False
     finally:
         if app._astra_harness is not None:

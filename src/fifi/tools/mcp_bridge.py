@@ -16,13 +16,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from mcp.types import CallToolResult
+
+if TYPE_CHECKING:
+    from mcp import StdioServerParameters
+    from mcp.types import CallToolResult
 
 from fifi.config import MCPConfig
 from fifi.providers.base import ToolDefinition
@@ -1164,6 +1165,9 @@ class _MCPServerRunner:
             self._task = loop.create_task(self._run(), name=f"fifi-mcp-{self._spec.name}")
 
     async def _run(self) -> None:
+        from mcp import ClientSession
+        from mcp.client.stdio import stdio_client
+
         try:
             async with (
                 stdio_client(self._spec.params) as (read_s, write_s),
@@ -1470,6 +1474,8 @@ class MCPToolBridge:
         return cfg_path
 
     def _build_spec(self, server: Literal["playwright", "windows"]) -> _ServerSpec | None:
+        from mcp import StdioServerParameters
+
         if server == "playwright":
             if not (self._config.enabled and self._config.playwright_enabled):
                 return None
@@ -1619,6 +1625,14 @@ class MCPToolBridge:
             and self._config.windows_enabled
             and sys.platform == "win32"
         )
+
+    def can_reuse_existing_chrome(self) -> bool:
+        """Return True if Playwright MCP can attach to the user's running Chrome."""
+        if not self.playwright_enabled or self._config.playwright_headless:
+            return False
+        if self._config.playwright_use_extension:
+            return True
+        return _cdp_endpoint_reachable(self._config.playwright_cdp_url)
 
     def ensure_started(self, server: Literal["playwright", "windows"]) -> bool:
         """Start the requested MCP stdio server lazily and confirm tool handshake succeeds."""

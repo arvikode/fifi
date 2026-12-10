@@ -1,12 +1,12 @@
-"""3-Tier orchestrator: Routes actions through CLI → Desktop (CUA) → Browser (Playwright) → Gemini Computer Use."""
+"""3-Tier orchestrator: CLI -> Desktop (CUA) -> Browser (Playwright) -> Computer Use."""
 
 from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from fifi.core.tier_router import ExecutionTier, RoutingDecision, route_intent
+from fifi.core.tier_router import ExecutionTier, route_intent
 
 if TYPE_CHECKING:
     from fifi.core.session_log import SessionLogger
@@ -46,7 +46,7 @@ class TierOrchestrator:
     def __init__(
         self,
         *,
-        screen_engine: ScreenAwarenessEngine,
+        screen_engine: ScreenAwarenessEngine | None = None,
         cua_bridge: CuaDriverBridge | None = None,
         mcp_bridge: MCPToolBridge | None = None,
         astra_harness: AstraHarness | None = None,
@@ -89,21 +89,27 @@ class TierOrchestrator:
         Returns:
             TierExecutionResult with success, output, tier used, error.
         """
-        # Get context
-        fg_window = self._screen.get_foreground_window_info()
+        fg_window = self._screen.latest() if self._screen is not None else None
         cua_count = 0
         aria_count = 0
 
         # Count CUA elements
-        if self._cua is not None and self._cua.available:
+        if (
+            self._cua is not None
+            and self._cua.available
+            and fg_window is not None
+            and fg_window.foreground_hwnd
+        ):
             with contextlib.suppress(Exception):
-                elements = self._cua.list_elements(max_items=100)
-                cua_count = len(elements)
+                tree = self._cua.inspect_window_tree(
+                    fg_window.foreground_hwnd, max_elements=100
+                )
+                cua_count = len([ln for ln in tree.splitlines() if ln.strip()])
 
         # Count ARIA elements (if browser active)
         if self._mcp is not None and fg_window is not None:
             with contextlib.suppress(Exception):
-                if "chrome" in fg_window.process_name.lower():
+                if "chrome" in fg_window.foreground_process.lower():
                     # Rough estimate from MCP snapshot
                     aria_count = 50  # Assume browser has ARIA elements
 
@@ -116,14 +122,9 @@ class TierOrchestrator:
         )
 
         if self._log:
-            self._log.log_action(
-                "tier_orchestrator:route",
-                {
-                    "intent": user_input[:80],
-                    "tier": decision.tier.value,
-                    "confidence": decision.confidence,
-                    "reason": decision.reason,
-                },
+            self._log.log(
+                f"[TIER ROUTE] intent={user_input[:80]!r} tier={decision.tier.value} "
+                f"conf={decision.confidence:.2f}"
             )
 
         # Execute in primary tier
@@ -132,11 +133,12 @@ class TierOrchestrator:
         # Fallback if primary tier failed and fallback is specified
         if not result.success and decision.fallback_tier is not None:
             if self._log:
-                self._log.log_action(
-                    "tier_orchestrator:fallback",
-                    {"from": decision.tier.value, "to": decision.fallback_tier.value},
+                self._log.log(
+                    f"[TIER FALLBACK] {decision.tier.value} -> {decision.fallback_tier.value}"
                 )
-            fallback_result = self._execute_tier(decision.fallback_tier, user_input, screenshot, multi_turn=multi_turn)
+            fallback_result = self._execute_tier(
+                decision.fallback_tier, user_input, screenshot, multi_turn=multi_turn
+            )
             if fallback_result.success:
                 return TierExecutionResult(
                     success=True,

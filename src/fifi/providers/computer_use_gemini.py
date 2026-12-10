@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import io
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -75,7 +73,7 @@ class GeminiComputerUseProvider:
 
         Args:
             api_key: API key for Computer Use provider.
-            model: Model code (gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash, claude-3-5-sonnet-20241022).
+            model: Model code (gemini-4-hydrogen, gemini-4-neon, or claude-3-5-sonnet-20241022).
             environment: Target environment (browser, desktop, mobile).
             safety_policy: Safety policy category (default, restricted, permissive).
             log: Optional session logger.
@@ -168,9 +166,9 @@ class GeminiComputerUseProvider:
             }
 
             if self._log:
-                self._log.log_action(
-                    f"computer_use:create_interaction[{self._environment}]",
-                    {"model": self._model, "prompt": user_prompt[:80]},
+                self._log.log(
+                    f"[COMPUTER USE] create_interaction[{self._environment}] "
+                    f"model={self._model} prompt={user_prompt[:80]!r}"
                 )
 
             try:
@@ -187,9 +185,7 @@ class GeminiComputerUseProvider:
                 data = resp.json()
             except httpx.HTTPError as e:
                 if self._log:
-                    self._log.log_error(
-                        "computer_use:http_error", {"error": str(e), "status": getattr(e, "response", None)}
-                    )
+                    self._log.log(f"[COMPUTER USE ERROR] http_error: {e}")
                 raise RuntimeError(f"Gemini Computer Use API error: {e}") from e
 
             self._interaction_id = data.get("interaction_id")
@@ -208,13 +204,9 @@ class GeminiComputerUseProvider:
         result = self._parse_response(data)
 
         if self._log:
-            self._log.log_action(
-                "computer_use:planned_action",
-                {
-                    "action": result.action,
-                    "intent": result.intent,
-                    "safety": result.safety_decision,
-                },
+            self._log.log(
+                f"[COMPUTER USE] planned_action={result.action} "
+                f"intent={result.intent[:80]!r} safety={result.safety_decision}"
             )
 
         return result
@@ -230,7 +222,6 @@ class GeminiComputerUseProvider:
         tool_calls = last_msg.get("tool_calls", [])
         if not tool_calls:
             # Model may have finished task with text response
-            text_content = last_msg.get("content", "")
             return ComputerUseResult(
                 action="wait",
                 intent="Task appears complete",
@@ -290,12 +281,12 @@ class GeminiComputerUseProvider:
             end_y_norm=end_y_norm,
             text=text,
             key=key,
-            button=button,  # type: ignore[arg-type]
+            button=button,
             clicks=clicks,
-            scroll_direction=scroll_direction,  # type: ignore[arg-type]
+            scroll_direction=scroll_direction,
             scroll_amount=scroll_amount,
             wait_ms=wait_ms,
-            safety_decision=safety_verdict,  # type: ignore[arg-type]
+            safety_decision=safety_verdict,
             safety_category=safety_category,
             is_complete=False,
         )
@@ -336,7 +327,7 @@ class GeminiComputerUseProvider:
 
         for turn in range(max_turns):
             if self._log:
-                self._log.log_action(f"computer_use:turn_{turn+1}", {"total": max_turns})
+                self._log.log(f"[COMPUTER USE] turn={turn + 1}/{max_turns}")
 
             # Capture current screenshot (after first turn)
             if turn > 0:
@@ -344,7 +335,7 @@ class GeminiComputerUseProvider:
                 capture = capture_viewport_screenshot(max_width=1280, quality=85)
                 if capture is None:
                     if self._log:
-                        self._log.log_error("computer_use:screenshot_failed", {})
+                        self._log.log("[COMPUTER USE ERROR] screenshot_failed")
                     break
                 screenshot = capture.jpeg_bytes
                 viewport_width = capture.width
@@ -354,29 +345,29 @@ class GeminiComputerUseProvider:
             try:
                 result = self.plan_action(
                     screenshot=screenshot,
-                    user_prompt=user_prompt if turn == 0 else "",  # Only send prompt on first turn
+                    user_prompt=user_prompt if turn == 0 else "",
                     viewport_width=viewport_width,
                     viewport_height=viewport_height,
                     previous_actions=actions if turn > 0 else None,
                 )
             except Exception as e:
                 if self._log:
-                    self._log.log_error("computer_use:plan_failed", {"turn": turn, "error": str(e)})
+                    self._log.log(f"[COMPUTER USE ERROR] plan_failed turn={turn}: {e}")
                 break
 
             # Check if task is complete
             if result.is_complete:
                 if self._log:
-                    self._log.log_action("computer_use:task_complete", {"turns": turn + 1})
+                    self._log.log(f"[COMPUTER USE] task_complete turns={turn + 1}")
                 break
 
             # Execute action
             exec_result = execute_computer_use_action(result, viewport_width, viewport_height)
             if not exec_result["success"]:
                 if self._log:
-                    self._log.log_error(
-                        "computer_use:exec_failed",
-                        {"turn": turn, "action": result.action, "error": exec_result["error"]},
+                    self._log.log(
+                        f"[COMPUTER USE ERROR] exec_failed turn={turn} "
+                        f"action={result.action}: {exec_result['error']}"
                     )
                 break
 
@@ -388,7 +379,7 @@ class GeminiComputerUseProvider:
                     on_action(result)
                 except Exception as e:
                     if self._log:
-                        self._log.log_error("computer_use:callback_failed", {"error": str(e)})
+                        self._log.log(f"[COMPUTER USE ERROR] callback_failed: {e}")
 
             # Brief pause before next turn
             time.sleep(0.5)
@@ -453,9 +444,9 @@ def execute_computer_use_action(
         elif result.action == "key_press":
             if not result.key:
                 return {"success": False, "error": "No key specified"}
-            from fifi.tools.screen import send_hotkey
+            from fifi.tools.desktop_harness import send_desktop_hotkey
 
-            send_hotkey(result.key)
+            send_desktop_hotkey(result.key)
             return {"success": True, "error": None}
 
         elif result.action == "scroll":

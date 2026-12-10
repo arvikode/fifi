@@ -9,12 +9,21 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 def test_imports():
     """Test all critical imports."""
     print("Testing imports...")
-    
+
     from fifi.config import ComputerUseConfig
-    from fifi.core.tier_router import route_intent, ExecutionTier
     from fifi.core.tier_orchestrator import TierOrchestrator
-    from fifi.providers.computer_use_gemini import GeminiComputerUseProvider, ComputerUseResult
-    
+    from fifi.core.tier_router import ExecutionTier, route_intent
+    from fifi.providers.computer_use_gemini import ComputerUseResult, GeminiComputerUseProvider
+
+    imported = (
+        ComputerUseConfig,
+        route_intent,
+        ExecutionTier,
+        TierOrchestrator,
+        GeminiComputerUseProvider,
+        ComputerUseResult,
+    )
+    assert all(item is not None for item in imported)
     print("✅ All imports successful")
 
 
@@ -36,7 +45,7 @@ def test_config():
     from fifi.config import ComputerUseConfig
     
     config = ComputerUseConfig()
-    assert config.enabled == True
+    assert config.enabled
     assert config.model == "gemini-4-hydrogen"
     assert config.max_turns == 50
     print(f"✅ Config works: model={config.model}, max_turns={config.max_turns}")

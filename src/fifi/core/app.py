@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -17,7 +17,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from fifi.audio.capture import MicStream, list_input_devices, play_wake_chime
-from fifi.audio.speaker import SpeakerVerifier, WindowsAudioMeter
+from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import FifiConfig
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.memory import UserMemoryStore
@@ -42,7 +42,11 @@ from fifi.events import (
 from fifi.live import GeminiLiveAgent
 from fifi.tools.astra_harness import AstraHarness
 from fifi.tools.cua_bridge import CuaDriverBridge
-from fifi.tools.mcp_bridge import MCPToolBridge
+from fifi.tools.screen import ScreenAwarenessEngine
+
+if TYPE_CHECKING:
+    from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
+    from fifi.tools.mcp_bridge import MCPToolBridge
 from fifi.ui.overlay import OverlayWindow
 from fifi.ui.tray import FifiTray
 from fifi.vision import (
@@ -80,21 +84,28 @@ class FifiDesktopApp:
             os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
         )
         fifi_dir = local_app_data / "fifi"
-        self._skills = SkillKnowledgeStore(custom_dir=fifi_dir / "skills")
+        self._skills = SkillKnowledgeStore(user_dir=fifi_dir / "skills")
         self._notes = NoteManager(notes_dir=fifi_dir / "notes")
         self._improvements = ImprovementStore(path=fifi_dir / "improvement_queue.jsonl")
 
         self._audio_meter = WindowsAudioMeter()
-        self._speaker_verifier = SpeakerVerifier()
         self._mic = MicStream(
             sample_rate=config.audio.sample_rate,
             chunk_samples=config.audio.chunk_samples,
             device_index=config.audio.device_index,
         )
+        from fifi.tools.mcp_bridge import MCPToolBridge
+
         self._mcp_bridge: MCPToolBridge | None = (
             MCPToolBridge(config.mcp) if config.mcp.enabled else None
         )
         self._cua_bridge = CuaDriverBridge(enabled=True)
+        self._screen = ScreenAwarenessEngine(
+            browser_reader=(
+                self._mcp_bridge.capture_browser_context if self._mcp_bridge else None
+            ),
+            poll_interval_sec=0.9,
+        )
         self._astra_harness = AstraHarness(
             mcp_bridge=self._mcp_bridge,
             safety=config.safety,
@@ -132,7 +143,7 @@ class FifiDesktopApp:
         from fifi.core.tier_orchestrator import TierOrchestrator
 
         self._orchestrator = TierOrchestrator(
-            screen_engine=self._astra_harness._screen,
+            screen_engine=self._screen,
             cua_bridge=self._cua_bridge,
             mcp_bridge=self._mcp_bridge,
             astra_harness=self._astra_harness,
@@ -286,15 +297,6 @@ class FifiDesktopApp:
                     self._log.log(f"[FIFI] Microphone: [{selected.index}] {selected.name}")
                 else:
                     self._log.log("[FIFI] Warning: no default microphone found.")
-                if self._config.audio.speaker_verify_enabled:
-                    with contextlib.suppress(Exception):
-                        self._speaker_verifier.ensure_loaded()
-                        status = (
-                            f"enrolled ({self._speaker_verifier.sample_count} samples)"
-                            if self._speaker_verifier.is_enrolled
-                            else "auto-enrolling on quiet speech"
-                        )
-                        self._log.log(f"[FIFI] Voice recognition ready ({status}).")
             except Exception as exc:
                 voice_error.append(exc)
 

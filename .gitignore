@@ -24,6 +24,7 @@ wheels/
 .venv/
 venv/
 ENV/
+uv.lock
 
 # Tooling & test caches
 .pytest_cache/

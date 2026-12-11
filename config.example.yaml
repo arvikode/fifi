@@ -42,7 +42,7 @@ safety:
 computer_use:
   enabled: true
   provider: gemini              # gemini | claude
-  model: gemini-4-hydrogen      # gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash (or claude-3-5-sonnet-20241022)
+  model: gemini-4-live          # Shares the Live model for now; swap in a CU model later
   # api_key: ""                 # Optional: Override with specific key (defaults to COMPUTER_USE_API_KEY from .env)
   environment: desktop          # browser, desktop, or mobile
   safety_policy: default        # default, restricted, or permissive

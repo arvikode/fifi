@@ -134,3 +134,41 @@ history.
   because it bypassed the tier router entirely. Wiring the orchestrator into the Live agent gives
   structured tier selection, automatic fallback, and visual verification on every action.
 
+## 12. Task loop in Live, verifiable contracts, and the shared planner model
+
+- **Decision (2026-12-11, completing roadmap phases 5-15):**
+  1. **Planner shares the Live model.** `computer_use.model` defaults to `gemini-4-live`, so the
+     Computer Use planner and the Live conversation use the same model for now. No architecture
+     change: `ComputerUsePlanner` and `ChatCompletionsPlanner` stay behind the `Planner`
+     protocol, and a dedicated Computer Use model can be configured later.
+  2. **Background task tools.** `TaskManager` owns at most one `TaskLoop` on a daemon thread and
+     the harness exposes `start_task`, `task_status`, `resume_task`, `cancel_task`. The Live
+     session stays responsive; `TaskLoop.cancel()` is checked between steps so cancellation is
+     prompt.
+  3. **Machine-checkable postconditions.** `fifi/core/postconditions.py` maps each tool to a
+     contract over a `WorldProbe` (foreground window, open windows, focused control, browser URL,
+     pixel change) and reports `passed` / `failed` / `unverifiable`. Outcomes carry
+     `[VERIFIED: ...]` or `[VERIFY: ...]` so the model and the task executor see the truth.
+  4. **Event-driven world state.** `WinEventWatcher` subscribes to foreground/show/hide/name/
+     state events on a dedicated message-loop thread and marks `WorldStateTracker` dirty
+     (debounced). Polling remains the fallback; the harness drops element caches when dirty.
+  5. **DOM refs first.** Playwright ARIA items are indexed into the world graph as
+     `source="browser"` elements and `click_screen` tries `browser_click(target=ref)` before any
+     pixel guess. UIA/coordinate grounding stays as fallback.
+  6. **Planner memory.** Both planner adapters accept a `context_fn(goal)` that injects tier-1
+     preferences, tier-2 episodes, and relevant skills into the planning prompt.
+  7. **Vault UX.** `fifi vault list|add|remove|audit` manages the encrypted store; the app caches
+     approvals per session (`SessionConsent`), asks with a native dialog off the audio thread,
+     and locks the vault on exit.
+  8. **Guardrails and redaction.** Untrusted tool text passes a policy chain (heuristic
+     injection/exfiltration blocking, secret redaction, optional Presidio) before reaching the
+     model. Session logs and JSONL telemetry are redacted at write time; `fifi redact` cleans
+     old artifacts.
+  9. **Replay/eval harness.** JSON scenarios run through the `StepExecutor` protocol against a
+     simulated Paint desktop, reporting per-scenario and overall step pass rates (`fifi eval`).
+
+- **Why:** The remaining risk was not routing but trust: actions without contracts, state that
+  went stale between polls, browser controls grounded by guessed pixels, planners without memory,
+  and secrets that could leak into logs. Each phase closes one of those gaps with tests, while
+  keeping the cloud-first architecture and the single tool surface unchanged.
+

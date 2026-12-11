@@ -138,6 +138,7 @@ class TaskLoop:
         self._decision: PlannerDecision | None = None
         self._steps_run = 0
         self._replans = 0
+        self._cancel_requested = False
 
     @property
     def task_id(self) -> str:
@@ -150,6 +151,7 @@ class TaskLoop:
         self._evidence = []
         self._steps_run = 0
         self._replans = 0
+        self._cancel_requested = False
         self._decision = self._planner.decide(goal, [], None)
         return self._drive()
 
@@ -161,7 +163,8 @@ class TaskLoop:
         return self._drive()
 
     def cancel(self, reason: str = "Cancelled by user.") -> TaskResult:
-        """Abort the current task immediately."""
+        """Abort the current task (the drive loop stops at the next safe point)."""
+        self._cancel_requested = True
         self._decision = None
         return TaskResult(
             self._task_id,
@@ -184,6 +187,8 @@ class TaskLoop:
     # -- internals -------------------------------------------------------
     def _drive(self) -> TaskResult:
         while True:
+            if self._cancel_requested:
+                return self._result(TaskState.CANCELLED, "Cancelled.")
             decision = self._decision
             if decision is None:
                 return self._result(TaskState.CANCELLED, "Cancelled.")
@@ -203,6 +208,8 @@ class TaskLoop:
 
             failed = False
             for step in decision.steps:
+                if self._cancel_requested:
+                    return self._result(TaskState.CANCELLED, "Cancelled.")
                 if self._steps_run >= self._max_steps:
                     return self._result(
                         TaskState.FAILED,

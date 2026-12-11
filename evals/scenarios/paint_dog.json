@@ -1,0 +1,13 @@
+{
+  "name": "paint_dog",
+  "goal": "draw a dog in Paint, save it, close it, and reopen it",
+  "steps": [
+    {"tool": "window_control", "args": {"action": "open", "app_name": "mspaint"}, "expect_text": "Opened"},
+    {"tool": "press_hotkey", "args": {"keys": "ctrl+n"}, "expect_text": "Blank canvas"},
+    {"tool": "drag_screen", "args": {"path": "ear"}, "expect_text": "Drew component 1"},
+    {"tool": "drag_screen", "args": {"path": "nose"}, "expect_text": "Drew component 2"},
+    {"tool": "press_hotkey", "args": {"keys": "ctrl+s"}, "expect_text": "Saved"},
+    {"tool": "window_control", "args": {"action": "close", "app_name": "mspaint"}, "expect_text": "Closed"},
+    {"tool": "window_control", "args": {"action": "open", "app_name": "mspaint", "file": "dog.png"}, "expect_text": "Reopened"}
+  ]
+}

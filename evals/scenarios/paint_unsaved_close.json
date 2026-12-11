@@ -1,0 +1,10 @@
+{
+  "name": "paint_unsaved_close",
+  "goal": "an unsaved close is refused until the user confirms discarding",
+  "steps": [
+    {"tool": "window_control", "args": {"action": "open", "app_name": "mspaint"}, "expect_text": "Opened"},
+    {"tool": "drag_screen", "args": {"path": "stroke"}, "expect_text": "Drew component 1"},
+    {"tool": "window_control", "args": {"action": "close", "app_name": "mspaint"}, "expect_ok": false, "expect_text": "still open"},
+    {"tool": "window_control", "args": {"action": "close", "app_name": "mspaint", "force": true}, "expect_text": "Closed"}
+  ]
+}

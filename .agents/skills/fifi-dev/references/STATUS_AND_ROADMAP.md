@@ -53,36 +53,67 @@ LLM/STT/TTS inference.
 ### Verification
 - `ruff check src tests`
 - `mypy --strict src`
-- `pytest -m "not integration"` (offscreen, 90 tests)
+- `pytest -m "not integration"` (offscreen, 172 tests)
 
 `verify.py` is the gate for every checkpoint; `main` only holds green checkpoints.
 
+### This checkpoint (2026-12-11): validation & safety phases
+All remaining roadmap phases are implemented and unit-tested:
+- **Phase 5 — Live task integration:** `TaskManager` runs `TaskLoop` on a daemon
+  thread and `FifiHarness` exposes `start_task`, `task_status`, `resume_task`,
+  `cancel_task`. `TaskLoop.cancel()` is checked between steps.
+- **Phase 6 — Postconditions:** `fifi/core/postconditions.py` contracts for
+  `window_control`, `browser_action`, `type_text`, and pixel tools, appended to
+  tool outcomes as `[VERIFIED: ...]` / `[VERIFY: ...]`.
+- **Phase 7 — WinEvent freshness:** `WinEventWatcher` marks `WorldStateTracker`
+  dirty; the harness drops stale element caches on the next refresh.
+- **Phase 8 — Grounding unification:** browser DOM refs are indexed into the world
+  graph and clicked through Playwright before pixel fallback.
+- **Phase 9 — Memory in the planner:** `ComputerUsePlanner`/`ChatCompletionsPlanner`
+  accept a memory-context callable fed by preferences, episodes, and skills.
+- **Phase 10 — Vault UX:** `fifi vault list|add|remove|audit`, per-session
+  `SessionConsent` caching, native consent dialog, vault locked on exit.
+- **Phase 11/12/13 — Guardrails, redaction, adversarial tests:** injection
+  blocking, secret redaction in tool output/logs/JSONL, optional Presidio layer.
+- **Phase 14 — Voice-lock validation:** `fifi voice-check` scores past clips;
+  it honestly reports "skipped" when no WAVs exist.
+- **Phase 15 — Replay harness:** `fifi eval` runs JSON scenarios against a
+  simulated Paint executor with per-scenario pass rates.
+
+The planner (Computer Use / task loop) now shares `gemini-4-live` via
+`computer_use.model`; a dedicated Computer Use model can be configured later
+without an architecture change.
+
 ## Active handoff / next steps
-1. **Live validation:** run `launch_fifi_debug.bat` and review the newest
-   `logs/recordings/<session>` for loop-guard, close-guard, tab reuse, and form-fill behavior.
-   Verify that voice transcription now reaches actions (permissive mode).
-2. **World state phase 2:** WinEvent-driven updates, vision arbitration of ambiguous deltas, and
-   continuous tab tracking.
-3. **Planner phase 2:** drive multi-step tasks through `PlanExecutor` with per-step feedback instead
-   of relying on the Live model plus the ledger alone.
-4. **Vault UX:** CLI to add/list/remove entries and an explicit per-session unlock/consent flow.
-5. **Guardrail policy:** optional NeMo Guardrails / Presidio layer around vault use and outbound
-   text.
+1. **Live validation:** run `launch_fifi_debug.bat` with desktop consent and
+   exercise `start_task` → `task_status` → `resume_task` end to end. CU calls have
+   historically hit 429 quota / 503 high demand, so confirm the shared
+   `gemini-4-live` planner responds.
+2. **WinEvent live check:** confirm the hook thread reports foreground/dialog
+   changes and the element cache is invalidated in a real session.
+3. **Voice-lock validation with data:** record real `user_*.wav` clips, then run
+   `fifi voice-check` for an owner-match rate; add impostor clips for a real
+   accuracy number.
+4. **Replay growth:** add scenarios per supported workflow and run `fifi eval`
+   before every checkpoint.
 
 ## Roadmap
 - **Milestone 1-2:** Live voice I/O, overlay, basic Q&A. Done.
 - **Milestone 3-6:** App/window control, UIA clicking/typing, browser automation. Done in the harness.
 - **Milestone 7:** File exploration and delete-guarded actions.
 - **Milestone 8:** CPU gestures (implemented, default off).
-- **Milestone 9 (current):** Tiered action reliability — orchestrator wired into Live agent,
-  screenshot verification, confidence gate, multi-turn Computer Use, permissive voice gate,
-  tier routing order fixed (Desktop before Vision so "Open Paint" uses CUA not Computer Use).
-- **Next:** verified multi-step planning, event-driven state, and live regression sessions.
+- **Milestone 9 (current):** Tiered action reliability plus the validation and safety phases:
+  background task loop exposed to Live, per-tool postconditions, WinEvent freshness, DOM-first
+  browser grounding, planner memory retrieval, vault CLI/consent, guardrails, log redaction,
+  adversarial tests, voice-lock validation, and the replay/eval harness.
+- **Next:** live-session validation of the task loop and shared `gemini-4-live` planner.
 
 ## Known limitations
-- The Live model is still the planner; `PlanExecutor` is wired as primitives, not yet the main loop.
-- World state is reconciled by polling rather than Windows event hooks.
+- The shared `gemini-4-live` planner has not been validated against a live CU-capable endpoint
+  (quota/availability permitting).
+- WinEvent hooks are exercised by unit tests; a live desktop session is still needed to confirm
+  hook delivery.
 - UIA/Chrome behavior is covered by unit tests, not yet by a fully green live session.
-- The vault is not yet user-manageable from the CLI.
+- Voice lock validation needs real recorded clips; `fifi voice-check` currently reports "skipped".
 - Voice lock default is `permissive` (audio always forwarded); switch to `always` in config.yaml
   for owner-only enforcement once the voiceprint is well enrolled.

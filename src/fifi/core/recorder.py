@@ -14,6 +14,8 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from fifi.core.redaction import redact_payload
+
 
 def default_recordings_root() -> Path:
     """Store captured voice clips and telemetry under workspace `logs/recordings/`."""
@@ -102,8 +104,11 @@ class SessionRecorder:
             "kind": kind,
             **data,
         }
+        safe_record = redact_payload(record)
+        if not isinstance(safe_record, dict):
+            safe_record = record
         with contextlib.suppress(OSError), self._events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(safe_record, ensure_ascii=False) + "\n")
 
     def record_event(self, kind: str, **payload: Any) -> None:
         """Append any structured event payload to the active session JSONL stream."""

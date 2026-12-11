@@ -98,7 +98,7 @@ TierOrchestrator - Execute with fallback
   ├─→ Tier 2: Desktop CUA (40% actions, free, 200-500ms)
   ├─→ Tier 3: Browser Playwright (30% actions, free, 300-800ms)
   └─→ Tier 4: Computer Use (10% actions, $0.002/action, 1-3s)
-       ├─→ Gemini 4 Hydrogen (default)
+       ├─→ Gemini 4 Live (shared planner model for now)
        └─→ Claude 3.5 Sonnet (alternative)
 ```
 
@@ -164,7 +164,7 @@ Turn N: Task complete (is_complete=true)
 # Voice provider (Gemini Live by default)
 VOICE_API_KEY=your_key
 
-# Computer use provider (Gemini 4 Hydrogen by default)
+# Computer use provider (shares the Live model for now)
 COMPUTER_USE_API_KEY=your_key
 ```
 
@@ -208,7 +208,7 @@ live:
 computer_use:
   enabled: true
   provider: gemini                # gemini | claude
-  model: gemini-4-hydrogen        # or claude-3-5-sonnet-20241022
+  model: gemini-4-live           # shares the Live model; swap in a CU model later
   environment: desktop            # browser | desktop | mobile
   confidence_threshold: 0.75      # 0.0-1.0, higher = use less often
   max_turns: 50                   # Max actions for complex tasks
@@ -227,6 +227,7 @@ safety:
 ```
 
 **Provider Models**:
+- **Gemini**: `gemini-4-live` (shared with the Live conversation; current default)
 - **Gemini**: `gemini-4-hydrogen` ($0.002/action, 70% accuracy)
 - **Gemini**: `gemini-4-neon` ($0.003/action, 75% accuracy)
 - **Claude**: `claude-3-5-sonnet-20241022` ($0.015/action, 80% accuracy)

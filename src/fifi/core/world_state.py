@@ -116,6 +116,7 @@ class WorldStateTracker:
         self._generations: dict[int, int] = {}
         self._fingerprint = ""
         self._last_summary = ""
+        self._dirty = False
 
     # -- updates ---------------------------------------------------------
     def update_foreground(
@@ -189,6 +190,24 @@ class WorldStateTracker:
             self._elements.pop(int(window_hwnd), None)
             self._generations[int(window_hwnd)] = self._generations.get(int(window_hwnd), 0) + 1
 
+    def mark_dirty(self) -> None:
+        """Flag an out-of-band UI change reported by WinEvent hooks."""
+        with self._lock:
+            self._dirty = True
+
+    def consume_dirty(self) -> bool:
+        """Return and clear the dirty flag."""
+        with self._lock:
+            dirty = self._dirty
+            self._dirty = False
+            return dirty
+
+    @property
+    def is_dirty(self) -> bool:
+        """Whether an out-of-band change is waiting to be consumed."""
+        with self._lock:
+            return self._dirty
+
     def element_generation(self, window_hwnd: int) -> int:
         """Generation stamp of a window's element cache (0 when never populated)."""
         with self._lock:
@@ -229,6 +248,9 @@ class WorldStateTracker:
             if score == 0:
                 continue
             if hwnd == fg_hwnd:
+                score += 1
+            if element.source == "browser":
+                # DOM refs are more reliable than anonymous UIA nodes on web pages.
                 score += 1
             scored.append((score, element))
         if not scored:

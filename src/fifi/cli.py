@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import sys
 import time
 from pathlib import Path
@@ -13,6 +15,7 @@ from fifi.config import FifiConfig
 from fifi.core.app import FifiDesktopApp
 from fifi.core.improvement import ImprovementStore
 from fifi.core.recorder import default_recordings_root, load_latest_session_events
+from fifi.core.vault import DpapiCipher, PiiVault, VaultCipher, default_vault_paths
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -47,11 +50,52 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("devices", help="List detected microphone input devices.")
     sub.add_parser("doctor", help="Check API key and audio setup.")
+    voice_p = sub.add_parser(
+        "voice-check", help="Score past recorded clips against the voice lock."
+    )
+    voice_p.add_argument(
+        "--recordings-dir",
+        type=Path,
+        default=None,
+        help="Recordings root to scan (default: logs/recordings).",
+    )
 
     fb_p = sub.add_parser("feedback", help="Inspect Fifi's self-improvement queue.")
     fb_p.add_argument("--all", action="store_true", help="Include resolved items.")
     fb_p.add_argument("--resolve", default=None, help="Mark an entry ID as resolved.")
     fb_p.add_argument("--note", default="", help="Note to save with --resolve.")
+
+    vault_p = sub.add_parser("vault", help="Manage the local PII vault.")
+    vault_sub = vault_p.add_subparsers(dest="vault_command")
+    vault_sub.add_parser("list", help="List stored keys and labels (never values).")
+    vault_add = vault_sub.add_parser(
+        "add", help="Store a value (read hidden from the terminal)."
+    )
+    vault_add.add_argument("key")
+    vault_add.add_argument("--label", default="")
+    vault_add.add_argument(
+        "--public",
+        action="store_true",
+        help="Mark the value non-sensitive (no consent prompt when used).",
+    )
+    vault_rm = vault_sub.add_parser("remove", help="Delete an entry.")
+    vault_rm.add_argument("key")
+    vault_audit = vault_sub.add_parser(
+        "audit", help="Show recent vault audit entries (keys only, never values)."
+    )
+    vault_audit.add_argument("--limit", type=int, default=20)
+
+    redact_p = sub.add_parser(
+        "redact", help="Scrub secrets from text artifacts (logs, JSONL files)."
+    )
+    redact_p.add_argument("paths", nargs="+", type=Path)
+
+    eval_p = sub.add_parser(
+        "eval", help="Replay scenario scripts and print per-scenario pass rates."
+    )
+    eval_p.add_argument(
+        "--scenarios", type=Path, default=Path("evals/scenarios")
+    )
     return parser
 
 
@@ -164,6 +208,134 @@ def _cmd_feedback(
     return 0
 
 
+def _cli_vault_paths() -> tuple[Path, Path]:
+    """Where the CLI reads/writes the vault (overridable in tests)."""
+    return default_vault_paths()
+
+
+def _cli_cipher() -> VaultCipher:
+    """At-rest cipher for CLI access (DPAPI on Windows; overridable in tests)."""
+    return DpapiCipher()
+
+
+def _read_secret(prompt: str) -> str:
+    """Read a vault value without echoing it to the terminal."""
+    import getpass
+
+    return getpass.getpass(prompt)
+
+
+def _read_audit(path: Path, *, limit: int = 20) -> list[dict[str, object]]:
+    """Return the newest audit rows; values are never stored in the audit log."""
+    if not path.exists():
+        return []
+    rows: list[dict[str, object]] = []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in lines[-max(1, limit) :]:
+        with contextlib.suppress(json.JSONDecodeError):
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                rows.append(obj)
+    return rows
+
+
+def _cmd_vault(args: argparse.Namespace) -> int:
+    vault_path, audit_path = _cli_vault_paths()
+    command = str(getattr(args, "vault_command", "") or "")
+    if command == "audit":
+        rows = _read_audit(audit_path, limit=int(args.limit))
+        if not rows:
+            print(f"No audit entries yet ({audit_path}).")
+            return 0
+        for row in rows:
+            print(f"{row.get('action', '?')}: {row.get('key', '?')}")
+        return 0
+
+    vault = PiiVault(vault_path, _cli_cipher(), audit_path=audit_path)
+    try:
+        vault.unlock()
+    except Exception as exc:
+        print(f"Could not unlock the vault at {vault_path}: {exc}")
+        return 1
+
+    if command == "list":
+        keys = vault.keys()
+        if not keys:
+            print(f"Vault is empty: {vault_path}")
+            return 0
+        labels = vault.labels()
+        for key in keys:
+            label = labels.get(key, "")
+            print(f"{key}" + (f"  ({label})" if label else ""))
+        return 0
+    if command == "add":
+        key = str(args.key)
+        value = _read_secret(f"Value for {key} (hidden): ")
+        if not value:
+            print("No value entered; nothing saved.")
+            return 1
+        try:
+            vault.put(
+                key,
+                value,
+                label=str(args.label or ""),
+                sensitive=not bool(args.public),
+            )
+        except ValueError as exc:
+            print(f"Refused: {exc}")
+            return 1
+        print(f"Saved '{key}' in {vault_path}")
+        return 0
+    if command == "remove":
+        key = str(args.key)
+        removed = vault.remove(key)
+        print(f"Removed '{key}'." if removed else f"No entry named '{key}'.")
+        return 0 if removed else 1
+    print("Use: fifi vault list | add KEY | remove KEY | audit")
+    return 1
+
+
+def _cmd_voice_check(recordings_dir: Path | None = None) -> int:
+    from fifi.audio.speaker import SpeakerVerifier
+    from fifi.audio.voice_gate import validate_voice_lock
+
+    report = validate_voice_lock(
+        SpeakerVerifier(),
+        recordings_dir or default_recordings_root(),
+        log=print,
+    )
+    print(report.render())
+    if not report.available:
+        return 0
+    return 0 if report.pass_rate >= 0.8 else 1
+
+
+def _cmd_redact(paths: list[Path]) -> int:
+    from fifi.core.redaction import redact_artifact
+
+    for path in paths:
+        changed = redact_artifact(path)
+        print(f"{path}: {changed} line(s) redacted")
+    return 0
+
+
+def _cmd_eval(scenarios_dir: Path) -> int:
+    from fifi.core.replay import (
+        SimulatedPaintExecutor,
+        load_scenarios,
+        render_report,
+        run_scenarios,
+    )
+
+    scenarios = load_scenarios(scenarios_dir)
+    if not scenarios:
+        print(f"No replay scenarios found in {scenarios_dir}.")
+        return 1
+    reports = run_scenarios(scenarios, SimulatedPaintExecutor)
+    print(render_report(reports))
+    return 0 if all(report.ok for report in reports) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -182,6 +354,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "monitor":
         return _cmd_monitor(limit=int(args.limit), follow=bool(args.follow))
+    if args.command == "vault":
+        return _cmd_vault(args)
+    if args.command == "voice-check":
+        return _cmd_voice_check(args.recordings_dir)
+    if args.command == "redact":
+        return _cmd_redact([Path(p) for p in args.paths])
+    if args.command == "eval":
+        return _cmd_eval(Path(args.scenarios))
 
     headless = False
     debug_mode = bool(config.debug)

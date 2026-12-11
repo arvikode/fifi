@@ -24,9 +24,20 @@ from fifi.providers.computer_use_gemini import (
 class CaptureLike(Protocol):
     """Minimal viewport capture shape needed by the planner."""
 
-    jpeg_bytes: bytes
-    width: int
-    height: int
+    @property
+    def jpeg_bytes(self) -> bytes:
+        """JPEG frame of the current viewport."""
+        ...
+
+    @property
+    def width(self) -> int:
+        """Viewport width in pixels."""
+        ...
+
+    @property
+    def height(self) -> int:
+        """Viewport height in pixels."""
+        ...
 
 
 _MAX_HISTORY = 8
@@ -39,9 +50,12 @@ class ComputerUsePlanner:
         self,
         provider: GeminiComputerUseProvider,
         capture_fn: Callable[[], CaptureLike | None],
+        *,
+        context_fn: Callable[[str], str] | None = None,
     ) -> None:
         self._provider = provider
         self._capture_fn = capture_fn
+        self._context_fn = context_fn
         self._history: list[ComputerUseResult] = []
 
     def decide(
@@ -54,7 +68,8 @@ class ComputerUsePlanner:
         capture = self._capture_fn()
         if capture is None:
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
-        prompt = self._build_prompt(goal, evidence, user_answer)
+        memory_context = self._context_fn(goal) if self._context_fn is not None else ""
+        prompt = self._build_prompt(goal, evidence, user_answer, memory_context)
         try:
             result = self._provider.plan_action(
                 capture.jpeg_bytes,
@@ -162,8 +177,14 @@ class ComputerUsePlanner:
         goal: str,
         evidence: list[StepEvidence],
         user_answer: str | None,
+        memory_context: str = "",
     ) -> str:
         lines = [f"TASK: {goal}"]
+        if memory_context.strip():
+            lines.append(
+                "MEMORY CONTEXT (preferences and past episodes):\n"
+                f"{memory_context.strip()}"
+            )
         if evidence:
             lines.append("PREVIOUS STEPS:")
             for item in evidence[-5:]:
@@ -204,6 +225,11 @@ class PlannerProvider:
 
 
 PLANNER_PROVIDERS: dict[str, PlannerProvider] = {
+    "gemini": PlannerProvider(
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "gemini-4-live",
+    ),
     "nvidia": PlannerProvider(
         "nvidia",
         "https://integrate.api.nvidia.com/v1/chat/completions",
@@ -335,9 +361,12 @@ class ChatCompletionsPlanner:
         self,
         complete_fn: Callable[[list[dict[str, Any]]], str],
         capture_fn: Callable[[], CaptureLike | None],
+        *,
+        context_fn: Callable[[str], str] | None = None,
     ) -> None:
         self._complete_fn = complete_fn
         self._capture_fn = capture_fn
+        self._context_fn = context_fn
 
     def decide(
         self,
@@ -349,7 +378,10 @@ class ChatCompletionsPlanner:
         capture = self._capture_fn()
         if capture is None:
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
-        prompt = ComputerUsePlanner._build_prompt(goal, evidence, user_answer)
+        memory_context = self._context_fn(goal) if self._context_fn is not None else ""
+        prompt = ComputerUsePlanner._build_prompt(
+            goal, evidence, user_answer, memory_context
+        )
         content: list[dict[str, Any]] = [
             {"type": "text", "text": f"{prompt}\n{_ACTION_PROMPT}"},
             {

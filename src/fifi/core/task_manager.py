@@ -1,0 +1,191 @@
+"""Background task runner that exposes the task loop to the Live conversation layer.
+
+`TaskLoop` blocks while it plans and executes.  The Live voice session must stay
+responsive, so `TaskManager` owns at most one loop on a daemon thread and answers
+`status`/`resume`/`cancel` requests from the harness tools with compact text.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+
+from fifi.core.task_loop import (
+    Planner,
+    StepExecutor,
+    TaskLoop,
+    TaskResult,
+    TaskState,
+)
+
+_TERMINAL_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED}
+)
+
+
+class TaskManager:
+    """Runs one `TaskLoop` at a time on a background thread with status polling."""
+
+    def __init__(
+        self,
+        planner_factory: Callable[[], Planner],
+        executor: StepExecutor,
+        *,
+        max_steps: int = 24,
+        max_replans: int = 6,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self._planner_factory = planner_factory
+        self._executor = executor
+        self._max_steps = max_steps
+        self._max_replans = max_replans
+        self._log = log or (lambda _message: None)
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._loop: TaskLoop | None = None
+        self._result: TaskResult | None = None
+        self._goal = ""
+        self._task_id = ""
+        self._seq = 0
+        self._cancel_wanted = False
+
+    # -- public API -------------------------------------------------------
+    def start(self, goal: str) -> str:
+        """Begin a new task in the background."""
+        cleaned = " ".join(goal.split()).strip()
+        if not cleaned:
+            return "Tell me what task to run."
+        with self._lock:
+            if self._running_unlocked():
+                return (
+                    f"{self._task_id} is still running. Ask for task_status or "
+                    "say cancel to stop it."
+                )
+            self._seq += 1
+            self._task_id = f"task-{self._seq}"
+            try:
+                planner = self._planner_factory()
+            except Exception as exc:
+                return f"I couldn't set up the task planner: {exc}"
+            loop = TaskLoop(
+                planner,
+                self._executor,
+                task_id=self._task_id,
+                max_steps=self._max_steps,
+                max_replans=self._max_replans,
+            )
+            self._loop = loop
+            self._goal = cleaned
+            self._result = None
+            self._cancel_wanted = False
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                args=(loop, cleaned),
+                name=f"fifi-{self._task_id}",
+                daemon=True,
+            )
+            self._thread.start()
+        self._log(f"[TASK] started {self._task_id}: {cleaned}")
+        return f"Started {self._task_id}: {cleaned}"
+
+    def status(self) -> str:
+        """Report what the current task is doing or how it ended."""
+        with self._lock:
+            task_id, goal, result, running = self._snapshot_unlocked()
+        if not task_id:
+            return "No task has been started."
+        if running:
+            return f"{task_id} is RUNNING: {goal}"
+        if result is None:
+            return f"{task_id} is starting: {goal}"
+        return self._render_result(result)
+
+    def resume(self, answer: str) -> str:
+        """Continue a task that paused for the user's answer."""
+        cleaned = " ".join(answer.split()).strip()
+        with self._lock:
+            if self._running_unlocked():
+                return f"{self._task_id} is still running; wait for it to pause."
+            loop = self._loop
+            result = self._result
+            if loop is None or result is None or result.state is not TaskState.WAITING_FOR_USER:
+                return "No task is waiting for an answer."
+            self._thread = threading.Thread(
+                target=self._resume_loop,
+                args=(loop, cleaned or "yes"),
+                name=f"fifi-{self._task_id}-resume",
+                daemon=True,
+            )
+            self._thread.start()
+        self._log(f"[TASK] resume {self._task_id}: {cleaned or 'yes'}")
+        return f"Resuming {self._task_id} with: {cleaned or 'yes'}"
+
+    def cancel(self) -> str:
+        """Request cancellation of the current task."""
+        with self._lock:
+            loop = self._loop
+            task_id = self._task_id
+            self._cancel_wanted = True
+        if loop is None:
+            return "No task has been started."
+        loop.cancel()
+        self._log(f"[TASK] cancel requested for {task_id}")
+        return f"Cancel requested for {task_id}."
+
+    def wait(self, timeout: float | None = None) -> TaskResult | None:
+        """Block until the background task finishes (used by tests and shutdown)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self._lock:
+                thread = self._thread
+                result = self._result
+                running = self._running_unlocked()
+            if not running:
+                return result
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            if thread is not None:
+                thread.join(timeout=0.05)
+            else:
+                time.sleep(0.05)
+
+    # -- internals --------------------------------------------------------
+    def _running_unlocked(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _snapshot_unlocked(self) -> tuple[str, str, TaskResult | None, bool]:
+        return self._task_id, self._goal, self._result, self._running_unlocked()
+
+    def _run_loop(self, loop: TaskLoop, goal: str) -> None:
+        with self._lock:
+            cancelled = self._cancel_wanted
+        if cancelled:
+            self._store(TaskResult(loop.task_id, TaskState.CANCELLED, "Cancelled."))
+            return
+        try:
+            result = loop.run(goal)
+        except Exception as exc:
+            result = TaskResult(loop.task_id, TaskState.FAILED, f"Task crashed: {exc}")
+        self._store(result)
+
+    def _resume_loop(self, loop: TaskLoop, answer: str) -> None:
+        try:
+            result = loop.resume(answer)
+        except Exception as exc:
+            result = TaskResult(loop.task_id, TaskState.FAILED, f"Resume failed: {exc}")
+        self._store(result)
+
+    def _store(self, result: TaskResult) -> None:
+        with self._lock:
+            self._result = result
+        self._log(f"[TASK] {result.task_id} {result.state.value}: {result.summary[:180]}")
+
+    @staticmethod
+    def _render_result(result: TaskResult) -> str:
+        head = f"{result.task_id} {result.state.value.upper()}: {result.summary}"
+        extra = f" ({result.verified_steps} verified step(s))"
+        if result.question:
+            options = f" options: {', '.join(result.options)}" if result.options else ""
+            return f"{head}{extra}\nQuestion: {result.question}{options}"
+        return f"{head}{extra}"

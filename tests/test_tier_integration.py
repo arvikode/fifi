@@ -14,7 +14,12 @@ def test_config_loads():
     config = FifiConfig.load()
     assert hasattr(config, "computer_use")
     assert config.computer_use.enabled is not None
-    assert config.computer_use.model in ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash"]
+    assert config.computer_use.model in [
+        "gemini-4-live",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-3.8-flash",
+    ]
     print("✅ Config loads correctly")
 
 

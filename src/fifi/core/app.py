@@ -27,7 +27,10 @@ from fifi.core.notes import NoteManager
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
 from fifi.core.skills import SkillKnowledgeStore
-from fifi.core.vault import DpapiCipher, PiiVault
+from fifi.core.task_manager import TaskManager
+from fifi.core.vault import DpapiCipher, PiiVault, SessionConsent, message_box_consent
+from fifi.core.winevent import WinEventWatcher
+from fifi.core.world_state import WorldStateTracker
 from fifi.events import (
     ActionEvent,
     AgentState,
@@ -95,6 +98,7 @@ class FifiDesktopApp:
             fifi_dir / "vault.json",
             DpapiCipher(),
             audit_path=fifi_dir / "vault.audit.jsonl",
+            consent=SessionConsent(message_box_consent),
         )
         with contextlib.suppress(Exception):
             self._vault.unlock()
@@ -118,6 +122,10 @@ class FifiDesktopApp:
             ),
             poll_interval_sec=0.9,
         )
+        self._world_state = WorldStateTracker()
+        self._win_events = WinEventWatcher(
+            lambda kind, hwnd: self._on_win_event(kind, hwnd)
+        )
         self._fifi_harness = FifiHarness(
             mcp_bridge=self._mcp_bridge,
             safety=config.safety,
@@ -132,6 +140,7 @@ class FifiDesktopApp:
             cua_bridge=self._cua_bridge,
             episodic=self._episodic,
             vault=self._vault,
+            world_state=self._world_state,
         )
 
         # Initialize Computer Use provider (Phase 1 + 2)
@@ -152,6 +161,45 @@ class FifiDesktopApp:
             except Exception as e:
                 self._log.log(f"[FIFI COMPUTER USE] Init failed: {e}")
                 self._computer_use = None
+
+        # Background task runner: Planner/Executor pair exposed as Live tools.
+        # The planner shares the Live model for now; a dedicated Computer Use
+        # model can be configured later without changing the architecture.
+        self._task_manager: TaskManager | None = None
+        if self._computer_use is not None:
+            from fifi.core.cu_planner import CaptureLike, ComputerUsePlanner
+            from fifi.tools.fifi_harness import HarnessStepExecutor
+
+            planner_provider = self._computer_use
+
+            def _capture_for_planner() -> CaptureLike | None:
+                return self._fifi_harness.capture_screen()
+
+            def _planner_context(goal: str) -> str:
+                parts: list[str] = []
+                with contextlib.suppress(Exception):
+                    parts.append(self._memory.render_prompt_context())
+                with contextlib.suppress(Exception):
+                    parts.append(self._episodic.render_prompt_context(goal))
+                with contextlib.suppress(Exception):
+                    parts.append(
+                        self._skills.select_prompt_context(goal, max_chars=500)
+                    )
+                return "\n".join(part for part in parts if part.strip())[:1200]
+
+            self._task_manager = TaskManager(
+                lambda: ComputerUsePlanner(
+                    planner_provider,
+                    _capture_for_planner,
+                    context_fn=_planner_context,
+                ),
+                HarnessStepExecutor(self._fifi_harness),
+                log=self._log.log,
+            )
+            self._fifi_harness.attach_task_manager(self._task_manager)
+            self._log.log(
+                f"[FIFI TASK] Planner ready ({config.computer_use.model})."
+            )
 
         # Initialize Tier Orchestrator (Phase 1 + 2 + 3)
         from fifi.core.tier_orchestrator import TierOrchestrator
@@ -379,6 +427,8 @@ class FifiDesktopApp:
             try:
                 self._mic.start()
                 self._live_agent.start()
+                if self._win_events.start():
+                    self._log.log("[FIFI] WinEvent world-state watcher running.")
                 if not headless:
                     self._gesture_pipeline.start()
             except Exception as exc:
@@ -405,6 +455,9 @@ class FifiDesktopApp:
             return int(app.exec())
         finally:
             self._overlay = None
+            self._win_events.stop()
+            if self._task_manager is not None:
+                self._task_manager.cancel()
             self._live_agent.stop()
             self._fifi_harness.close()
             self._gesture_pipeline.stop()
@@ -413,6 +466,7 @@ class FifiDesktopApp:
             if self._mcp_bridge is not None:
                 self._mcp_bridge.close()
             self._episodic.close()
+            self._vault.lock()
             tray.hide()
 
     # ── wake / barge-in / error ──────────────────────────────────────────────
@@ -432,6 +486,12 @@ class FifiDesktopApp:
         self._log.log(f"[FIFI ERROR | {ev.source}] {ev.message}")
         self._recorder.record_event("error", source=ev.source, message=ev.message)
         overlay.error_signal.emit(ev.source, ev.message)
+
+    def _on_win_event(self, kind: str, hwnd: int) -> None:
+        """Fold a Windows UI event into the world-state dirty flag."""
+        self._world_state.mark_dirty()
+        if hwnd:
+            self._world_state.invalidate_window(hwnd)
 
     # ── mode / gesture ───────────────────────────────────────────────────────
 

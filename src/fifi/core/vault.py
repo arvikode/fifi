@@ -98,6 +98,61 @@ class VaultEntry:
 ConsentFn = Callable[[str, str], bool]
 
 
+class SessionConsent:
+    """Caches per-key approvals for one session so the user is asked once.
+
+    A denial is remembered too, so the same sensitive value is not re-prompted
+    on every turn.  The wrapped prompt is only called off the audio thread.
+    """
+
+    def __init__(self, prompt: Callable[[str, str], bool]) -> None:
+        self._prompt = prompt
+        self._approved: set[str] = set()
+        self._denied: set[str] = set()
+        self._lock = threading.Lock()
+
+    def __call__(self, key: str, label: str) -> bool:
+        with self._lock:
+            if key in self._approved:
+                return True
+            if key in self._denied:
+                return False
+        allowed = bool(self._prompt(key, label))
+        with self._lock:
+            (self._approved if allowed else self._denied).add(key)
+        return allowed
+
+    def clear(self) -> None:
+        """Forget all approvals (a new session starts clean)."""
+        with self._lock:
+            self._approved.clear()
+            self._denied.clear()
+
+
+def message_box_consent(key: str, label: str) -> bool:
+    """Ask the user with a native Yes/No dialog (Windows); deny elsewhere."""
+    if sys.platform != "win32":
+        return False
+    described = f"'{key}'" + (f" ({label})" if label else "")
+    text = f"Allow Fifi to use {described} from your local vault for this session?"
+    # MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND
+    flags = 0x00000004 | 0x00000020 | 0x00010000
+    try:
+        answer = ctypes.windll.user32.MessageBoxW(None, text, "Fifi vault consent", flags)
+    except Exception:
+        return False
+    return int(answer) == 6  # IDYES
+
+
+def default_vault_paths() -> tuple[Path, Path]:
+    """Return ``(vault.json, vault.audit.jsonl)`` under ``%LOCALAPPDATA%\\fifi``."""
+    local = Path(
+        os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+    )
+    base = local / "fifi"
+    return base / "vault.json", base / "vault.audit.jsonl"
+
+
 class PiiVault:
     """Thread-safe, encrypted key/value store for user PII."""
 

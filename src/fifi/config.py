@@ -135,7 +135,9 @@ class ComputerUseConfig(BaseModel):
 
     enabled: bool = True
     provider: str = "gemini"
-    model: str = "gemini-4-hydrogen"
+    # The planner currently shares the Live model.  A dedicated Computer Use
+    # model can be swapped in here later without touching the architecture.
+    model: str = "gemini-4-live"
     api_key: str = ""  # Optional separate key; falls back to GEMINI_API_KEY
     environment: Literal["browser", "desktop", "mobile"] = "desktop"
     safety_policy: str = "default"

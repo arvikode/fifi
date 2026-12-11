@@ -46,7 +46,7 @@ def test_config():
     
     config = ComputerUseConfig()
     assert config.enabled
-    assert config.model == "gemini-4-hydrogen"
+    assert config.model == "gemini-4-live"
     assert config.max_turns == 50
     print(f"✅ Config works: model={config.model}, max_turns={config.max_turns}")
 

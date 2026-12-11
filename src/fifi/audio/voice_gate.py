@@ -12,6 +12,7 @@ import threading
 import time
 import wave
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,27 @@ from numpy.typing import NDArray
 from fifi.audio.speaker import SpeakerVerifier
 
 _SAMPLE_DTYPE = np.dtype(np.int16)
+
+
+def _load_user_wav(wav_path: Path) -> NDArray[np.float32] | None:
+    """Load one mono 16-bit WAV as 16 kHz float32, or None when unusable."""
+    try:
+        with wave.open(str(wav_path), "rb") as handle:
+            if handle.getsampwidth() != 2 or handle.getnchannels() != 1:
+                return None
+            rate = handle.getframerate()
+            raw = handle.readframes(handle.getnframes())
+    except (OSError, wave.Error):
+        return None
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if rate != 16000 and samples.size:
+        target = max(1, round(samples.size * 16000 / rate))
+        samples = np.interp(
+            np.linspace(0, samples.size - 1, target),
+            np.arange(samples.size),
+            samples,
+        ).astype(np.float32)
+    return samples
 
 
 def enroll_from_recordings(
@@ -39,29 +61,91 @@ def enroll_from_recordings(
         return 0
     enrolled = 0
     for wav_path in sorted(root.rglob("user_*.wav"))[:max_clips]:
-        try:
-            with wave.open(str(wav_path), "rb") as handle:
-                if handle.getsampwidth() != 2 or handle.getnchannels() != 1:
-                    continue
-                rate = handle.getframerate()
-                raw = handle.readframes(handle.getnframes())
-        except (OSError, wave.Error):
-            continue
-        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-        if rate != 16000 and samples.size:
-            target = max(1, round(samples.size * 16000 / rate))
-            samples = np.interp(
-                np.linspace(0, samples.size - 1, target),
-                np.arange(samples.size),
-                samples,
-            ).astype(np.float32)
-        if samples.size < 16000 * 0.4:
+        samples = _load_user_wav(wav_path)
+        if samples is None or samples.size < 16000 * 0.4:
             continue
         if verifier.enroll(samples, sample_rate=16000):
             enrolled += 1
     if log is not None and enrolled:
         log(f"Enrolled voice lock from {enrolled} past clip(s).")
     return enrolled
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceLockReport:
+    """Result of scoring past accepted clips against the voiceprint."""
+
+    clips_found: int = 0
+    clips_scored: int = 0
+    owner_matches: int = 0
+    threshold: float = 0.30
+
+    @property
+    def available(self) -> bool:
+        """Whether there was anything to validate."""
+        return self.clips_found > 0 and self.clips_scored > 0
+
+    @property
+    def pass_rate(self) -> float:
+        """Fraction of scored clips the verifier accepted as the owner."""
+        if not self.clips_scored:
+            return 0.0
+        return self.owner_matches / float(self.clips_scored)
+
+    def render(self) -> str:
+        """One-line human summary that never overstates what was tested."""
+        if not self.available:
+            if not self.clips_found:
+                return "Voice lock validation: no user_*.wav clips found (skipped)."
+            return (
+                f"Voice lock validation: {self.clips_found} clip(s) found but none "
+                "were scorable (skipped)."
+            )
+        verdict = "PASS" if self.pass_rate >= 0.8 else "ATTENTION"
+        return (
+            f"Voice lock validation: {verdict} | scored={self.clips_scored}/"
+            f"{self.clips_found} matched={self.owner_matches} "
+            f"({self.pass_rate:.0%}) threshold={self.threshold:.2f}"
+        )
+
+
+def validate_voice_lock(
+    verifier: SpeakerVerifier,
+    recordings_root: Path | str,
+    *,
+    min_similarity: float = 0.30,
+    max_clips: int = 60,
+    log: Callable[[str], None] | None = None,
+) -> VoiceLockReport:
+    """Score past accepted clips against the enrolled voiceprint.
+
+    This is a pipeline smoke test, not an impostor benchmark: the same owner
+    clips that seed the voiceprint are re-scored, so it validates WAV loading,
+    enrollment, and threshold plumbing end to end.  A real accuracy number
+    needs clips from other speakers.
+    """
+    root = Path(recordings_root)
+    clips = sorted(root.rglob("user_*.wav"))[:max_clips] if root.is_dir() else []
+    if not clips:
+        return VoiceLockReport(threshold=min_similarity)
+    if not verifier.is_enrolled:
+        enrolled = enroll_from_recordings(verifier, root, max_clips=max_clips, log=log)
+        if not enrolled:
+            return VoiceLockReport(
+                clips_found=len(clips), threshold=min_similarity
+            )
+    matches = 0
+    scored = 0
+    for clip in clips:
+        samples = _load_user_wav(clip)
+        if samples is None or samples.size < 16000 * 0.4:
+            continue
+        ok, _similarity = verifier.verify(
+            samples, sample_rate=16000, min_similarity=min_similarity
+        )
+        scored += 1
+        matches += int(ok)
+    return VoiceLockReport(len(clips), scored, matches, min_similarity)
 
 
 class VoiceOwnerGate:

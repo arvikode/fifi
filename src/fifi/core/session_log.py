@@ -6,6 +6,8 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from fifi.core.redaction import redact_text
+
 
 def default_session_log_path() -> Path:
     """Place rolling session logs inside workspace `logs/` so agents can inspect directly."""
@@ -40,8 +42,9 @@ class SessionLogger:
 
     def log(self, message: str, *, also_stdout: bool = True) -> None:
         """Write a timestamped line to the session log and optionally stdout."""
+        safe_message = redact_text(message)
         stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        line = f"[{stamp}] {message}"
+        line = f"[{stamp}] {safe_message}"
         with self._lock:
             if not self._initialized:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,4 +52,4 @@ class SessionLogger:
             with self._path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         if also_stdout:
-            print(message, flush=True)
+            print(safe_message, flush=True)

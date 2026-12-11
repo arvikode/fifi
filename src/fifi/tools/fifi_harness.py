@@ -13,7 +13,7 @@ import sys
 import time
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus
 
@@ -23,10 +23,13 @@ from PIL import Image, ImageGrab
 
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.config import SafetyConfig
+from fifi.core.guardrails import GuardrailPolicy, build_guardrail_policy
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.planner import ActionLedger
+from fifi.core.postconditions import WorldProbe, check_postcondition
 from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_fifi
 from fifi.core.task_loop import ActionStep, StepEvidence
+from fifi.core.task_manager import TaskManager
 from fifi.core.world_state import ElementNode, TabNode, WorldStateTracker
 from fifi.providers.base import ToolDefinition
 
@@ -47,7 +50,7 @@ from fifi.tools.desktop_harness import (
     list_matching_windows,
     send_desktop_hotkey,
 )
-from fifi.tools.mcp_bridge import MCPToolBridge
+from fifi.tools.mcp_bridge import MCPToolBridge, match_playwright_page_item
 from fifi.tools.screen import (
     get_foreground_window_info,
     list_visible_windows,
@@ -584,6 +587,11 @@ def _looks_like_failure(text: str) -> bool:
     """Heuristic: did a tool outcome describe a failed or unverified action?"""
     low = (text or "").lower()
     return any(marker in low for marker in _FAILURE_MARKERS)
+
+
+_PIXEL_CHECKED_TOOLS: frozenset[str] = frozenset(
+    {"click_screen", "drag_screen", "scroll_screen", "type_text", "press_hotkey"}
+)
 _FLASH_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
@@ -1325,6 +1333,54 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
                 "required": ["vault_key"],
             },
         ),
+        ToolDefinition(
+            name="start_task",
+            description=(
+                "Start a multi-step desktop task in the background when the user asks for "
+                "something that needs several GUI steps (e.g. 'draw and save a dog in Paint'). "
+                "Returns immediately; poll task_status for progress."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "The complete natural-language task goal",
+                    }
+                },
+                "required": ["goal"],
+            },
+        ),
+        ToolDefinition(
+            name="task_status",
+            description=(
+                "Report the current background task's state, progress, summary, and any "
+                "question it is waiting on."
+            ),
+            parameters={"type": "object", "properties": {}},
+        ),
+        ToolDefinition(
+            name="resume_task",
+            description=(
+                "Answer the question a paused background task asked (for example "
+                "'save', 'discard', or 'cancel')."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "answer": {
+                        "type": "string",
+                        "description": "The user's answer to the task's question",
+                    }
+                },
+                "required": ["answer"],
+            },
+        ),
+        ToolDefinition(
+            name="cancel_task",
+            description="Cancel the running background task.",
+            parameters={"type": "object", "properties": {}},
+        ),
     ]
 
 
@@ -1366,6 +1422,8 @@ class FifiHarness:
         episodic: EpisodicMemoryStore | None = None,
         vault: PiiVault | None = None,
         world_state: WorldStateTracker | None = None,
+        task_manager: TaskManager | None = None,
+        guardrail: GuardrailPolicy | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
@@ -1376,12 +1434,23 @@ class FifiHarness:
         self._episodic = episodic
         self._vault = vault
         self._world = world_state or WorldStateTracker()
+        self._task_manager = task_manager
+        self._guardrail = guardrail or build_guardrail_policy()
         self._action_ledger = ActionLedger()
         self._audio_meter = audio_meter or WindowsAudioMeter()
         self._search_engine = search_engine
-        self._capture_fn = capture_fn or (
+        raw_capture = capture_fn or (
             lambda: capture_viewport_screenshot(max_width=960, quality=68)
         )
+        self._last_capture: ViewportCapture | None = None
+
+        def _tracked_capture() -> ViewportCapture | None:
+            capture = raw_capture()
+            if capture is not None:
+                self._last_capture = capture
+            return capture
+
+        self._capture_fn = _tracked_capture
         self._fg_fn = fg_fn
         self._windows_fn = windows_fn
         self._click_fn = click_fn or (
@@ -1432,6 +1501,10 @@ class FifiHarness:
         self._last_live_jpeg: bytes | None = None
         self._last_skill_context_key = ""
 
+    def attach_task_manager(self, task_manager: TaskManager | None) -> None:
+        """Attach the background task runner once the harness and planner both exist."""
+        self._task_manager = task_manager
+
     def register_own_hwnd(self, hwnd: int) -> None:
         if hwnd:
             self._own_hwnds.add(hwnd)
@@ -1466,6 +1539,12 @@ class FifiHarness:
             self._world.update_foreground(hwnd, title, proc, rect)
             self._world.update_open_windows(self._windows_fn(self._own_hwnds, 8))
             self._world.update_focus(self._focus_label_fn())
+        if self._world.consume_dirty():
+            # A WinEvent hook saw a UI change between polls: drop stale element
+            # caches so the next grounding pass reads the live tree.
+            if hwnd:
+                self._world.invalidate_window(hwnd)
+            self._elements_at = 0.0
         return hwnd, title, proc, rect
 
     def _ensure_world_elements(self, *, force: bool = False) -> None:
@@ -1477,9 +1556,50 @@ class FifiHarness:
         if not hwnd:
             return
         elements = _collect_uia_elements(hwnd)
+        if self._mcp is not None and self._mcp.playwright_active:
+            # Browser DOM refs come first in the graph: they are the most
+            # reliable identity for web controls that UIA renders anonymously.
+            with contextlib.suppress(Exception):
+                _url, _page_title, items, _ts = self._mcp.cached_playwright_items()
+                elements.extend(
+                    ElementNode(
+                        window_hwnd=hwnd,
+                        role=item.role,
+                        name=item.title,
+                        source="browser",
+                    )
+                    for item in items[:80]
+                    if item.title.strip()
+                )
         if elements:
             self._world.update_elements(hwnd, elements)
         self._elements_at = now
+
+    def _click_browser_ref(self, label: str) -> HarnessToolOutcome | None:
+        """Click a Chrome element by its Playwright ARIA ref before falling back to pixels."""
+        mcp = self._mcp
+        if mcp is None or not mcp.playwright_active:
+            return None
+        if self._fg_fn()[2].lower() not in _BROWSER_PROCESS_HINTS:
+            return None
+        _url, _title, items, _ts = mcp.cached_playwright_items()
+        item = match_playwright_page_item(items, query=label)
+        if item is None:
+            return None
+        raw = mcp.call_tool("browser_click", {"target": item.ref, "element": item.title})
+        low = raw.lower()
+        if low.startswith("mcp tool error") or "unknown tool" in low or "failed" in low[:80]:
+            return None
+        time.sleep(0.3)
+        post = self._capture_fn()
+        summary = self.describe_viewport_and_apps()
+        return HarnessToolOutcome(
+            text=f"Clicked {item.title[:60]!r} via browser DOM ref {item.ref}.\n{summary}",
+            screenshot_jpeg=post.jpeg_bytes if post else None,
+            viewport_summary=summary,
+            screenshot_width=post.width if post else 0,
+            screenshot_height=post.height if post else 0,
+        )
 
     def describe_viewport_and_apps(self) -> str:
         """Strictly distinguish active viewport window vs open background windows."""
@@ -1653,6 +1773,55 @@ class FifiHarness:
         }
     )
 
+    def _apply_postcondition(
+        self,
+        name: str,
+        params: dict[str, Any],
+        outcome: HarnessToolOutcome,
+        before_jpeg: bytes | None,
+    ) -> HarnessToolOutcome:
+        """Attach a machine-checkable contract verdict to a tool outcome."""
+        self._refresh_world_state()
+        snapshot = self._world.snapshot()
+        browser_url = ""
+        if self._mcp is not None and self._mcp.playwright_active:
+            with contextlib.suppress(Exception):
+                browser_url = self._mcp.cached_playwright_items()[0]
+        changed: bool | None = None
+        if before_jpeg is not None and outcome.screenshot_jpeg is not None:
+            changed = jpegs_mean_diff(before_jpeg, outcome.screenshot_jpeg) >= 0.01
+        probe = WorldProbe(
+            foreground_title=snapshot.foreground.title if snapshot.foreground else "",
+            foreground_process=snapshot.foreground.process if snapshot.foreground else "",
+            open_windows=tuple(snapshot.open_windows),
+            focused_label=snapshot.focused_label,
+            browser_url=browser_url,
+            screen_changed=changed,
+        )
+        verdict = check_postcondition(name, params, outcome.text, probe)
+        if verdict.status == "failed":
+            suffix = f"\n[VERIFY: postcondition failed - {verdict.detail}]"
+        elif verdict.status == "passed":
+            suffix = f"\n[VERIFIED: {verdict.detail}]"
+        else:
+            return outcome
+        return replace(outcome, text=f"{outcome.text}{suffix}")
+
+    def _apply_guardrail(self, outcome: HarnessToolOutcome) -> HarnessToolOutcome:
+        """Sanitize untrusted tool output before it reaches the model."""
+        decision = self._guardrail.check(outcome.text, direction="input")
+        if decision.verdict == "allow":
+            return outcome
+        if decision.verdict == "block":
+            return replace(
+                outcome,
+                text=(
+                    f"[GUARDRAIL BLOCKED untrusted content: {decision.reason}]\n"
+                    f"{decision.redacted[:600]}"
+                ),
+            )
+        return replace(outcome, text=decision.redacted)
+
     def execute_tool(self, name: str, args: dict[str, Any] | None = None) -> HarnessToolOutcome:
         """Run one tool call, blocking repeats against an unchanged world state."""
         params = dict(args or {})
@@ -1681,7 +1850,14 @@ class FifiHarness:
                 self._turn_family_counts[family] = count + 1
                 self._turn_family_state[family] = state_fp
             self._action_ledger.record(action_key, state_fp, "dispatched")
+        before_jpeg: bytes | None = (
+            self._last_capture.jpeg_bytes
+            if name in _PIXEL_CHECKED_TOOLS and self._last_capture is not None
+            else None
+        )
         outcome = self._execute_tool_inner(name, params)
+        outcome = self._apply_postcondition(name, params, outcome, before_jpeg)
+        outcome = self._apply_guardrail(outcome)
         self._remember_episode(name, params, outcome)
         return outcome
 
@@ -1792,6 +1968,13 @@ class FifiHarness:
             clicks = int(params.get("clicks") or 1)
             fg_before = self._fg_fn()[0]
             px, py, pre = self._safe_click_bounds(x_val, y_val)
+
+            # Browser DOM refs first: when Playwright owns Chrome, click the
+            # accessibility ref instead of guessing pixels.
+            if label and btn == "left" and clicks == 1 and pre is not None:
+                dom_outcome = self._click_browser_ref(label)
+                if dom_outcome is not None:
+                    return dom_outcome
 
             element: ElementNode | None = None
             if label and btn == "left" and clicks == 1 and pre is not None:
@@ -2222,6 +2405,9 @@ class FifiHarness:
 
         if name == "fill_from_vault":
             return self._handle_fill_from_vault(params)
+
+        if name in {"start_task", "task_status", "resume_task", "cancel_task"}:
+            return self._handle_task_tool(name, params)
 
         if name == "calculator_math":
             expr = str(params.get("expression") or "").strip()
@@ -2742,6 +2928,24 @@ class FifiHarness:
             screenshot_width=outcome.screenshot_width,
             screenshot_height=outcome.screenshot_height,
         )
+
+    def _handle_task_tool(self, name: str, params: dict[str, Any]) -> HarnessToolOutcome:
+        """Delegate background-task tools to the TaskManager, when configured."""
+        manager = self._task_manager
+        if manager is None:
+            return HarnessToolOutcome(
+                text=(
+                    "The background task runner is not available in this session "
+                    "(no planner configured)."
+                )
+            )
+        if name == "start_task":
+            return HarnessToolOutcome(text=manager.start(str(params.get("goal") or "")))
+        if name == "task_status":
+            return HarnessToolOutcome(text=manager.status())
+        if name == "resume_task":
+            return HarnessToolOutcome(text=manager.resume(str(params.get("answer") or "")))
+        return HarnessToolOutcome(text=manager.cancel())
 
     def _handle_window_control(
         self, raw_action: str, app_name: str, *, force: bool = False

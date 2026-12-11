@@ -196,3 +196,32 @@ def test_chat_planner_reports_provider_failure() -> None:
     decision = ChatCompletionsPlanner(complete, _capture).decide("draw", [], None)  # type: ignore[arg-type]
     assert decision.kind == "needs_user"
     assert "429 rate limit" in decision.summary
+
+
+def test_cu_planner_includes_memory_context() -> None:
+    provider = FakeProvider(ComputerUseResult(action="wait", intent="Look", is_complete=True))
+    planner = ComputerUsePlanner(
+        provider,  # type: ignore[arg-type]
+        _capture,
+        context_fn=lambda goal: f"preference for {goal}: dark mode",
+    )
+    planner.decide("open paint", [], None)
+    prompt = provider.calls[0]["prompt"]
+    assert "MEMORY CONTEXT" in prompt
+    assert "preference for open paint: dark mode" in prompt
+
+
+def test_chat_planner_includes_memory_context() -> None:
+    seen: list[list[dict[str, Any]]] = []
+
+    def complete(messages: list[dict[str, Any]]) -> str:
+        seen.append(messages)
+        return '{"action":"done"}'
+
+    planner = ChatCompletionsPlanner(
+        complete,
+        _capture,  # type: ignore[arg-type]
+        context_fn=lambda _goal: "user always saves with Ctrl+S",
+    )
+    planner.decide("save the drawing", [], None)
+    assert "user always saves with Ctrl+S" in seen[0][0]["content"][0]["text"]

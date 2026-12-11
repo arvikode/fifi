@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from fifi.core.vault import PiiVault
+from fifi.core.world_state import ElementNode
 from fifi.tools.fifi_harness import FifiHarness, HarnessToolOutcome, ViewportCapture
 
 
@@ -164,6 +165,112 @@ def test_close_target_prefers_the_app_named_by_the_user(monkeypatch: Any) -> Non
     harness.set_turn_context(2, "close this")
     harness.execute_tool("window_control", {"action": "close"})
     assert closed[-1] == "explorer"
+
+
+def test_uia_invoke_is_preferred_over_cursor(monkeypatch: Any) -> None:
+    frames = iter([b"\xff\xd8pre", b"\xff\xd8post"])
+    latest = {"bytes": b"\xff\xd8post"}
+
+    def capture() -> ViewportCapture:
+        latest["bytes"] = next(frames, latest["bytes"])
+        return ViewportCapture(
+            jpeg_bytes=latest["bytes"], origin_x=0, origin_y=0, width=1280, height=720
+        )
+
+    clicks: list[tuple[int, int]] = []
+    harness = FifiHarness(
+        capture_fn=capture,
+        fg_fn=lambda: (1, "Gmail", "chrome.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["Gmail"],
+        click_fn=lambda px, py, _btn, _cnt: clicks.append((px, py)) or True,
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "Compose",
+    )
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness.click_desktop_control",
+        lambda target, app_hint="": "Clicked Compose.",
+    )
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _seconds: None)
+
+    outcome = harness.execute_tool("click_screen", {"x": 500, "y": 500, "label": "Compose"})
+    assert "UIA invoke, no cursor" in outcome.text
+    assert clicks == []
+
+
+def test_unverified_invoke_falls_back_to_cursor(monkeypatch: Any) -> None:
+    same = b"\xff\xd8same"
+    harness = FifiHarness(
+        capture_fn=lambda: ViewportCapture(
+            jpeg_bytes=same, origin_x=0, origin_y=0, width=1280, height=720
+        ),
+        fg_fn=lambda: (1, "Gmail", "chrome.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["Gmail"],
+        click_fn=lambda _px, _py, _btn, _cnt: True,
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "",
+    )
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness.click_desktop_control",
+        lambda target, app_hint="": "Clicked Compose.",
+    )
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _seconds: None)
+
+    outcome = harness.execute_tool("click_screen", {"x": 500, "y": 500, "label": "Compose"})
+    assert "UIA invoke" not in outcome.text
+    assert harness._invoke_failures["compose"] == 1
+
+
+def test_cursor_used_when_invoke_consistently_fails(monkeypatch: Any) -> None:
+    same = b"\xff\xd8same"
+    harness = FifiHarness(
+        capture_fn=lambda: ViewportCapture(
+            jpeg_bytes=same, origin_x=0, origin_y=0, width=1280, height=720
+        ),
+        fg_fn=lambda: (1, "Gmail", "chrome.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["Gmail"],
+        click_fn=lambda _px, _py, _btn, _cnt: True,
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "",
+    )
+    harness._invoke_failures["compose"] = 2
+    invoke_calls: list[str] = []
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness.click_desktop_control",
+        lambda target, app_hint="": invoke_calls.append(target) or "Clicked Compose.",
+    )
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _seconds: None)
+
+    harness.execute_tool("click_screen", {"x": 500, "y": 500, "label": "Compose"})
+    assert invoke_calls == []
+
+
+def test_world_graph_element_bounds_drive_cursor_fallback(monkeypatch: Any) -> None:
+    same = b"\xff\xd8same"
+    clicks: list[tuple[int, int]] = []
+    harness = FifiHarness(
+        capture_fn=lambda: ViewportCapture(
+            jpeg_bytes=same, origin_x=0, origin_y=0, width=1280, height=720
+        ),
+        fg_fn=lambda: (7, "Gmail", "chrome.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["Gmail"],
+        click_fn=lambda px, py, _btn, _cnt: clicks.append((px, py)) or True,
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "",
+    )
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness._collect_uia_elements",
+        lambda hwnd, max_items=200: [
+            ElementNode(hwnd, "button", "Compose", bounds=(100, 200, 300, 260))
+        ],
+    )
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness.click_desktop_control",
+        lambda target, app_hint="": "Could not find control.",
+    )
+    monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _seconds: None)
+
+    harness.execute_tool("click_screen", {"x": 1, "y": 1, "label": "Compose"})
+    assert clicks == [(200, 230)]
 
 
 def test_fill_from_vault_without_vault_is_refused() -> None:

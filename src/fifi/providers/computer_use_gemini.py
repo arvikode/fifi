@@ -22,6 +22,7 @@ ComputerUseAction = Literal[
     "key_press",
     "drag",
     "wait",
+    "navigate",
 ]
 
 
@@ -98,7 +99,7 @@ class GeminiComputerUseProvider:
         previous_actions: list[ComputerUseResult] | None = None,
     ) -> ComputerUseResult:
         """
-        Ask Gemini to plan the next GUI action based on a screenshot.
+        Ask Gemini Computer Use for the next GUI action.
 
         Args:
             screenshot: Screenshot bytes (PNG/JPEG) or PIL Image.
@@ -111,185 +112,185 @@ class GeminiComputerUseProvider:
             ComputerUseResult with action type, normalized coords, intent, safety decision.
 
         Raises:
-            RuntimeError: If API call fails or action is blocked.
+            RuntimeError: If the API call fails.
         """
-        # Convert screenshot to base64 JPEG
         if isinstance(screenshot, Image.Image):
             img = screenshot
         else:
             img = Image.open(io.BytesIO(screenshot))
-
-        # Resize to max 1280px width for API efficiency
         if img.width > 1280:
             ratio = 1280 / img.width
             new_height = max(1, round(img.height * ratio))
             img = img.resize((1280, new_height), Image.Resampling.LANCZOS)
-
-        # Convert to RGB JPEG base64
         buffer = io.BytesIO()
         img.convert("RGB").save(buffer, format="JPEG", quality=85, optimize=False)
         screenshot_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
 
-        # Build Gemini API request
-        import httpx
-
-        # For first action, create new interaction; for follow-ups, append to history
-        if self._interaction_id is None:
-            # Create new interaction
-            request_body: dict[str, Any] = {
-                "model": self._model,
-                "input": {
-                    "type": "multimodal",
+        context = ""
+        if previous_actions:
+            lines = [
+                f"{index}. {prev.action}: {prev.intent}"
+                for index, prev in enumerate(previous_actions[-6:], 1)
+            ]
+            context = "\nPrevious actions:\n" + "\n".join(lines)
+        prompt = (
+            f"{user_prompt}{context}\n"
+            f"Viewport: {viewport_width}x{viewport_height}. "
+            "Choose the single next GUI action, or finish if the task is complete."
+        )
+        request_body: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
                     "parts": [
-                        {"type": "text", "text": user_prompt},
+                        {"text": prompt},
                         {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/jpeg",
+                            "inlineData": {
+                                "mimeType": "image/jpeg",
                                 "data": screenshot_b64,
-                            },
+                            }
                         },
                     ],
-                },
-                "tools": [
-                    {
-                        "type": "computer_use",
-                        "environment": self._environment,
-                        "viewport_dimensions": {
-                            "width": viewport_width,
-                            "height": viewport_height,
-                        },
-                        "safety_policy": self._safety_policy,
-                    }
-                ],
-            }
-
-            if self._log:
-                self._log.log(
-                    f"[COMPUTER USE] create_interaction[{self._environment}] "
-                    f"model={self._model} prompt={user_prompt[:80]!r}"
-                )
-
-            try:
-                resp = httpx.post(
-                    "https://generativelanguage.googleapis.com/v1beta/interactions",
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": self._api_key,
-                    },
-                    json=request_body,
-                    timeout=self._timeout,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-            except httpx.HTTPError as e:
-                if self._log:
-                    self._log.log(f"[COMPUTER USE ERROR] http_error: {e}")
-                raise RuntimeError(f"Gemini Computer Use API error: {e}") from e
-
-            self._interaction_id = data.get("interaction_id")
-            self._message_history = data.get("messages", [])
-
-        else:
-            # Append function_result to existing interaction
-            # (This would be called after executing the previous action)
-            # For now, we create a new interaction per action
-            # In production, implement proper turn-based conversation
-            raise NotImplementedError(
-                "Multi-turn Computer Use conversations require interaction.continue() API"
-            )
-
-        # Parse response
-        result = self._parse_response(data)
+                }
+            ],
+            "tools": [{"computerUse": {"environment": "ENVIRONMENT_DESKTOP"}}],
+        }
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._model}:generateContent"
+        )
+        import httpx
 
         if self._log:
             self._log.log(
-                f"[COMPUTER USE] planned_action={result.action} "
-                f"intent={result.intent[:80]!r} safety={result.safety_decision}"
+                f"[COMPUTER USE] generateContent model={self._model} "
+                f"environment={self._environment} prompt={user_prompt[:80]!r}"
             )
-
-        return result
-
-    def _parse_response(self, api_response: dict[str, Any]) -> ComputerUseResult:
-        """Parse Gemini Computer Use API response into ComputerUseResult."""
-        # Extract last message with tool_call
-        messages = api_response.get("messages", [])
-        if not messages:
-            raise RuntimeError("No messages in Gemini Computer Use response")
-
-        last_msg = messages[-1]
-        tool_calls = last_msg.get("tool_calls", [])
-        if not tool_calls:
-            # Model may have finished task with text response
-            return ComputerUseResult(
-                action="wait",
-                intent="Task appears complete",
-                is_complete=True,
-                wait_ms=0,
+        try:
+            resp = httpx.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self._api_key,
+                },
+                json=request_body,
+                timeout=self._timeout,
             )
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.HTTPError as e:
+            detail = ""
+            if isinstance(e, httpx.HTTPStatusError):
+                detail = f" body={e.response.text[:400]}"
+            if self._log:
+                self._log.log(f"[COMPUTER USE ERROR] http_error: {e}{detail}")
+            raise RuntimeError(f"Gemini Computer Use API error: {e}{detail}") from e
 
-        tool_call = tool_calls[0]
-        function_data = tool_call.get("function", {})
-        func_name = function_data.get("name", "")
-        args = function_data.get("arguments", {})
-        intent = tool_call.get("intent", "")
-
-        # Safety decision
-        safety_decision = last_msg.get("safety_decision", {})
-        safety_verdict = safety_decision.get("decision", "allowed")
-        safety_category = safety_decision.get("category")
-
-        if safety_verdict == "blocked":
-            raise RuntimeError(
-                f"Action blocked by safety policy: {safety_category or 'unknown reason'}"
-            )
-
-        # Map function name to action
-        action_map: dict[str, ComputerUseAction] = {
-            "mouse_click": "mouse_click",
-            "mouse_move": "mouse_move",
-            "scroll": "scroll",
-            "type": "type_text",
-            "key": "key_press",
-            "drag": "drag",
-            "wait": "wait",
-        }
-        action = action_map.get(func_name, "wait")
-
-        # Extract normalized coordinates (Gemini returns 0.0-1.0 range)
-        x_norm = args.get("x")
-        y_norm = args.get("y")
-        end_x_norm = args.get("end_x")
-        end_y_norm = args.get("end_y")
-
-        # Extract other params
-        text = args.get("text")
-        key = args.get("key")
-        button = args.get("button", "left")
-        clicks = args.get("clicks", 1)
-        scroll_direction = args.get("direction")
-        scroll_amount = args.get("amount", 100)
-        wait_ms = args.get("duration_ms", 500)
-
+        candidates = data.get("candidates") or []
+        content = (candidates[0] if candidates else {}).get("content") or {}
+        parts = content.get("parts") or []
+        intent = " ".join(
+            str(part.get("text") or "")
+            for part in parts
+            if isinstance(part, dict) and part.get("text")
+        ).strip()
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            call = part.get("functionCall")
+            if isinstance(call, dict):
+                return self._result_from_function_call(
+                    str(call.get("name") or ""),
+                    dict(call.get("args") or {}),
+                    intent,
+                )
         return ComputerUseResult(
-            action=action,
-            intent=intent,
-            x_norm=x_norm,
-            y_norm=y_norm,
-            end_x_norm=end_x_norm,
-            end_y_norm=end_y_norm,
-            text=text,
-            key=key,
-            button=button,
-            clicks=clicks,
-            scroll_direction=scroll_direction,
-            scroll_amount=scroll_amount,
-            wait_ms=wait_ms,
-            safety_decision=safety_verdict,
-            safety_category=safety_category,
-            is_complete=False,
+            action="wait",
+            intent=intent or "Task complete.",
+            is_complete=True,
         )
+
+    def _result_from_function_call(
+        self, name: str, args: dict[str, Any], intent: str
+    ) -> ComputerUseResult:
+        """Map a Gemini Computer Use function call to a normalized result."""
+
+        def norm(value: Any) -> float | None:
+            try:
+                return max(0.0, min(1.0, float(value) / 1000.0))
+            except (TypeError, ValueError):
+                return None
+
+        x = norm(args.get("x"))
+        y = norm(args.get("y"))
+        if name == "click_at":
+            return ComputerUseResult(
+                action="mouse_click", intent=intent or "Click", x_norm=x, y_norm=y
+            )
+        if name == "hover_at":
+            return ComputerUseResult(
+                action="mouse_move", intent=intent or "Hover", x_norm=x, y_norm=y
+            )
+        if name == "type_text_at":
+            return ComputerUseResult(
+                action="type_text",
+                intent=intent or "Type text",
+                x_norm=x,
+                y_norm=y,
+                text=str(args.get("text") or ""),
+                key="enter" if args.get("press_enter") else None,
+            )
+        if name == "key_combination":
+            raw_keys = args.get("keys")
+            keys = (
+                "+".join(str(k) for k in raw_keys)
+                if isinstance(raw_keys, list)
+                else str(raw_keys or "")
+            )
+            return ComputerUseResult(
+                action="key_press", intent=intent or f"Press {keys}", key=keys
+            )
+        if name == "scroll_document":
+            direction = str(args.get("direction") or "down").lower()
+            if direction not in {"up", "down", "left", "right"}:
+                direction = "down"
+            return ComputerUseResult(
+                action="scroll",
+                intent=intent or f"Scroll {direction}",
+                scroll_direction=direction,  # type: ignore[arg-type]
+                scroll_amount=500,
+            )
+        if name == "drag_and_drop":
+            return ComputerUseResult(
+                action="drag",
+                intent=intent or "Drag",
+                x_norm=x,
+                y_norm=y,
+                end_x_norm=norm(args.get("end_x")),
+                end_y_norm=norm(args.get("end_y")),
+            )
+        if name == "navigate":
+            return ComputerUseResult(
+                action="navigate",
+                intent=intent or "Navigate",
+                text=str(args.get("url") or ""),
+            )
+        if name == "go_back":
+            return ComputerUseResult(
+                action="key_press", intent=intent or "Go back", key="alt+Left"
+            )
+        if name == "go_forward":
+            return ComputerUseResult(
+                action="key_press", intent=intent or "Go forward", key="alt+Right"
+            )
+        if name == "open_app":
+            return ComputerUseResult(
+                action="key_press",
+                intent=intent or "Open app",
+                key="win",
+                text=str(args.get("app_name") or ""),
+            )
+        return ComputerUseResult(action="wait", intent=intent or name)
 
     def execute_task_multi_turn(
         self,

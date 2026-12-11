@@ -729,6 +729,8 @@ class OverlayWindow(QWidget):
     trigger_listen_requested = Signal()
     mode_selected = Signal(str)
     gestures_toggled = Signal(bool)
+    voice_mode_changed = Signal(str)
+    voice_re_enroll_requested = Signal()
 
     state_signal = Signal(object, str)
     audio_level_signal = Signal(float, bool)

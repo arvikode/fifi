@@ -65,7 +65,14 @@ def enroll_from_recordings(
 
 
 class VoiceOwnerGate:
-    """Buffers speech until the speaker verifier confirms it is the owner."""
+    """Buffers speech until the speaker verifier confirms it is the owner.
+
+    Modes:
+        - "always":      Block non-owner audio (silence it).
+        - "permissive":  Log non-owner detections but still forward audio.
+                         Useful during enrollment / troubleshooting.
+        - "off":         Bypass verification entirely.
+    """
 
     def __init__(
         self,
@@ -73,12 +80,13 @@ class VoiceOwnerGate:
         *,
         sample_rate: int = 16000,
         speech_rms_threshold: float = 0.0021,
-        min_similarity: float = 0.40,
+        min_similarity: float = 0.30,
         window_sec: float = 0.55,
         verified_sec: float = 3.0,
         reject_sec: float = 1.0,
         max_block_sec: float = 6.0,
         enroll_sec: float = 2.0,
+        mode: str = "always",
         enabled: Callable[[], bool] | None = None,
         log: Callable[[str], None] | None = None,
     ) -> None:
@@ -91,6 +99,7 @@ class VoiceOwnerGate:
         self._reject_sec = reject_sec
         self._max_block_sec = max_block_sec
         self._enroll_samples = max(1, int(sample_rate * enroll_sec))
+        self._mode = mode
         self._enabled = enabled or (lambda: True)
         self._log = log or (lambda _message: None)
         self._lock = threading.Lock()
@@ -103,6 +112,24 @@ class VoiceOwnerGate:
         self._last_voice_at = 0.0
         self._block_since: float | None = None
         self._last_reject_log = 0.0
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self._mode = mode
+
+    def re_enroll(self) -> bool:
+        """Clear the saved voiceprint and mark for fresh live enrollment."""
+        self._verifier.reset()
+        with self._lock:
+            self._verified_until = 0.0
+            self._enroll_buf.clear()
+            self._enroll_count = 0
+        self._log("Voice lock: voiceprint cleared; re-enroll from next speech.")
+        return True
 
     def filter(self, chunk: NDArray[np.int16]) -> NDArray[np.int16]:
         """Return audio to send: the chunk, a flushed buffer, or silence."""
@@ -123,16 +150,24 @@ class VoiceOwnerGate:
             if rms < self._speech_rms:
                 return chunk
 
+            # Off mode: never block.
+            if self._mode == "off":
+                return chunk
+
             if not self._verifier.is_enrolled:
                 return self._auto_enroll_locked(chunk, now)
             if now <= self._verified_until:
                 return chunk
             if now < self._rejected_until:
+                if self._mode == "permissive":
+                    return chunk
                 return np.zeros(chunk.size, dtype=_SAMPLE_DTYPE)
 
             self._pending.append(chunk)
             self._pending_samples += chunk.size
             if self._pending_samples < self._window_samples:
+                if self._mode == "permissive":
+                    return chunk
                 return np.zeros(chunk.size, dtype=_SAMPLE_DTYPE)
 
             buffered = np.concatenate(self._pending)
@@ -157,7 +192,12 @@ class VoiceOwnerGate:
                 return buffered
             if now - self._last_reject_log >= 2.0:
                 self._last_reject_log = now
-                self._log(f"Ignored non-owner audio (similarity={similarity:.2f}).")
+                self._log(
+                    f"Ignored non-owner audio (similarity={similarity:.2f}, "
+                    f"threshold={self._min_similarity:.2f}, mode={self._mode})."
+                )
+            if self._mode == "permissive":
+                return buffered
             return np.zeros(buffered.size, dtype=_SAMPLE_DTYPE)
 
     def _auto_enroll_locked(

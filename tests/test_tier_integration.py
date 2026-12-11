@@ -25,6 +25,7 @@ def test_routing_patterns():
     test_cases = [
         ("What time is it?", "cli"),
         ("Open Calculator", "desktop"),
+        ("Open Paint", "desktop"),
         ("Go to YouTube", "browser"),
         ("Draw a circle", "computer_use"),
         ("Click the red icon", "computer_use"),

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fifi.core.world_state import TabNode, WorldStateTracker
+from fifi.core.world_state import ElementNode, TabNode, WorldStateTracker
 from fifi.tools.screen import ScreenSnapshot
 
 
@@ -100,6 +100,44 @@ def test_focus_is_part_of_state_and_fingerprint() -> None:
     assert tracker.fingerprint() != before
     assert tracker.snapshot().focused_label == "To recipients"
     assert "FOCUSED CONTROL: To recipients" in tracker.compact_summary()
+
+
+def test_elements_are_indexed_resolved_and_versioned() -> None:
+    tracker = WorldStateTracker()
+    tracker.update_foreground(7, "Gmail", "chrome.exe")
+    generation = tracker.update_elements(
+        7,
+        [
+            ElementNode(7, "button", "Compose", bounds=(10, 20, 110, 60)),
+            ElementNode(7, "edit", "Subject", bounds=(0, 0, 100, 40)),
+            ElementNode(7, "button", "Compose", bounds=(0, 0, 1, 1)),
+        ],
+    )
+    assert generation == 1
+    assert tracker.element_count(7) == 2  # duplicate key dropped
+
+    compose = tracker.resolve_element("compose")
+    assert compose is not None
+    assert compose.name == "Compose"
+    assert compose.center == (60, 40)
+    assert tracker.resolve_element("subject", role="edit") is not None
+    assert tracker.resolve_element("nothing-here") is None
+
+    before = tracker.fingerprint()
+    tracker.update_elements(7, [ElementNode(7, "button", "Send")])
+    assert tracker.element_generation(7) == 2
+    assert tracker.fingerprint() != before
+    assert "ELEMENTS" in tracker.planner_context()
+
+
+def test_elements_are_capped() -> None:
+    tracker = WorldStateTracker()
+    tracker.update_elements(
+        1,
+        [ElementNode(1, "button", f"button-{i}") for i in range(10)],
+        max_elements=3,
+    )
+    assert tracker.element_count(1) == 3
 
 
 def test_summary_truncates_to_budget() -> None:

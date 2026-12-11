@@ -49,6 +49,36 @@ class TabNode:
         return f"{self.title} {self.url}".lower()
 
 
+@dataclass(frozen=True, slots=True)
+class ElementNode:
+    """An actionable UI element indexed from UIA or the browser ARIA tree."""
+
+    window_hwnd: int
+    role: str
+    name: str
+    automation_id: str = ""
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    enabled: bool = True
+    invokable: bool = False
+    source: str = "uia"
+
+    @property
+    def key(self) -> str:
+        """Stable identity across small layout shifts."""
+        ident = self.automation_id or self.name.strip().lower()
+        return f"{self.role}:{ident}"
+
+    @property
+    def center(self) -> tuple[int, int]:
+        """Center point in screen pixels."""
+        left, top, right, bottom = self.bounds
+        return ((left + right) // 2, (top + bottom) // 2)
+
+    @property
+    def search_text(self) -> str:
+        return f"{self.role} {self.name} {self.automation_id}".lower()
+
+
 @dataclass(slots=True)
 class WorldState:
     """Immutable-ish snapshot of the tracked world."""
@@ -58,6 +88,8 @@ class WorldState:
     tabs: list[TabNode] = field(default_factory=list)
     dialogs: list[str] = field(default_factory=list)
     focused_label: str = ""
+    elements: list[ElementNode] = field(default_factory=list)
+    element_generation: int = 0
     updated_at: float = 0.0
 
 
@@ -80,6 +112,8 @@ class WorldStateTracker:
         self._tabs: list[TabNode] = []
         self._dialogs: list[str] = []
         self._focused_label = ""
+        self._elements: dict[int, list[ElementNode]] = {}
+        self._generations: dict[int, int] = {}
         self._fingerprint = ""
         self._last_summary = ""
 
@@ -131,6 +165,85 @@ class WorldStateTracker:
         with self._lock:
             self._focused_label = (label or "").strip()
 
+    def update_elements(
+        self, window_hwnd: int, elements: Iterable[ElementNode], *, max_elements: int = 240
+    ) -> int:
+        """Replace the indexed elements of one window and bump its generation."""
+        cleaned: list[ElementNode] = []
+        seen: set[str] = set()
+        for element in elements:
+            if element.key in seen:
+                continue
+            seen.add(element.key)
+            cleaned.append(element)
+            if len(cleaned) >= max_elements:
+                break
+        with self._lock:
+            self._elements[int(window_hwnd)] = cleaned
+            self._generations[int(window_hwnd)] = self._generations.get(int(window_hwnd), 0) + 1
+            return self._generations[int(window_hwnd)]
+
+    def invalidate_window(self, window_hwnd: int) -> None:
+        """Drop cached elements for a window whose UI changed."""
+        with self._lock:
+            self._elements.pop(int(window_hwnd), None)
+            self._generations[int(window_hwnd)] = self._generations.get(int(window_hwnd), 0) + 1
+
+    def element_generation(self, window_hwnd: int) -> int:
+        """Generation stamp of a window's element cache (0 when never populated)."""
+        with self._lock:
+            return self._generations.get(int(window_hwnd), 0)
+
+    def element_count(self, window_hwnd: int | None = None) -> int:
+        """Number of indexed elements, optionally for one window."""
+        with self._lock:
+            if window_hwnd is not None:
+                return len(self._elements.get(int(window_hwnd), []))
+            return sum(len(items) for items in self._elements.values())
+
+    def resolve_element(
+        self, query: str, *, role: str | None = None
+    ) -> ElementNode | None:
+        """Find the best matching indexed element, preferring the foreground window."""
+        needle = query.strip().lower()
+        if not needle:
+            return None
+        words = [word for word in needle.replace("_", " ").split() if len(word) >= 2]
+        with self._lock:
+            fg_hwnd = self._foreground.hwnd if self._foreground else 0
+            pool = [
+                (hwnd, element)
+                for hwnd, items in self._elements.items()
+                for element in items
+            ]
+        scored: list[tuple[int, ElementNode]] = []
+        for hwnd, element in pool:
+            if role and role.lower() not in element.role.lower():
+                continue
+            text = element.search_text
+            score = sum(1 for word in words if word in text)
+            if needle == element.name.strip().lower():
+                score += 5
+            elif needle in text:
+                score += 2
+            if score == 0:
+                continue
+            if hwnd == fg_hwnd:
+                score += 1
+            scored.append((score, element))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored[0][1]
+
+    def planner_context(self, max_chars: int = 1600) -> str:
+        """Render the graph for the Computer Use planner, including indexed elements."""
+        with self._lock:
+            text = self._render_locked(include_elements=True)
+        if len(text) <= max_chars:
+            return text
+        return text[: max(0, max_chars - 3)].rstrip() + "..."
+
     def apply_snapshot(self, snapshot: ScreenSnapshot) -> None:
         """Fold a ``ScreenSnapshot`` from ``ScreenAwarenessEngine`` into the graph."""
         self.update_foreground(
@@ -150,12 +263,15 @@ class WorldStateTracker:
     def snapshot(self) -> WorldState:
         """Return a shallow copy safe to read outside the lock."""
         with self._lock:
+            hwnd = self._foreground.hwnd if self._foreground else 0
             return WorldState(
                 foreground=self._foreground,
                 open_windows=list(self._open_windows),
                 tabs=list(self._tabs),
                 dialogs=list(self._dialogs),
                 focused_label=self._focused_label,
+                elements=list(self._elements.get(hwnd, [])),
+                element_generation=self._generations.get(hwnd, 0),
                 updated_at=time.time(),
             )
 
@@ -193,6 +309,11 @@ class WorldStateTracker:
                 "tabs=" + "|".join(f"{t.window_hwnd}:{t.title}" for t in self._tabs),
                 "dlg=" + "|".join(self._dialogs),
                 f"focus={self._focused_label}",
+                "els="
+                + "|".join(
+                    f"{hwnd}:{self._generations.get(hwnd, 0)}:{len(items)}"
+                    for hwnd, items in sorted(self._elements.items())
+                ),
             ]
         digest = hashlib.sha1("\n".join(parts).encode("utf-8", "replace"))
         return digest.hexdigest()[:16]
@@ -218,7 +339,7 @@ class WorldStateTracker:
         return text[: max(0, max_chars - 3)].rstrip() + "..."
 
     # -- internals -------------------------------------------------------
-    def _render_locked(self) -> str:
+    def _render_locked(self, include_elements: bool = False) -> str:
         lines: list[str] = []
         fg = self._foreground
         if fg is not None:
@@ -238,4 +359,15 @@ class WorldStateTracker:
             lines.append("DIALOGS: " + "; ".join(self._dialogs))
         if self._focused_label:
             lines.append(f"FOCUSED CONTROL: {self._focused_label}")
+        if include_elements:
+            hwnd = fg.hwnd if fg is not None else 0
+            elements = self._elements.get(hwnd, [])
+            if elements:
+                shown = "; ".join(
+                    f"[{i + 1}] {element.role.replace('Control', '')} "
+                    f"{element.name[:36]!r}"
+                    + (f" @{element.center}" if element.bounds != (0, 0, 0, 0) else "")
+                    for i, element in enumerate(elements[:16])
+                )
+                lines.append(f"ELEMENTS ({len(elements)}): {shown}")
         return "\n".join(lines)

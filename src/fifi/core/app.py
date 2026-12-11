@@ -163,6 +163,7 @@ class FifiDesktopApp:
             fifi_harness=self._fifi_harness,
             computer_use=self._computer_use,
             log=self._log,
+            confidence_threshold=config.computer_use.confidence_threshold,
         )
 
         self._live_agent = GeminiLiveAgent(
@@ -177,6 +178,8 @@ class FifiDesktopApp:
             mic=self._mic,
             audio_meter=self._audio_meter,
             speaker_verifier=self._speaker_verifier,
+            voice_gate_mode=config.audio.speaker_verify_mode,
+            orchestrator=self._orchestrator,
         )
 
         self._gesture_mon_lock = threading.Lock()

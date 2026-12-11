@@ -26,7 +26,8 @@ from fifi.config import SafetyConfig
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.planner import ActionLedger
 from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_fifi
-from fifi.core.world_state import TabNode, WorldStateTracker
+from fifi.core.task_loop import ActionStep, StepEvidence
+from fifi.core.world_state import ElementNode, TabNode, WorldStateTracker
 from fifi.providers.base import ToolDefinition
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ from fifi.tools.cua_bridge import CuaDriverBridge
 from fifi.tools.desktop_harness import (
     _dpi_aware_context,
     _focus_hwnd,
+    click_desktop_control,
     control_desktop_window,
     execute_calculator_via_uia,
     focus_window_reliable,
@@ -842,6 +844,75 @@ _PROMPT_APP_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 
+_ACTIONABLE_UIA_TYPES: dict[str, tuple[str, bool]] = {
+    "ButtonControl": ("button", True),
+    "EditControl": ("edit", False),
+    "LinkControl": ("link", True),
+    "ListItemControl": ("listitem", True),
+    "TabItemControl": ("tab", True),
+    "MenuItemControl": ("menuitem", True),
+    "CheckBoxControl": ("checkbox", True),
+    "RadioButtonControl": ("radio", True),
+    "ComboBoxControl": ("combobox", False),
+}
+
+
+def _collect_uia_elements(hwnd: int, *, max_items: int = 200) -> list[ElementNode]:
+    """Walk one window's UIA tree and index its actionable, named controls."""
+    if sys.platform != "win32" or not hwnd:
+        return []
+    found: list[ElementNode] = []
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return []
+            queue: list[tuple[Any, int]] = [(root, 0)]
+            visited = 0
+            while queue and len(found) < max_items and visited < 900:
+                node, depth = queue.pop(0)
+                visited += 1
+                ctype = str(getattr(node, "ControlTypeName", "") or "")
+                spec = _ACTIONABLE_UIA_TYPES.get(ctype)
+                if spec is not None:
+                    role, invokable = spec
+                    name = str(getattr(node, "Name", "") or "").strip()
+                    if name:
+                        rc = node.BoundingRectangle
+                        bounds = (
+                            (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+                            if rc
+                            else (0, 0, 0, 0)
+                        )
+                        found.append(
+                            ElementNode(
+                                window_hwnd=hwnd,
+                                role=role,
+                                name=name[:80],
+                                automation_id=str(
+                                    getattr(node, "AutomationId", "") or ""
+                                )[:60],
+                                bounds=bounds,
+                                enabled=bool(getattr(node, "IsEnabled", True)),
+                                invokable=invokable,
+                            )
+                        )
+                if depth < 12 and ctype not in {
+                    "DocumentControl",
+                    "ToolBarControl",
+                    "ScrollBarControl",
+                    "StatusBarControl",
+                }:
+                    with contextlib.suppress(Exception):
+                        for child in node.GetChildren():
+                            queue.append((child, depth + 1))
+    except Exception:
+        return found
+    return found
+
+
 def _enumerate_chrome_tabs_via_uia() -> list[tuple[int, str, Any]]:
     """Collect `(hwnd, tab_title, uia_node)` across all visible Chrome windows."""
     if sys.platform != "win32":
@@ -1356,6 +1427,8 @@ class FifiHarness:
         self._turn_family_counts: dict[str, int] = {}
         self._turn_family_state: dict[str, str] = {}
         self._pending_force_close: dict[str, float] = {}
+        self._invoke_failures: dict[str, int] = {}
+        self._elements_at = 0.0
         self._last_live_jpeg: bytes | None = None
         self._last_skill_context_key = ""
 
@@ -1382,6 +1455,10 @@ class FifiHarness:
     def capture_screen(self) -> ViewportCapture | None:
         return self._capture_fn()
 
+    def world_summary(self) -> str:
+        """Compact world-state text for task-loop evidence."""
+        return self._world.compact_summary()
+
     def _refresh_world_state(self) -> tuple[int, str, str, tuple[int, int, int, int]]:
         """Cheaply reconcile foreground + open windows into the state graph."""
         hwnd, title, proc, rect = self._fg_fn()
@@ -1390,6 +1467,19 @@ class FifiHarness:
             self._world.update_open_windows(self._windows_fn(self._own_hwnds, 8))
             self._world.update_focus(self._focus_label_fn())
         return hwnd, title, proc, rect
+
+    def _ensure_world_elements(self, *, force: bool = False) -> None:
+        """Refresh the indexed UIA element graph for the foreground window (throttled)."""
+        now = time.monotonic()
+        if not force and (now - self._elements_at) < 1.5:
+            return
+        hwnd, _title, _proc, _rect = self._fg_fn()
+        if not hwnd:
+            return
+        elements = _collect_uia_elements(hwnd)
+        if elements:
+            self._world.update_elements(hwnd, elements)
+        self._elements_at = now
 
     def describe_viewport_and_apps(self) -> str:
         """Strictly distinguish active viewport window vs open background windows."""
@@ -1651,7 +1741,8 @@ class FifiHarness:
                 if tree:
                     cua_tree = f"\nCUA UI TREE ({fg_title or fg_proc}):\n{tree}"
             skill_hint = self._maybe_skill_hint(f"{fg_title} {query}")
-            world_ctx = self._world.compact_summary()
+            self._ensure_world_elements()
+            world_ctx = self._world.planner_context()
             episodic_ctx = (
                 self._episodic.render_prompt_context(self._last_user_prompt)
                 if self._episodic is not None
@@ -1701,6 +1792,55 @@ class FifiHarness:
             clicks = int(params.get("clicks") or 1)
             fg_before = self._fg_fn()[0]
             px, py, pre = self._safe_click_bounds(x_val, y_val)
+
+            element: ElementNode | None = None
+            if label and btn == "left" and clicks == 1 and pre is not None:
+                self._ensure_world_elements()
+                element = self._world.resolve_element(label)
+                if element is not None and element.bounds != (0, 0, 0, 0):
+                    # The indexed element's real bounds beat model-guessed coordinates.
+                    px, py = element.center
+
+            # Element-first: invoke the UIA control directly (no cursor) when possible.
+            # Cursor coordinates remain the fallback once invocation keeps failing.
+            if label and btn == "left" and clicks == 1 and pre is not None:
+                invoke_key = low_lbl
+                if self._invoke_failures.get(invoke_key, 0) < 2:
+                    target_name = element.name if element is not None else label
+                    invoke_msg = click_desktop_control(
+                        target_name, app_hint=self._fg_fn()[2]
+                    )
+                    if invoke_msg.lower().startswith("clicked"):
+                        time.sleep(0.18)
+                        post_invoke = self._capture_fn()
+                        invoke_diff = jpegs_mean_diff(
+                            pre.jpeg_bytes,
+                            post_invoke.jpeg_bytes if post_invoke else None,
+                        )
+                        if invoke_diff >= 0.08:
+                            self._invoke_failures.pop(invoke_key, None)
+                            summary = self.describe_viewport_and_apps()
+                            world_note = (
+                                f" [world graph: {element.role} {element.name!r}]"
+                                if element is not None
+                                else ""
+                            )
+                            return HarnessToolOutcome(
+                                text=(
+                                    f"{invoke_msg}{world_note} (UIA invoke, no cursor)\n"
+                                    f"{summary}"
+                                ),
+                                screenshot_jpeg=(
+                                    post_invoke.jpeg_bytes if post_invoke else None
+                                ),
+                                viewport_summary=summary,
+                                screenshot_width=post_invoke.width if post_invoke else 0,
+                                screenshot_height=post_invoke.height if post_invoke else 0,
+                            )
+                    self._invoke_failures[invoke_key] = (
+                        self._invoke_failures.get(invoke_key, 0) + 1
+                    )
+
             ok = self._click_fn(px, py, btn, clicks)
             time.sleep(0.22)
             post = self._capture_fn()
@@ -2688,4 +2828,20 @@ class FifiHarness:
             viewport_summary=summary,
             screenshot_width=post.width if post else 0,
             screenshot_height=post.height if post else 0,
+        )
+
+class HarnessStepExecutor:
+    """Runs task-loop steps through FifiHarness and returns verified evidence."""
+
+    def __init__(self, harness: FifiHarness) -> None:
+        self._harness = harness
+
+    def execute(self, step: ActionStep) -> StepEvidence:
+        """Execute one step and report whether the outcome looks verified."""
+        outcome = self._harness.execute_tool(step.tool, dict(step.args))
+        return StepEvidence(
+            step=step,
+            ok=not _looks_like_failure(outcome.text),
+            output=outcome.text,
+            world_summary=self._harness.world_summary(),
         )

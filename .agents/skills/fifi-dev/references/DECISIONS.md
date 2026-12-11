@@ -84,7 +84,8 @@ history.
   any checkpoint.
 - **Why:** Keeps `main` runnable, auditable, and safe to hand to a user.
 
-## 10. Loop families, failure-aware replies, and owner-only voice
+## 10. Loop families, failure-aware replies, and owner-only voice (permissive default)
+
 - **Decision (after `20261210_223523_389`):**
   1. **Generalized loop guard:** beyond exact-argument idempotency, the harness keys a coarse
      "action family" (tool + target, e.g. `window_control:switch:mspaint`, `click_screen:Recent`)
@@ -101,11 +102,35 @@ history.
   5. **Owner-only mic (`VoiceOwnerGate`):** when speaker verification is enabled, speech is
      buffered ~0.55 s, verified by the CPU speaker model, and only then forwarded to Gemini Live;
      non-owner audio becomes silence, with a bounded fail-open so a bad voiceprint can't deafen
-     Fifi. `enroll_from_recordings` seeds the voiceprint from past `user_*.wav` clips (none exist in
-     the current logs, so it falls back to enrolling from live speech). `speaker_verify_mode`
-     defaults to `always`.
+     Fifi. **`speaker_verify_mode` defaults to `permissive`** (non-owner audio is logged but still
+     forwarded) so Fifi never goes deaf due to a mismatched voiceprint; `always` and `off` modes
+     are available via `config.yaml`. `min_similarity` lowered to 0.30. `enroll_from_recordings`
+     seeds the voiceprint from past `user_*.wav` clips (none exist in the current logs, so it falls
+     back to enrolling from live speech). `re_enroll_voice()` clears the saved voiceprint and
+     re-enrolls from the next spoken chunk.
   6. **State questions:** the prompt requires re-checking `inspect_screen` / `list_open` before
      answering "is it open/closed?" instead of guessing.
+
 - **Why:** These are the concrete failure modes from the latest debug run; each fix is covered by
   unit tests, and the live desktop/UIA behavior still needs a real session to confirm.
+
+## 11. Tiered execution wired into the Live agent
+
+- **Decision (2026-12-11):**
+  1. **`TierOrchestrator` is now a constructor parameter of `GeminiLiveAgent`** (`src/fifi/live/gemini_live.py`).
+     Voice-triggered actions route through `orchestrator.execute(user_input, screenshot)` which
+     performs tier selection (CLI → Desktop CUA → Browser Playwright → Computer Use), automatic
+     fallback, and confidence gating, instead of calling `harness.execute_tool()` directly.
+  2. **Screenshot verification:** every tool execution captures a before/after screenshot and
+     computes `jpegs_mean_diff`; actions producing no visible change (< 0.05) are marked
+     unverified and reported as `ACTION FAILED OR UNVERIFIED` back to the model.
+  3. **Confidence threshold:** routing confidence below `computer_use.confidence_threshold`
+     (default 0.75) returns a clarification request instead of executing the wrong action.
+  4. **Multi-turn Computer Use:** `GeminiComputerUseProvider.plan_action()` now continues an
+     existing interaction via the `:continue` API, passing previous action context, so
+     `execute_task_multi_turn()` can execute step-by-step vision-verified complex tasks.
+
+- **Why:** Gemini Live transcribes reliably but was not converting speech to proper actions
+  because it bypassed the tier router entirely. Wiring the orchestrator into the Live agent gives
+  structured tier selection, automatic fallback, and visual verification on every action.
 

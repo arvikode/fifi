@@ -52,8 +52,8 @@ class AudioConfig(BaseModel):
     pre_roll_sec: float = Field(default=0.60, ge=0.0)
     wake_chime: bool = True
     speaker_verify_enabled: bool = True
-    speaker_verify_threshold: float = Field(default=0.40, ge=0.1, le=0.95)
-    speaker_verify_mode: Literal["always", "when_media_playing", "off"] = "always"
+    speaker_verify_threshold: float = Field(default=0.30, ge=0.1, le=0.95)
+    speaker_verify_mode: Literal["always", "permissive", "when_media_playing", "off"] = "permissive"
 
 
 class OverlayConfig(BaseModel):

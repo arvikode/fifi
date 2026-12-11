@@ -88,6 +88,10 @@ def test_fifi_harness_viewport_separation_coords_safety_and_media(
         lambda *vks: sent_vks.append(vks) or True,
     )
     monkeypatch.setattr("fifi.tools.fifi_harness.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness.click_desktop_control",
+        lambda target, app_hint="": f"Could not find control {target!r}.",
+    )
 
     class _FakeMeter:
         def __init__(self) -> None:

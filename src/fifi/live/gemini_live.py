@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from fifi.core.session_log import SessionLogger
     from fifi.core.skills import SkillKnowledgeStore
 from fifi.core.skills import adapt_skills_context_for_fifi
+from fifi.core.tier_orchestrator import TierOrchestrator
 from fifi.events import (
     ActionEvent,
     AgentState,
@@ -281,12 +282,15 @@ class GeminiLiveAgent:
         mic: MicStream | None = None,
         audio_meter: WindowsAudioMeter | None = None,
         speaker_verifier: SpeakerVerifier | None = None,
+        voice_gate_mode: str = "permissive",
+        orchestrator: TierOrchestrator | None = None,
         tools: Sequence[ToolDefinition] | None = None,
         playback_factory: Callable[[int, threading.Event], CallbackAudioPlayer] | None = None,
     ) -> None:
         self._live_cfg = live_config
         self._audio_cfg = audio_config
         self._harness = harness
+        self._orchestrator = orchestrator
         self._bus = bus
         self._log = log
         self._recorder = recorder
@@ -302,6 +306,7 @@ class GeminiLiveAgent:
                 min_similarity=audio_config.speaker_verify_threshold,
                 enabled=self._owner_gate_enabled,
                 log=self._log.log,
+                mode=voice_gate_mode,
             )
             if speaker_verifier is not None
             else None
@@ -375,6 +380,33 @@ class GeminiLiveAgent:
             self._activation_mode = mode
             if mode == "continuous":
                 self._push_to_talk_active.clear()
+
+    def set_voice_verify_mode(self, mode: str) -> None:
+        """Change the voice-owner gate mode at runtime.
+
+        Modes: "always" (block non-owner), "permissive" (log but forward),
+        "off" (bypass verification).
+        """
+        if self._owner_gate is not None:
+            self._owner_gate.set_mode(mode)
+        self._log.log(f"[FIFI VOICE] Verify mode: {mode}")
+
+    def re_enroll_voice(self) -> bool:
+        """Clear the saved voiceprint and re-enroll from the next spoken chunk."""
+        if self._owner_gate is not None:
+            return self._owner_gate.re_enroll()
+        return False
+
+    def voice_verify_status(self) -> dict[str, object]:
+        """Return current voice-verification status for debug/overlay."""
+        if self._owner_gate is None:
+            return {"enabled": False, "enrolled": False, "mode": "off"}
+        return {
+            "enabled": True,
+            "enrolled": self._owner_gate._verifier.is_enrolled,
+            "mode": self._owner_gate.mode,
+            "sample_count": self._owner_gate._verifier.sample_count,
+        }
 
     def trigger_listen(self) -> None:
         """Interrupt playback and open a listening window (Ctrl+Shift+Space / UI)."""
@@ -980,6 +1012,21 @@ class GeminiLiveAgent:
                 self._last_action_at = time.monotonic()
                 self._bus.publish(StateChangedEvent(AgentState.THINKING, f"Running {cname}..."))
 
+                # ── Capture "before" screenshot for verification ──────────
+                before_jpeg: bytes | None = None
+                try:
+                    before_cap = await asyncio.to_thread(self._harness.capture_screen)
+                    if before_cap is not None:
+                        before_jpeg = before_cap.jpeg_bytes
+                except Exception:
+                    before_jpeg = None
+
+                # ── Execute the exact tool the model requested ─────────────
+                # The tier orchestrator's CLI/Desktop/Browser tiers are still
+                # placeholders, so routing through it here would replace real
+                # tool calls with "executed (placeholder)" text.  Run the
+                # harness directly; tier routing stays available for the
+                # planning layer once its tiers actually execute tools.
                 outcome: HarnessToolOutcome = await asyncio.to_thread(
                     self._harness.execute_tool, cname, cargs
                 )
@@ -999,6 +1046,21 @@ class GeminiLiveAgent:
                                     meta={"args": cargs},
                                 )
 
+                # ── Verify: did the screen actually change? ────────────────
+                verified = True
+                if outcome.screenshot_jpeg is not None and before_jpeg is not None:
+                    try:
+                        diff = jpegs_mean_diff(before_jpeg, outcome.screenshot_jpeg)
+                        if diff < 0.05 and not _looks_like_failure(outcome.text):
+                            verified = False
+                            if self._log:
+                                self._log.log(
+                                    f"[FIFI VERIFY] No screen change after {cname} "
+                                    f"(diff={diff:.3f}); marking unverified."
+                                )
+                    except Exception:
+                        verified = True  # Can't verify; assume OK
+
                 short_out = outcome.text.splitlines()[0] if outcome.text else "Done."
                 self._log.log(f"[FIFI ACTION | fifi:{cname}] {cargs} -> {short_out[:140]}")
                 self._recorder.record_event(
@@ -1013,8 +1075,8 @@ class GeminiLiveAgent:
                 response_payload: dict[str, Any] = {
                     "result": outcome.text + _verification_directive(outcome.text)
                 }
-                if _looks_like_failure(outcome.text):
-                    response_payload["error"] = "ACTION FAILED"
+                if _looks_like_failure(outcome.text) or not verified:
+                    response_payload["error"] = "ACTION FAILED OR UNVERIFIED"
                     if not self._turn_failure_text:
                         self._turn_failure_text = outcome.text
                 responses.append(

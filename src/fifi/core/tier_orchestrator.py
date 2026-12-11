@@ -52,6 +52,7 @@ class TierOrchestrator:
         fifi_harness: FifiHarness | None = None,
         computer_use: GeminiComputerUseProvider | None = None,
         log: SessionLogger | None = None,
+        confidence_threshold: float = 0.50,
     ) -> None:
         """
         Initialize 3-tier orchestrator.
@@ -70,6 +71,7 @@ class TierOrchestrator:
         self._harness = fifi_harness
         self._computer_use = computer_use
         self._log = log
+        self._confidence_threshold = confidence_threshold
 
     def execute(
         self,
@@ -125,6 +127,24 @@ class TierOrchestrator:
             self._log.log(
                 f"[TIER ROUTE] intent={user_input[:80]!r} tier={decision.tier.value} "
                 f"conf={decision.confidence:.2f}"
+            )
+
+        # Confidence gate: if the router is unsure, ask for clarification instead
+        # of guessing the wrong tier and executing the wrong action.
+        if decision.confidence < self._confidence_threshold:
+            if self._log:
+                self._log.log(
+                    f"[TIER CLARIFY] confidence {decision.confidence:.2f} below "
+                    f"threshold {self._confidence_threshold:.2f}; asking user."
+                )
+            return TierExecutionResult(
+                success=False,
+                output=(
+                    "[CLARIFICATION NEEDED] I'm not sure which action you want. "
+                    f"({decision.reason}) Could you rephrase?"
+                ),
+                tier=decision.tier,
+                error="clarification_needed",
             )
 
         # Execute in primary tier

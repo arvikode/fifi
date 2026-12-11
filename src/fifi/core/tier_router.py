@@ -146,18 +146,18 @@ def route_intent(
         and foreground_window.foreground_process.lower() in _DESKTOP_GUI_APPS
     )
 
-    # Tier 4: Computer Use (spatial) - check early to override labeled-UI tiers
-    for pattern, reason in _VISION_PATTERNS:
+    # Tier 2: Desktop (labeled desktop UI) — checked BEFORE vision so that
+    # app-launch commands like "open Paint" use CUA reliably instead of
+    # being captured by the broad vision pattern `\b(paint|sketch|doodle)\b`.
+    for pattern, reason in _DESKTOP_PATTERNS:
         if re.search(pattern, lower_input, re.IGNORECASE):
-            # High confidence if no labeled elements found
-            confidence = 0.90 if (cua_elements_found == 0 and aria_elements_found == 0) else 0.75
-            # Fallback to Desktop/Browser if computer use fails
-            fallback = ExecutionTier.DESKTOP if in_desktop_app else ExecutionTier.BROWSER
+            # Boost confidence if desktop app is active and CUA elements exist
+            confidence = 0.85 if (in_desktop_app and cua_elements_found > 0) else 0.70
             return RoutingDecision(
-                tier=ExecutionTier.COMPUTER_USE,
+                tier=ExecutionTier.DESKTOP,
                 reason=reason,
                 confidence=confidence,
-                fallback_tier=fallback,
+                fallback_tier=ExecutionTier.COMPUTER_USE if cua_elements_found < 3 else None,
             )
 
     # Tier 3: Browser (labeled web UI)
@@ -172,16 +172,19 @@ def route_intent(
                 fallback_tier=ExecutionTier.COMPUTER_USE if aria_elements_found == 0 else None,
             )
 
-    # Tier 2: Desktop (labeled desktop UI)
-    for pattern, reason in _DESKTOP_PATTERNS:
+    # Tier 4: Computer Use (spatial/unlabeled) — checked last so labeled UI
+    # tiers get first dibs. Only spatial tasks like "draw a circle" land here.
+    for pattern, reason in _VISION_PATTERNS:
         if re.search(pattern, lower_input, re.IGNORECASE):
-            # Boost confidence if desktop app is active and CUA elements exist
-            confidence = 0.85 if (in_desktop_app and cua_elements_found > 0) else 0.70
+            # High confidence if no labeled elements found
+            confidence = 0.90 if (cua_elements_found == 0 and aria_elements_found == 0) else 0.75
+            # Fallback to Desktop/Browser if computer use fails
+            fallback = ExecutionTier.DESKTOP if in_desktop_app else ExecutionTier.BROWSER
             return RoutingDecision(
-                tier=ExecutionTier.DESKTOP,
+                tier=ExecutionTier.COMPUTER_USE,
                 reason=reason,
                 confidence=confidence,
-                fallback_tier=ExecutionTier.COMPUTER_USE if cua_elements_found < 3 else None,
+                fallback_tier=fallback,
             )
 
     # Context-based fallback for ambiguous commands

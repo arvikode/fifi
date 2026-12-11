@@ -295,6 +295,27 @@ def test_auth_page_click_is_refused_with_handoff() -> None:
     assert clicks == []
 
 
+def test_numeric_tab_switch_resolves_to_title(monkeypatch: Any) -> None:
+    seen: list[str] = []
+    harness = FifiHarness(
+        capture_fn=lambda: ViewportCapture(
+            jpeg_bytes=b"\xff\xd8same", origin_x=0, origin_y=0, width=1280, height=720
+        ),
+        fg_fn=lambda: (1, "Gmail", "chrome.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["Gmail"],
+        tab_switch_fn=lambda query: seen.append(query)
+        or f"Switched Chrome tab to '{query}'.",
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "",
+    )
+    monkeypatch.setattr(
+        "fifi.tools.fifi_harness._enumerate_chrome_tabs_via_uia",
+        lambda: [(1, "Inbox - Gmail", None)],
+    )
+    harness.execute_tool("browser_action", {"action": "switch_tab", "value": "1"})
+    assert seen == ["Inbox - Gmail"]
+
+
 def test_fill_from_vault_without_vault_is_refused() -> None:
     harness = _harness({"title": "Gmail", "process": "chrome.exe"})
     outcome = harness._handle_fill_from_vault({"vault_key": "email"})

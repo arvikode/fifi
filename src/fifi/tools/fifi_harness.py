@@ -2783,6 +2783,11 @@ class FifiHarness:
 
         if act == "switch_tab":
             clean_val = value.strip()
+            if clean_val.isdigit():
+                tabs = _enumerate_chrome_tabs_via_uia()
+                index = int(clean_val) - 1
+                if 0 <= index < len(tabs):
+                    clean_val = tabs[index][1]
             if clean_val and clean_val.lower() not in {"next", "prev", "previous", "other"}:
                 uia_msg = self._tab_switch_fn(clean_val)
                 if uia_msg is not None:

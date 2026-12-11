@@ -1950,6 +1950,9 @@ class FifiHarness:
         if name == "click_screen":
             label = str(params.get("label") or "").strip()
             low_lbl = label.lower()
+            auth_blocker = self._page_handoff_blocker()
+            if auth_blocker:
+                return HarnessToolOutcome(text=auth_blocker)
             if (
                 self._safety.confirm_destructive
                 and not self._safety.allow_delete
@@ -2607,6 +2610,28 @@ class FifiHarness:
         if self._mcp is None or not self._mcp.playwright_enabled:
             return False
         return self._mcp.playwright_active or self._mcp.can_reuse_existing_chrome()
+
+    def _page_handoff_blocker(self) -> str:
+        """Refuse to click blindly on auth / verification / CAPTCHA pages."""
+        _hwnd, title, proc, _rect = self._fg_fn()
+        if proc.lower() not in _BROWSER_PROCESS_HINTS:
+            return ""
+        low = title.lower()
+        markers = (
+            "authenticate your email",
+            "sign in",
+            "signin",
+            "verify your email",
+            "captcha",
+            "just a moment",
+            "attention required",
+        )
+        if not any(marker in low for marker in markers):
+            return ""
+        return (
+            f"Chrome is on an authentication/verification page ({title[:90]!r}). "
+            "Finish signing in there and tell me when it's ready; I won't click blindly."
+        )
 
     def _handle_browser_action(self, raw_action: str, value: str) -> HarnessToolOutcome:
         act = raw_action.strip().lower().replace("-", "_").replace(" ", "_")

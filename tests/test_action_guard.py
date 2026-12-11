@@ -273,6 +273,28 @@ def test_world_graph_element_bounds_drive_cursor_fallback(monkeypatch: Any) -> N
     assert clicks == [(200, 230)]
 
 
+def test_auth_page_click_is_refused_with_handoff() -> None:
+    clicks: list[tuple[int, int]] = []
+    harness = FifiHarness(
+        capture_fn=lambda: ViewportCapture(
+            jpeg_bytes=b"\xff\xd8same", origin_x=0, origin_y=0, width=1280, height=720
+        ),
+        fg_fn=lambda: (
+            1,
+            "Authenticate Your Email Address - Gmail - Google Chrome",
+            "chrome.exe",
+            (0, 0, 1280, 720),
+        ),
+        windows_fn=lambda _own, _limit: ["Authenticate Your Email Address - Gmail"],
+        click_fn=lambda px, py, _btn, _cnt: clicks.append((px, py)) or True,
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "",
+    )
+    outcome = harness.execute_tool("click_screen", {"x": 77, "y": 214, "label": "Chat"})
+    assert "authentication/verification" in outcome.text
+    assert clicks == []
+
+
 def test_fill_from_vault_without_vault_is_refused() -> None:
     harness = _harness({"title": "Gmail", "process": "chrome.exe"})
     outcome = harness._handle_fill_from_vault({"vault_key": "email"})

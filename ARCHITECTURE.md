@@ -41,8 +41,8 @@ and safety.
                           CUA/UIA   Playwright   Windows    Computer Use
                           bridge      MCP          MCP        provider
 
-  side systems: WorldStateTracker · ActionLedger · Memory (3 tiers) · PII Vault
-                ScreenAwarenessEngine · VoiceOwnerGate · SessionRecorder
+  side systems: WorldStateTracker · WinEventWatcher · ActionLedger · Memory (3 tiers) · PII Vault
+                ScreenAwarenessEngine · VoiceOwnerGate · SessionRecorder · TaskManager · Guardrail
 ```
 
 ## 3. Task lifecycle
@@ -128,15 +128,19 @@ Executor: verify gone ──► done
 |---|---|
 | Live conversational front-end | Implemented (`GeminiLiveAgent`) |
 | Direct harness execution | Implemented (the placeholder tier orchestrator no longer intercepts calls) |
-| World state graph | Implemented, polled reconciliation |
+| World state graph | Implemented, with WinEvent invalidation and polling fallback |
 | Action ledger / family guard | Implemented |
 | Element-first clicks (UIA invoke -> cursor fallback) | Implemented |
 | Indexed element graph (UIA nodes, generation stamps, lookup) | Implemented |
 | `TaskLoop` state machine | Implemented and tested (`src/fifi/core/task_loop.py`) |
 | `HarnessStepExecutor` | Implemented (`src/fifi/tools/fifi_harness.py`) |
-| CU Planner adapter | Pending: map `ComputerUseResult` actions to `ActionStep`s |
-| Live `start_task` / `resume_task` tools | Pending |
-| WinEvent-driven world state | Pending |
+| CU Planner adapter | Implemented (`ComputerUsePlanner` / `ChatCompletionsPlanner`) |
+| Live `start_task` / `resume_task` tools | Implemented (`TaskManager` + harness task tools) |
+| WinEvent-driven world state | Implemented (`src/fifi/core/winevent.py`) |
+| Postcondition contracts | Implemented (`src/fifi/core/postconditions.py`) |
+| Guardrails / log redaction | Implemented (`guardrails.py`, `redaction.py`) |
+| Vault CLI / session consent | Implemented (`fifi vault ...`, `SessionConsent`) |
+| Replay/eval harness | Implemented (`fifi eval`, `evals/scenarios/`) |
 
 ## 8. Testing
 

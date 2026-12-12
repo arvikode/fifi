@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,6 +14,72 @@ from PIL import Image
 
 if TYPE_CHECKING:
     from fifi.core.session_log import SessionLogger
+
+_LIVE_WS_URI = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+_PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
+    "name": "plan_action",
+    "description": (
+        "Choose exactly one next desktop action, or ask the user to decide among visible "
+        "choices before continuing."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "enum": [
+                    "click_at",
+                    "hover_at",
+                    "type_text_at",
+                    "key_combination",
+                    "scroll_document",
+                    "drag_and_drop",
+                    "navigate",
+                    "go_back",
+                    "go_forward",
+                    "open_app",
+                    "ask_user",
+                    "done",
+                ],
+            },
+            "intent": {"type": "STRING"},
+            "x": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
+            "y": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
+            "end_x": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
+            "end_y": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
+            "text": {"type": "STRING"},
+            "press_enter": {"type": "BOOLEAN"},
+            "keys": {"type": "STRING"},
+            "direction": {
+                "type": "STRING",
+                "enum": ["up", "down", "left", "right"],
+            },
+            "url": {"type": "STRING"},
+            "app_name": {"type": "STRING"},
+            "question": {"type": "STRING"},
+            "options": {"type": "ARRAY", "items": {"type": "STRING"}},
+        },
+        "required": ["action", "intent"],
+    },
+}
+
+
+def _connect_live_websocket(api_key: str, timeout_seconds: float) -> Any:
+    """Open one authenticated Gemini Live session for a planner turn."""
+    from websockets.sync.client import connect
+
+    return connect(
+        _LIVE_WS_URI,
+        additional_headers={"x-goog-api-key": api_key},
+        open_timeout=min(10.0, timeout_seconds),
+        close_timeout=2.0,
+        max_size=16 * 1024 * 1024,
+    )
+
 
 # Gemini Computer Use action types
 ComputerUseAction = Literal[
@@ -23,6 +91,7 @@ ComputerUseAction = Literal[
     "drag",
     "wait",
     "navigate",
+    "ask_user",
 ]
 
 
@@ -47,11 +116,13 @@ class ComputerUseResult:
     safety_decision: Literal["allowed", "require_confirmation", "blocked"] | None = None
     safety_category: str | None = None
     is_complete: bool = False  # True if task is done
+    question: str = ""
+    options: tuple[str, ...] = ()
 
 
 class GeminiComputerUseProvider:
     """
-    Provider for Gemini Computer Use API (Gemini 4 Hydrogen, 4 Neon, 3.8 Flash).
+    Provider for desktop action planning through the Gemini Live WebSocket API.
 
     Supports browser, desktop, and mobile environments with pixel-precise
     click/type/scroll actions in normalized coordinates.
@@ -99,7 +170,7 @@ class GeminiComputerUseProvider:
         previous_actions: list[ComputerUseResult] | None = None,
     ) -> ComputerUseResult:
         """
-        Ask Gemini Computer Use for the next GUI action.
+        Ask Gemini Live for the next GUI action using one function-calling turn.
 
         Args:
             screenshot: Screenshot bytes (PNG/JPEG) or PIL Image.
@@ -138,77 +209,160 @@ class GeminiComputerUseProvider:
             f"Viewport: {viewport_width}x{viewport_height}. "
             "Choose the single next GUI action, or finish if the task is complete."
         )
-        request_body: dict[str, Any] = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inlineData": {
-                                "mimeType": "image/jpeg",
-                                "data": screenshot_b64,
-                            }
-                        },
-                    ],
-                }
-            ],
-            "tools": [{"computerUse": {"environment": "ENVIRONMENT_DESKTOP"}}],
-        }
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent"
-        )
-        import httpx
-
         if self._log:
             self._log.log(
-                f"[COMPUTER USE] generateContent model={self._model} "
+                f"[COMPUTER USE] Live WebSocket model={self._model} "
                 f"environment={self._environment} prompt={user_prompt[:80]!r}"
             )
         try:
-            resp = httpx.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": self._api_key,
-                },
-                json=request_body,
-                timeout=self._timeout,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except httpx.HTTPError as e:
-            detail = ""
-            if isinstance(e, httpx.HTTPStatusError):
-                detail = f" body={e.response.text[:400]}"
-            if self._log:
-                self._log.log(f"[COMPUTER USE ERROR] http_error: {e}{detail}")
-            raise RuntimeError(f"Gemini Computer Use API error: {e}{detail}") from e
-
-        candidates = data.get("candidates") or []
-        content = (candidates[0] if candidates else {}).get("content") or {}
-        parts = content.get("parts") or []
-        intent = " ".join(
-            str(part.get("text") or "")
-            for part in parts
-            if isinstance(part, dict) and part.get("text")
-        ).strip()
-        for part in parts:
-            if not isinstance(part, dict):
-                continue
-            call = part.get("functionCall")
-            if isinstance(call, dict):
-                return self._result_from_function_call(
-                    str(call.get("name") or ""),
-                    dict(call.get("args") or {}),
-                    intent,
+            with _connect_live_websocket(self._api_key, self._timeout) as ws:
+                ws.send(
+                    json.dumps(
+                        {
+                            "setup": {
+                                "model": f"models/{self._model}",
+                                "generationConfig": {"responseModalities": ["AUDIO"]},
+                                "systemInstruction": {
+                                    "parts": [
+                                        {
+                                            "text": (
+                                                "You are Fifi's desktop task planner. Inspect the "
+                                                "user's task and the latest screenshot, then call "
+                                                "plan_action exactly once with one next action. "
+                                                "Never claim an action has already been executed. "
+                                                "Coordinates must be normalized from 0 to 1000. "
+                                                "Use ask_user when the screenshot or observed "
+                                                "controls show multiple accounts, profiles, "
+                                                "identities, or another choice that requires the "
+                                                "user's preference or authorization. Describe the "
+                                                "visible choices and do not select one for "
+                                                "the user. "
+                                                "If screenshot and browser context conflict, trust "
+                                                "the current screenshot. "
+                                                "Use done only when the screenshot proves the task "
+                                                "is already complete."
+                                            )
+                                        }
+                                    ]
+                                },
+                                "tools": [
+                                    {
+                                        "functionDeclarations": [
+                                            _PLANNER_FUNCTION_DECLARATION
+                                        ]
+                                    }
+                                ],
+                            }
+                        }
+                    )
                 )
-        return ComputerUseResult(
-            action="wait",
-            intent=intent or "Task complete.",
-            is_complete=True,
-        )
+                setup_raw = ws.recv(timeout=self._timeout)
+                setup_packet = json.loads(
+                    setup_raw.decode("utf-8") if isinstance(setup_raw, bytes) else setup_raw
+                )
+                if "setupComplete" not in setup_packet:
+                    raise RuntimeError(
+                        f"Unexpected Gemini Live planner setup response: "
+                        f"{list(setup_packet.keys())}"
+                    )
+
+                ws.send(
+                    json.dumps(
+                        {
+                            "realtimeInput": {
+                                "video": {
+                                    "mimeType": "image/jpeg",
+                                    "data": screenshot_b64,
+                                }
+                            }
+                        }
+                    )
+                )
+                ws.send(json.dumps({"realtimeInput": {"text": prompt}}))
+
+                deadline = time.monotonic() + self._timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out waiting for a Gemini Live planner action.")
+                    raw = ws.recv(timeout=remaining)
+                    packet = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    if "error" in packet:
+                        raise RuntimeError(f"Gemini Live planner error: {packet['error']}")
+                    tool_call = packet.get("toolCall")
+                    calls = (
+                        tool_call.get("functionCalls", [])
+                        if isinstance(tool_call, dict)
+                        else []
+                    )
+                    for call in calls:
+                        if not isinstance(call, dict) or call.get("name") != "plan_action":
+                            continue
+                        args = call.get("args")
+                        if not isinstance(args, dict):
+                            raise RuntimeError(
+                                "Gemini Live planner returned invalid action arguments."
+                            )
+                        action_name = str(args.get("action") or "")
+                        intent = str(args.get("intent") or "")
+                        result = self._result_from_function_call(
+                            action_name, args, intent
+                        )
+                        if action_name == "done":
+                            result = ComputerUseResult(
+                                action="wait",
+                                intent=intent or "Task complete.",
+                                is_complete=True,
+                            )
+                        if self._log:
+                            coordinates = ""
+                            if result.x_norm is not None and result.y_norm is not None:
+                                coordinates = (
+                                    f" x={round(result.x_norm * 1000)}"
+                                    f" y={round(result.y_norm * 1000)}"
+                                )
+                            if result.action == "key_press" and result.key:
+                                coordinates += f" key={result.key}"
+                                if result.key.lower() == "win" and result.text:
+                                    coordinates += f" app={result.text[:48]!r}"
+                            self._log.log(
+                                f"[COMPUTER USE] planned action={result.action}"
+                                f"{coordinates} complete={result.is_complete}"
+                            )
+                        call_id = call.get("id")
+                        if call_id:
+                            ws.send(
+                                json.dumps(
+                                    {
+                                        "toolResponse": {
+                                            "functionResponses": [
+                                                {
+                                                    "id": call_id,
+                                                    "name": "plan_action",
+                                                    "response": {"result": "Action plan received."},
+                                                }
+                                            ]
+                                        }
+                                    }
+                                )
+                            )
+                        return result
+                    server_content = packet.get("serverContent")
+                    if isinstance(server_content, dict) and server_content.get("turnComplete"):
+                        raise RuntimeError(
+                            "Gemini Live planner completed without calling plan_action."
+                        )
+        except Exception as exc:
+            if self._log:
+                self._log.log(
+                    f"[COMPUTER USE ERROR] live_websocket_error "
+                    f"{type(exc).__name__}: {str(exc)[:400]}"
+                )
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(
+                f"Gemini Live planner error ({type(exc).__name__}): {exc}"
+            ) from exc
 
     def _result_from_function_call(
         self, name: str, args: dict[str, Any], intent: str
@@ -274,6 +428,26 @@ class GeminiComputerUseProvider:
                 action="navigate",
                 intent=intent or "Navigate",
                 text=str(args.get("url") or ""),
+            )
+        if name == "ask_user":
+            raw_options = args.get("options")
+            options = (
+                tuple(
+                    str(option).strip()[:100]
+                    for option in raw_options
+                    if str(option).strip()
+                )[:8]
+                if isinstance(raw_options, list)
+                else ()
+            )
+            question = str(
+                args.get("question") or intent or "How would you like me to proceed?"
+            )
+            return ComputerUseResult(
+                action="ask_user",
+                intent=intent or question,
+                question=question[:400],
+                options=options,
             )
         if name == "go_back":
             return ComputerUseResult(
@@ -445,6 +619,16 @@ def execute_computer_use_action(
         elif result.action == "key_press":
             if not result.key:
                 return {"success": False, "error": "No key specified"}
+            if result.key.lower() == "win" and result.text:
+                from fifi.tools.apps import open_desktop_app
+
+                outcome = open_desktop_app(result.text)
+                if any(
+                    marker in outcome.lower()
+                    for marker in ("couldn't", "could not", "not supported")
+                ):
+                    return {"success": False, "error": outcome}
+                return {"success": True, "error": None}
             from fifi.tools.desktop_harness import send_desktop_hotkey
 
             send_desktop_hotkey(result.key)
@@ -483,6 +667,12 @@ def execute_computer_use_action(
         elif result.action == "wait":
             time.sleep(result.wait_ms / 1000.0)
             return {"success": True, "error": None}
+
+        elif result.action == "ask_user":
+            return {
+                "success": False,
+                "error": result.question or "This action requires user input.",
+            }
 
         else:
             return {"success": False, "error": f"Unknown action: {result.action}"}

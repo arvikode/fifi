@@ -132,4 +132,8 @@ if __name__ == "__main__":
     print("1. Set GEMINI_API_KEY in .env")
     print("2. Run: uv run fifi run")
     print("3. Test drawing: 'Hey Fifi, draw a circle in Paint'")
-    print("4. Check logs: Get-Content logs/fifi_session.log | Select-String 'computer_use'")
+    print(
+        "4. Check logs: Get-Content "
+        '"$env:LOCALAPPDATA\\fifi\\logs\\fifi_session.log" '
+        "| Select-String 'computer_use'"
+    )

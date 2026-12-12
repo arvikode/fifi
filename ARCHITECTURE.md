@@ -150,4 +150,7 @@ Executor: verify gone ──► done
   dog components → save → close (save prompt) → `needs_user` → resume `"discard"` → reopen. It
   asserts the final state and that a failed step is never repeated with identical arguments.
 - A real desktop end-to-end run requires driving the live Windows desktop and API budget. Use
-  `launch_fifi_debug.bat` and review `logs/recordings/<session>/events.jsonl`.
+  `launch_fifi_debug.bat` and review
+  `%LOCALAPPDATA%\fifi\logs\recordings\<session>\events.jsonl`. For labeled clicks, filter
+  `grounding_debug` entries and group by `trace_id` to see DOM/UIA/world-graph lookup results,
+  coordinate selection/refinement, click coordinates, and post-click state verification.

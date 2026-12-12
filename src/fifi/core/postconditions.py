@@ -70,10 +70,12 @@ def _check_window(args: Mapping[str, Any], probe: WorldProbe) -> PostconditionRe
     target = str(args.get("app_name") or "").strip()
     if not target:
         return _unverifiable("no app name was given")
+    needle = target.lower()
     if action in {"open", "switch"}:
-        if probe.mentions(target):
-            return _passed(f"{target} is present")
-        return _failed(f"{target} is not in the foreground or open windows")
+        active = " | ".join((probe.foreground_title, probe.foreground_process)).lower()
+        if needle in active:
+            return _passed(f"{target} is in the foreground")
+        return _failed(f"{target} is not in the foreground")
     if action == "close":
         if probe.mentions(target):
             return _failed(f"{target} still appears to be open")

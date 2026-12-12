@@ -126,9 +126,9 @@ history.
      unverified and reported as `ACTION FAILED OR UNVERIFIED` back to the model.
   3. **Confidence threshold:** routing confidence below `computer_use.confidence_threshold`
      (default 0.75) returns a clarification request instead of executing the wrong action.
-  4. **Multi-turn Computer Use:** `GeminiComputerUseProvider.plan_action()` now continues an
-     existing interaction via the `:continue` API, passing previous action context, so
-     `execute_task_multi_turn()` can execute step-by-step vision-verified complex tasks.
+  4. **Multi-turn Computer Use:** `execute_task_multi_turn()` captures a fresh screenshot and
+     calls `plan_action()` for each turn, passing prior action context to the shared
+     `gemini-4-live` model through its Live WebSocket API.
 
 - **Why:** Gemini Live transcribes reliably but was not converting speech to proper actions
   because it bypassed the tier router entirely. Wiring the orchestrator into the Live agent gives
@@ -138,9 +138,10 @@ history.
 
 - **Decision (2026-12-11, completing roadmap phases 5-15):**
   1. **Planner shares the Live model.** `computer_use.model` defaults to `gemini-4-live`, so the
-     Computer Use planner and the Live conversation use the same model for now. No architecture
-     change: `ComputerUsePlanner` and `ChatCompletionsPlanner` stay behind the `Planner`
-     protocol, and a dedicated Computer Use model can be configured later.
+     Computer Use planner and the Live conversation use the same model for now. The planner uses
+     Gemini Live's `BidiGenerateContent` WebSocket with a function call, not `generateContent`.
+     `ComputerUsePlanner` and `ChatCompletionsPlanner` stay behind the `Planner` protocol, and a
+     dedicated Computer Use model can be configured later.
   2. **Background task tools.** `TaskManager` owns at most one `TaskLoop` on a daemon thread and
      the harness exposes `start_task`, `task_status`, `resume_task`, `cancel_task`. The Live
      session stays responsive; `TaskLoop.cancel()` is checked between steps so cancellation is
@@ -171,4 +172,98 @@ history.
   went stale between polls, browser controls grounded by guessed pixels, planners without memory,
   and secrets that could leak into logs. Each phase closes one of those gaps with tests, while
   keeping the cloud-first architecture and the single tool surface unchanged.
+
+## 13. Debug artifacts use a stable local data directory
+
+- **Decision (2026-12-11):** Store the rolling session log at
+  `%LOCALAPPDATA%\fifi\logs\fifi_session.log` and debug recordings under
+  `%LOCALAPPDATA%\fifi\logs\recordings`, rather than paths relative to the process working
+  directory. Log the session-log path at startup.
+- **Why:** Launching the debug batch file from different checkouts made run artifacts difficult
+  to locate. A stable per-user path makes logs and recordings discoverable without depending on
+  which checkout launched Fifi, and follows the project storage constraint.
+
+## 14. Debug target-grounding decisions as structured events
+- **Decision (2026-12-11):** When debug recording is enabled, emit redacted `grounding_debug`
+  events correlated by a per-attempt trace ID. Record the DOM and world-graph matches, UIA
+  invocation result, coordinate-refinement methods/errors, actual screen coordinates, click
+  return value, foreground change, pixel diff, and final verification result. UIA tree scans
+  and Flash refinement report caught errors instead of making them indistinguishable from an
+  ordinary “no match.”
+- **Why:** The reproduced Gmail “Chat” click reached the correct application and had no visible
+  effect, but prior telemetry did not establish whether semantic lookup failed, invocation failed,
+  or a coordinate guess missed. These events identify the failed stage without logging full DOM
+  or accessibility trees.
+
+## 15. Live planner loop guard and console-safe diagnostics
+- **Decision (2026-12-11):** Use the Live WebSocket for `gemini-4-live` planner turns. Log each
+  planned action type and normalized click coordinates without logging typed text. Stop the task
+  before executing an identical `click_screen` step when the preceding identical click succeeded;
+  read-only screen inspections do not reset this check. Report that the target state is unconfirmed
+  rather than claiming the task succeeded. Escape characters that the active Windows console
+  encoding cannot represent while preserving the original UTF-8 session log.
+- **Why:** The live Gmail “Chat” run reached the planner but exhausted its 24-step budget after
+  repeatedly selecting the same sidebar control. World-graph matching and a UIA visible-change
+  signal show the click was attempted, but pixel changes alone do not prove navigation. The same
+  run's `UnicodeEncodeError` disconnected the voice session, so logging must not propagate console
+  encoding failures into runtime control.
+
+## 16. Enforce browser focus at action execution
+- **Decision (2026-12-11):** Gmail planner actions other than explicit window-control steps carry
+  the configured browser as a required foreground process. `HarnessStepExecutor` checks the
+  foreground immediately before execution, asks the harness to open the browser if focus changed,
+  and skips the planned action unless foreground ownership is confirmed.
+- **Why:** Planner-time focus checks left a race between receiving a plan and executing its click;
+  one direct run planned with Chrome active but observed GitHub foreground after the action. The
+  guard and both refocus-success/refocus-failure paths have focused tests. End-to-end Gmail Chat
+  navigation remains unconfirmed.
+- **Validation note:** The guarded run at
+  `%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\20261211_222713_884` still did not reach
+  Chat. The trace exposed a `Back from sign in` UIA control while Chrome was foreground and
+  Playwright grounding was inactive. A later desktop capture showed Chrome's profile chooser with
+  multiple profiles; the user must choose the intended account before Gmail automation continues.
+
+## 17. Replan on ungrounded targets instead of guessing
+- **Decision:** Normalize target and control text into meaningful tokens, reject incidental
+  substring matches and tied candidates, and refuse coordinate fallback when the active window has
+  accessible controls but none matches the requested target. Return the visible control names and
+  current screenshot as failed evidence for replanning. The Computer Use prompt also requires
+  reasoning from observed state, treating unexpected prerequisites as state to resolve or ask
+  about, and verifying the requested result before completion.
+- **Why:** The live trace showed the requested Gmail Chat target loosely matching the unrelated
+  `Back from sign in` UIA control, after which coordinate fallback still clicked. Generic grounding
+  and evidence feedback prevent that false match without encoding profile dialogs or navigation
+  rules for individual apps.
+- **Follow-up:** If the planner makes another ungrounded click request while the same accessible
+  controls are still present, pause and ask the user instead of trying additional coordinates. The
+  last live trace showed two refused targets followed by a Gemini timeout; this pause is unit-tested,
+  but the timed-out run did not exercise it.
+- **Browser attachment finding (2026-12-12):** Chrome is showing its profile chooser, but the
+  existing process has no CDP port and the Playwright extension is not installed. Playwright MCP
+  therefore starts/observes its separate managed profile (`about:blank`) rather than the visible
+  user's browser. Do not treat that page context as the user's Chrome state. The user must choose
+  one of the visible profiles; browser-extension installation also requires user approval.
+- **Visible-choice handling (2026-12-12):** Supply a freshly refreshed foreground UIA/accessibility
+  observation together with the desktop screenshot to the planner. Include Playwright state only
+  when its session is already active, and explicitly distinguish it from the visible browser.
+  Support a structured `ask_user` planner outcome with visible options for choices requiring user
+  preference or authorization. The model must not choose an account/profile on the user's behalf.
+- **Live check:** `gemini-4-live` observed the current desktop and returned `ask_user`, requesting
+  the desired Chrome profile before navigating to Gmail Chat. It returned an open-ended question
+  rather than enumerated profile options; no click or profile selection was performed.
+
+## 18. Visually ground browser clicks and verify completion claims
+- **Decision (2026-12-12):** When a labeled click targets a browser page but no semantic page
+  element matches, use the existing screenshot vision refiner to locate the target before clicking,
+  even if the browser exposes no page controls through UIA. Keep refusing the click when the
+  visual refiner cannot identify it. If a planner claims completion before any successful step,
+  inspect a fresh screen before accepting the claim.
+- **Why:** In Gmail, UIA exposed only Chrome frame controls (or no page controls), while Playwright
+  was detached from the user's visible profile. Gemini Live also returned misplaced coordinates
+  and once claimed Inbox was already open while the screenshot showed Chat. These changes let the
+  harness ground a current visible target without embedding Gmail/profile-specific rules and
+  prevent immediate completion claims from skipping screen verification.
+- **Live validation:** After the user selected the Aravind profile, a `TaskLoop` run opened Gmail
+  Chat from Inbox. The final screenshot showed Chat Home at `/mail/u/0/chat/home`; the artifact is
+  `%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\aravind-gmail-chat-final.jpg`.
 

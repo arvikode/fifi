@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -10,8 +12,9 @@ from fifi.core.redaction import redact_text
 
 
 def default_session_log_path() -> Path:
-    """Place rolling session logs inside workspace `logs/` so agents can inspect directly."""
-    return Path("logs") / "fifi_session.log"
+    """Place rolling session logs under the user's Fifi data directory."""
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    return local_app_data / "fifi" / "logs" / "fifi_session.log"
 
 
 class SessionLogger:
@@ -52,4 +55,9 @@ class SessionLogger:
             with self._path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         if also_stdout:
+            encoding = getattr(sys.stdout, "encoding", None)
+            if encoding:
+                safe_message = safe_message.encode(
+                    encoding, errors="backslashreplace"
+                ).decode(encoding)
             print(safe_message, flush=True)

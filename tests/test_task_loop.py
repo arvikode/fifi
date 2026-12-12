@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 from fifi.core.task_loop import (
     ActionStep,
     PlannerDecision,
@@ -12,7 +14,12 @@ from fifi.core.task_loop import (
     TaskLoop,
     TaskState,
 )
-from fifi.tools.fifi_harness import FifiHarness, HarnessStepExecutor, ViewportCapture
+from fifi.tools.fifi_harness import (
+    FifiHarness,
+    HarnessStepExecutor,
+    HarnessToolOutcome,
+    ViewportCapture,
+)
 
 
 def _steps(*steps: ActionStep) -> PlannerDecision:
@@ -178,6 +185,115 @@ def test_budget_exhaustion_fails_cleanly() -> None:
     assert len(result.evidence) == 3
 
 
+def test_repeated_successful_click_stops_before_clicking_again() -> None:
+    click = ActionStep(
+        "click_screen",
+        {"x": 70, "y": 272, "label": "Click Chat"},
+    )
+    repeat_click = ActionStep(
+        "click_screen",
+        {"x": 70, "y": 272, "label": "Navigate to Chat"},
+    )
+
+    class _RepeatingClickPlanner:
+        def decide(
+            self, goal: str, evidence: list[StepEvidence], user_answer: str | None
+        ) -> PlannerDecision:
+            if evidence and evidence[-1].step.tool == "click_screen":
+                return _steps(ActionStep("inspect_screen", {}), repeat_click)
+            return _steps(click)
+
+    class _CountingExecutor:
+        def __init__(self) -> None:
+            self.clicks = 0
+
+        def execute(self, step: ActionStep) -> StepEvidence:
+            if step.tool == "click_screen":
+                self.clicks += 1
+            return StepEvidence(step=step, ok=True, output="screen changed")
+
+    executor = _CountingExecutor()
+    result = TaskLoop(_RepeatingClickPlanner(), executor).run("navigate to Chat")
+
+    assert result.state is TaskState.FAILED
+    assert "repeated a successful click" in result.summary
+    assert executor.clicks == 1
+
+
+def test_repeated_ungrounded_click_pauses_for_user() -> None:
+    first_click = ActionStep(
+        "click_screen",
+        {"x": 64, "y": 254, "label": "Click Chat in the sidebar"},
+    )
+    repeated_click = ActionStep(
+        "click_screen",
+        {"x": 64, "y": 254, "label": "Select Chat"},
+    )
+
+    class _RepeatingClickPlanner:
+        def decide(
+            self, goal: str, evidence: list[StepEvidence], user_answer: str | None
+        ) -> PlannerDecision:
+            return _steps(repeated_click if evidence else first_click)
+
+    class _RefusingExecutor:
+        def __init__(self) -> None:
+            self.clicks = 0
+
+        def execute(self, step: ActionStep) -> StepEvidence:
+            self.clicks += 1
+            return StepEvidence(
+                step=step,
+                ok=False,
+                output=(
+                    "[VERIFY: no semantic target match. No click was made. "
+                    "Current controls: Back from sign in.]"
+                ),
+            )
+
+    executor = _RefusingExecutor()
+    result = TaskLoop(_RepeatingClickPlanner(), executor).run("navigate to Chat")
+
+    assert result.state is TaskState.WAITING_FOR_USER
+    assert "same target was requested again" in result.question
+    assert executor.clicks == 1
+
+
+def test_repeated_ungrounded_clicks_pause_when_controls_stay_the_same() -> None:
+    clicks = [
+        ActionStep("click_screen", {"x": 114, "y": 314, "label": "Navigate to Gmail"}),
+        ActionStep("click_screen", {"x": 70, "y": 650, "label": "Click Chat"}),
+        ActionStep("click_screen", {"x": 70, "y": 254, "label": "Select Chat"}),
+    ]
+
+    class _ChangingCoordinatePlanner:
+        def decide(
+            self, goal: str, evidence: list[StepEvidence], user_answer: str | None
+        ) -> PlannerDecision:
+            return _steps(clicks[min(len(evidence), len(clicks) - 1)])
+
+    class _UnmatchedControlsExecutor:
+        def __init__(self) -> None:
+            self.clicks = 0
+
+        def execute(self, step: ActionStep) -> StepEvidence:
+            self.clicks += 1
+            return StepEvidence(
+                step=step,
+                ok=False,
+                output=(
+                    "[VERIFY: no semantic target match. No click was made. "
+                    "Current controls: New tab; Search tabs; Close.]"
+                ),
+            )
+
+    executor = _UnmatchedControlsExecutor()
+    result = TaskLoop(_ChangingCoordinatePlanner(), executor).run("navigate to Chat")
+
+    assert result.state is TaskState.WAITING_FOR_USER
+    assert executor.clicks == 2
+
+
 class _ChangingPlanner:
     def __init__(self) -> None:
         self.calls = 0
@@ -246,6 +362,84 @@ def test_harness_step_executor_reports_truth() -> None:
     )
     assert not bad.ok
     assert "doesn't appear to be open" in bad.output
+
+
+def test_harness_step_executor_refocuses_before_required_browser_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def capture() -> ViewportCapture:
+        return ViewportCapture(
+            jpeg_bytes=b"\xff\xd8\xff\xe0screen",
+            origin_x=0,
+            origin_y=0,
+            width=1280,
+            height=720,
+        )
+
+    harness = FifiHarness(
+        capture_fn=capture,
+        fg_fn=lambda: (1, "GitHub Copilot", "github.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["GitHub Copilot"],
+    )
+    foreground = ["github.exe"]
+    calls: list[str] = []
+    clicked_in: list[str] = []
+
+    def execute_tool(name: str, args: dict[str, object] | None = None) -> HarnessToolOutcome:
+        calls.append(name)
+        if name == "window_control":
+            foreground[0] = "chrome.exe"
+            return HarnessToolOutcome("[VERIFIED: chrome is in the foreground]")
+        clicked_in.append(foreground[0])
+        return HarnessToolOutcome("Clicked Chat.")
+
+    monkeypatch.setattr(harness, "foreground_process_name", lambda: foreground[0])
+    monkeypatch.setattr(harness, "execute_tool", execute_tool)
+    monkeypatch.setattr(harness, "world_summary", lambda: f"FOREGROUND: {foreground[0]}")
+
+    evidence = HarnessStepExecutor(harness).execute(
+        ActionStep("click_screen", {"x": 70, "y": 250}, required_foreground="chrome")
+    )
+
+    assert evidence.ok
+    assert calls == ["window_control", "click_screen"]
+    assert clicked_in == ["chrome.exe"]
+
+
+def test_harness_step_executor_skips_action_if_refocus_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def capture() -> ViewportCapture:
+        return ViewportCapture(
+            jpeg_bytes=b"\xff\xd8\xff\xe0screen",
+            origin_x=0,
+            origin_y=0,
+            width=1280,
+            height=720,
+        )
+
+    harness = FifiHarness(
+        capture_fn=capture,
+        fg_fn=lambda: (1, "GitHub Copilot", "github.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _own, _limit: ["GitHub Copilot"],
+    )
+    calls: list[str] = []
+
+    def execute_tool(name: str, args: dict[str, object] | None = None) -> HarnessToolOutcome:
+        calls.append(name)
+        return HarnessToolOutcome("Chrome is not in the foreground.")
+
+    monkeypatch.setattr(harness, "foreground_process_name", lambda: "github.exe")
+    monkeypatch.setattr(harness, "execute_tool", execute_tool)
+    monkeypatch.setattr(harness, "world_summary", lambda: "FOREGROUND: github.exe")
+
+    evidence = HarnessStepExecutor(harness).execute(
+        ActionStep("click_screen", {"x": 70, "y": 250}, required_foreground="chrome")
+    )
+
+    assert not evidence.ok
+    assert "action not executed" in evidence.output
+    assert calls == ["window_control"]
 
 
 def test_planner_decision_serializes_for_logging() -> None:

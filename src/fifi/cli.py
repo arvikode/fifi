@@ -57,7 +57,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--recordings-dir",
         type=Path,
         default=None,
-        help="Recordings root to scan (default: logs/recordings).",
+        help="Recordings root to scan (default: %LOCALAPPDATA%\\fifi\\logs\\recordings).",
     )
 
     fb_p = sub.add_parser("feedback", help="Inspect Fifi's self-improvement queue.")
@@ -158,7 +158,7 @@ def _format_event_line(ev: dict[str, object]) -> str:
 def _cmd_monitor(limit: int = 40, follow: bool = False) -> int:
     session_dir, events = load_latest_session_events(default_recordings_root(), limit=limit)
     if session_dir is None:
-        print("No recorded sessions found under logs/recordings/.")
+        print(f"No recorded sessions found under {default_recordings_root()}.")
         return 1
     print(f"Session: {session_dir}")
     for ev in events:

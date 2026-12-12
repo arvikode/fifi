@@ -1,6 +1,6 @@
 # Project Status & Roadmap
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-12
 
 ## Current Status: Cloud-First Gemini Live Runtime with Tiered Action Reliability
 
@@ -22,9 +22,9 @@ LLM/STT/TTS inference.
 - **Confidence gate:** `TierOrchestrator` refuses to auto-execute when routing confidence is
   below threshold (default 0.75 from `computer_use.confidence_threshold`), returning a
   clarification request instead of guessing.
-- **Multi-turn Computer Use:** `GeminiComputerUseProvider.execute_task_multi_turn` is implemented
-  via the interactions `:continue` API, enabling step-by-step vision-verified complex tasks
-  (e.g., "draw a circle in Paint").
+- **Multi-turn Computer Use:** `GeminiComputerUseProvider.execute_task_multi_turn` obtains a fresh
+  screenshot and calls the shared Gemini Live WebSocket planner on each turn, passing prior action
+  context (e.g., for "draw a circle in Paint").
 - **Voice gate permissive mode:** `speaker_verify_mode` defaults to `permissive` (logs
   non-owner detections but still forwards audio), so Fifi never goes deaf due to a mismatched
   voiceprint. `always` and `off` modes are available; threshold lowered to 0.30.
@@ -37,6 +37,8 @@ LLM/STT/TTS inference.
   fingerprint, diff, and a budgeted prompt summary.
 - **Verified action loop:** idempotency ledger, plan executor with verification/re-planning,
   failure-aware `[VERIFY]` tool responses, duplicate-reply suppression.
+- **Completion check:** a planner completion received before any successful step triggers a
+  fresh screen inspection before the task can be marked done.
 - **Memory:** tier 1 preferences/rules (`UserMemoryStore`), tier 2 episodes (SQLite), tier 3
   self-curated `memory_or_notes` with approval gates.
 - **PII vault:** DPAPI-encrypted at rest, capability tokens resolved locally, consent for sensitive
@@ -47,13 +49,18 @@ LLM/STT/TTS inference.
   synced to Notepad.
 - **Screen awareness:** `ScreenAwarenessEngine` with UIA + browser ARIA context, shared by the
   router, harness, and world state.
+- **Debug artifacts:** Session logs and debug recordings now default to
+  `%LOCALAPPDATA%\fifi\logs\`, independent of the launch working directory; the startup log
+  prints the session-log path. Debug recordings also include redacted `grounding_debug` events
+  for DOM/UIA/world-graph lookup, coordinate refinement, actual click coordinates, and visible
+  post-click changes, correlated by a per-attempt trace ID.
 - **UI:** `PySide6-Essentials` overlay (`WS_EX_NOACTIVATE`, excluded from capture) plus tray, and
   optional CPU-only MediaPipe gestures (off by default).
 
 ### Verification
 - `ruff check src tests`
 - `mypy --strict src`
-- `pytest -m "not integration"` (offscreen, 172 tests)
+- `pytest -m "not integration"` (offscreen; count reflects the last completed verification run)
 
 `verify.py` is the gate for every checkpoint; `main` only holds green checkpoints.
 
@@ -81,14 +88,90 @@ All remaining roadmap phases are implemented and unit-tested:
   simulated Paint executor with per-scenario pass rates.
 
 The planner (Computer Use / task loop) now shares `gemini-4-live` via
-`computer_use.model`; a dedicated Computer Use model can be configured later
-without an architecture change.
+`computer_use.model` and uses the Live WebSocket function-call interface rather than
+`generateContent`. A dedicated Computer Use model can be configured later without an
+architecture change.
+
+### Live planner test (2026-12-11)
+The planner connected successfully using Gemini Live WebSocket and reached the Gmail “Chat”
+sidebar control, but the task failed after the 24-step budget. The recording shows repeated
+clicks on the same target; world-graph matching and UIA visible-change results confirm attempted
+interaction, not that Gmail Chat became the active view. The reported “23 verified steps” were
+steps without a recognized failure, not semantic task verification; click postconditions only
+confirm a pixel change. The task loop now stops before an identical repeat click after a
+successful attempt and reports the target as unconfirmed. Planned action types and coordinates
+are logged for the next run. A Windows console `UnicodeEncodeError` also ended the Live voice
+session; console output now escapes unsupported characters while retaining the UTF-8 file log.
+
+### Planner focus race follow-up (2026-12-11)
+Later direct planner runs exposed a race: Chrome could be foreground while the model planned a
+Gmail action, then another app could become foreground before the click executed. Gmail planner
+actions now carry a required-browser foreground condition. The executor rechecks focus immediately
+before the action, attempts to reopen the configured browser if focus changed, and refuses the
+planned action unless foreground ownership is confirmed. This is covered by focused tests; a live
+Gmail Chat navigation is still not confirmed.
+
+The recorded run (`%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\20261211_222713_884`)
+failed after 24 steps. Chrome was foreground during the attempted Chat click, but UIA matched a
+`Back from sign in` control, Playwright DOM grounding was inactive, and the click changed foreground
+back to GitHub. A later direct desktop capture showed Chrome's “Who's using Chrome?” profile chooser
+with multiple profiles. This confirms that an account/profile choice is required before Gmail can
+be reached; Fifi must not infer which profile to open.
+
+The shared grounding path now tokenizes semantic targets instead of matching incidental substrings,
+rejects ambiguous matches, and refuses coordinate fallback when accessible controls exist but none
+matches the requested target. That failure, along with the available control labels, is returned to
+the planner so it can reassess the live screen rather than treating an unrelated click as progress.
+Planner instructions now require reasoning from observed screen/evidence and verifying the requested
+result before declaring completion; these rules are app-agnostic. Repeated ungrounded clicks now
+pause for user input when the observed controls remain unchanged.
+
+The bounded rerun at
+`%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\20261211_223529_868` did not reach Chat.
+The first two requested clicks had no semantic target match and were not executed; Playwright DOM
+grounding was inactive, with UIA exposing Chrome frame controls rather than Gmail controls. The
+planner then timed out, so the new repeated-target pause was validated by unit tests but not by
+this live run.
+
+Playwright MCP's default managed profile produced an empty `about:blank` snapshot. The existing
+Chrome process has no CDP endpoint, and the Playwright browser extension is not installed, so
+Playwright cannot observe the visible Chrome profile chooser or its signed-in account. A fresh
+desktop capture confirms three profiles are offered. End-to-end navigation is blocked pending the
+user's explicit profile choice; no profile was selected.
+
+The task planner now receives a refreshed foreground UIA observation alongside the screenshot;
+browser-managed context is only included when that Playwright session is already active. The model
+can return a structured `ask_user` decision with choices when the screen requires a profile,
+account, identity, or other user-owned decision. At that checkpoint, selecting a profile remained
+blocked until the user answered.
+
+A planner-only live check using `gemini-4-live` against the current desktop returned `ask_user` and
+asked which Chrome profile to use for Gmail; no action was executed. The model did not provide a
+closed list of options, so the user can answer with the profile name shown on screen. This verifies
+that the planner recognizes the account-choice prerequisite and requests user intent; profile
+selection and Gmail Chat navigation were still pending at that point.
+
+## Live Gmail Chat confirmation (2026-12-12)
+The user explicitly selected the Aravind Chrome profile. The visible profile tile opened the
+Aravind Gmail account. A subsequent live task-loop run exposed two remaining issues: Gemini can
+return a wrong click coordinate for a visibly labeled Gmail control, and it can claim a requested
+page is already open when it is not. Chrome UIA did not expose Gmail page controls, and Playwright
+was not attached to the visible profile.
+
+The harness now uses its screenshot vision refiner for labeled browser targets when no accessible
+page element matches, even when Chrome exposes no page controls at all. It refuses the click if
+that independent visual lookup cannot locate the target. The planner also requests a fresh screen
+inspection before accepting a completion claim made without any successful step.
+
+After these changes, the live `TaskLoop` navigated from Gmail Inbox to Chat in the selected Aravind
+profile. The final screenshot showed Gmail Chat Home and the address `/mail/u/0/chat/home`.
+The screenshot is saved at
+`%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\aravind-gmail-chat-final.jpg`.
 
 ## Active handoff / next steps
-1. **Live validation:** run `launch_fifi_debug.bat` with desktop consent and
-   exercise `start_task` → `task_status` → `resume_task` end to end. CU calls have
-   historically hit 429 quota / 503 high demand, so confirm the shared
-   `gemini-4-live` planner responds.
+1. **Browser attachment:** the selected Aravind profile is active and Gmail Chat navigation has
+   been confirmed. Playwright still cannot attach to the visible Chrome instance; keep its managed
+   profile distinct and do not infer page state from it.
 2. **WinEvent live check:** confirm the hook thread reports foreground/dialog
    changes and the element cache is invalidated in a real session.
 3. **Voice-lock validation with data:** record real `user_*.wav` clips, then run
@@ -109,8 +192,9 @@ without an architecture change.
 - **Next:** live-session validation of the task loop and shared `gemini-4-live` planner.
 
 ## Known limitations
-- The shared `gemini-4-live` planner has not been validated against a live CU-capable endpoint
-  (quota/availability permitting).
+- The shared `gemini-4-live` planner can still misread the current page or choose an incorrect
+  coordinate; screenshot-based target refinement and fresh-screen completion checks mitigate this,
+  but additional live workflows are needed to measure reliability.
 - WinEvent hooks are exercised by unit tests; a live desktop session is still needed to confirm
   hook delivery.
 - UIA/Chrome behavior is covered by unit tests, not yet by a fully green live session.

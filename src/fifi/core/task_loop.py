@@ -37,6 +37,7 @@ class ActionStep:
     args: dict[str, object] = field(default_factory=dict)
     expect: str = ""
     max_attempts: int = 2
+    required_foreground: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +92,7 @@ class TaskResult:
 
     @property
     def verified_steps(self) -> int:
-        """Number of steps whose postcondition passed."""
+        """Number of steps that returned without a detected failure."""
         return sum(1 for item in self.evidence if item.ok)
 
 
@@ -215,6 +216,21 @@ class TaskLoop:
                         TaskState.FAILED,
                         f"Stopped after {self._steps_run} steps (budget exhausted).",
                     )
+                if self._repeats_successful_click(step):
+                    return self._result(
+                        TaskState.FAILED,
+                        "Stopped because the planner repeated a successful click; "
+                        "the target state is still unconfirmed.",
+                    )
+                if self._repeats_ungrounded_click(step):
+                    return self._result(
+                        TaskState.WAITING_FOR_USER,
+                        "The requested control is still not grounded in the current screen.",
+                        "I couldn't match that click to a visible control, and the same "
+                        "target was requested again. Please resolve the visible prerequisite "
+                        "or tell me which control to use.",
+                        ("retry", "cancel"),
+                    )
                 evidence = self._executor.execute(step)
                 self._evidence.append(evidence)
                 self._steps_run += 1
@@ -230,6 +246,80 @@ class TaskLoop:
                     break
             if not failed:
                 self._decision = self._planner.decide(self._goal, self._evidence, None)
+
+    def _repeats_successful_click(self, step: ActionStep) -> bool:
+        """Block a repeated click after only read-only inspections intervened."""
+        if step.tool != "click_screen":
+            return False
+        step_label = " ".join(str(step.args.get("label") or "").lower().split())
+        for previous in reversed(self._evidence):
+            if previous.step.tool == "inspect_screen":
+                continue
+            if previous.step.tool != "click_screen" or not previous.ok:
+                return False
+            previous_label = " ".join(
+                str(previous.step.args.get("label") or "").lower().split()
+            )
+            same_label = bool(step_label) and step_label == previous_label
+            same_position = (
+                step.args.get("x") == previous.step.args.get("x")
+                and step.args.get("y") == previous.step.args.get("y")
+                and step.args.get("button", "left")
+                == previous.step.args.get("button", "left")
+                and step.args.get("clicks", 1) == previous.step.args.get("clicks", 1)
+            )
+            return same_label or same_position
+        return False
+
+    def _repeats_ungrounded_click(self, step: ActionStep) -> bool:
+        """Pause when the planner repeats a click that was refused as ungrounded."""
+        if step.tool != "click_screen":
+            return False
+        ungrounded = [
+            item
+            for item in self._evidence
+            if item.step.tool == "click_screen"
+            and not item.ok
+            and "no click was made" in item.output.lower()
+        ]
+        if len(ungrounded) >= 2:
+            previous_controls = self._available_controls(ungrounded[-2].output)
+            latest_controls = self._available_controls(ungrounded[-1].output)
+            if previous_controls and previous_controls == latest_controls:
+                return True
+        step_label = " ".join(str(step.args.get("label") or "").lower().split())
+        for previous in reversed(self._evidence):
+            if previous.step.tool == "inspect_screen":
+                continue
+            if (
+                previous.step.tool != "click_screen"
+                or previous.ok
+                or "no click was made" not in previous.output.lower()
+            ):
+                return False
+            previous_label = " ".join(
+                str(previous.step.args.get("label") or "").lower().split()
+            )
+            same_label = bool(step_label) and step_label == previous_label
+            same_position = (
+                step.args.get("x") == previous.step.args.get("x")
+                and step.args.get("y") == previous.step.args.get("y")
+                and step.args.get("button", "left")
+                == previous.step.args.get("button", "left")
+                and step.args.get("clicks", 1) == previous.step.args.get("clicks", 1)
+            )
+            return same_label or same_position
+        return False
+
+    @staticmethod
+    def _available_controls(output: str) -> str:
+        """Extract the concise accessibility observation used for grounding."""
+        marker = "current controls:"
+        lowered = output.lower()
+        if marker not in lowered:
+            return ""
+        start = lowered.index(marker) + len(marker)
+        return " ".join(output[start:].splitlines()[0].lower().split())
 
     def _result(
         self,

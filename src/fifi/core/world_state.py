@@ -8,6 +8,7 @@ deliberately dependency-free so it can be fed from Win32/UIA, MCP, or tests.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 from collections.abc import Iterable
@@ -19,6 +20,26 @@ if TYPE_CHECKING:
 
 _MAX_SUMMARY_WINDOWS = 8
 _MAX_SUMMARY_TABS = 10
+_ELEMENT_QUERY_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "at",
+        "click",
+        "from",
+        "in",
+        "into",
+        "on",
+        "open",
+        "please",
+        "press",
+        "select",
+        "the",
+        "to",
+        "with",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +248,13 @@ class WorldStateTracker:
         needle = query.strip().lower()
         if not needle:
             return None
-        words = [word for word in needle.replace("_", " ").split() if len(word) >= 2]
+        words = {
+            word
+            for word in re.findall(r"[a-z0-9]+", needle)
+            if len(word) >= 2 and word not in _ELEMENT_QUERY_STOPWORDS
+        }
+        if not words:
+            return None
         with self._lock:
             fg_hwnd = self._foreground.hwnd if self._foreground else 0
             pool = [
@@ -239,14 +266,18 @@ class WorldStateTracker:
         for hwnd, element in pool:
             if role and role.lower() not in element.role.lower():
                 continue
-            text = element.search_text
-            score = sum(1 for word in words if word in text)
-            if needle == element.name.strip().lower():
-                score += 5
-            elif needle in text:
-                score += 2
-            if score == 0:
+            text = element.search_text.lower()
+            element_words = set(re.findall(r"[a-z0-9]+", text))
+            overlap = words & element_words
+            if not overlap:
                 continue
+            score = len(overlap) * 4
+            normalized_name = " ".join(re.findall(r"[a-z0-9]+", element.name.lower()))
+            normalized_query = " ".join(re.findall(r"[a-z0-9]+", needle))
+            if normalized_query == normalized_name:
+                score += 10
+            elif normalized_query and normalized_query in text:
+                score += 4
             if hwnd == fg_hwnd:
                 score += 1
             if element.source == "browser":
@@ -256,6 +287,8 @@ class WorldStateTracker:
         if not scored:
             return None
         scored.sort(key=lambda item: item[0], reverse=True)
+        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            return None
         return scored[0][1]
 
     def planner_context(self, max_chars: int = 1600) -> str:
@@ -333,7 +366,12 @@ class WorldStateTracker:
                 f"focus={self._focused_label}",
                 "els="
                 + "|".join(
-                    f"{hwnd}:{self._generations.get(hwnd, 0)}:{len(items)}"
+                    f"{hwnd}:"
+                    + "|".join(
+                        f"{element.role}:{element.name}:{element.automation_id}:"
+                        f"{element.bounds}:{element.enabled}:{element.source}"
+                        for element in items
+                    )
                     for hwnd, items in sorted(self._elements.items())
                 ),
             ]

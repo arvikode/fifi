@@ -259,7 +259,7 @@ def test_world_graph_element_bounds_drive_cursor_fallback(monkeypatch: Any) -> N
     )
     monkeypatch.setattr(
         "fifi.tools.fifi_harness._collect_uia_elements",
-        lambda hwnd, max_items=200: [
+        lambda hwnd, max_items=200, **_kwargs: [
             ElementNode(hwnd, "button", "Compose", bounds=(100, 200, 300, 260))
         ],
     )

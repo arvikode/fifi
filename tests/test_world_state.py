@@ -124,10 +124,37 @@ def test_elements_are_indexed_resolved_and_versioned() -> None:
     assert tracker.resolve_element("nothing-here") is None
 
     before = tracker.fingerprint()
+    tracker.update_elements(
+        7,
+        [
+            ElementNode(7, "button", "Compose", bounds=(10, 20, 110, 60)),
+            ElementNode(7, "edit", "Subject", bounds=(0, 0, 100, 40)),
+        ],
+    )
+    assert tracker.fingerprint() == before
     tracker.update_elements(7, [ElementNode(7, "button", "Send")])
-    assert tracker.element_generation(7) == 2
+    assert tracker.element_generation(7) == 3
     assert tracker.fingerprint() != before
     assert "ELEMENTS" in tracker.planner_context()
+
+
+def test_element_matching_rejects_incidental_stopword_overlap() -> None:
+    tracker = WorldStateTracker()
+    tracker.update_foreground(7, "Google sign in", "chrome.exe")
+    tracker.update_elements(
+        7,
+        [ElementNode(7, "button", "Back from sign in", bounds=(0, 0, 0, 0))],
+    )
+
+    assert tracker.resolve_element("Click the Chat icon in the Gmail sidebar") is None
+
+    tracker.update_elements(
+        7,
+        [ElementNode(7, "button", "Chat", bounds=(10, 20, 110, 60))],
+    )
+    match = tracker.resolve_element("Click the Chat icon in the Gmail sidebar")
+    assert match is not None
+    assert match.name == "Chat"
 
 
 def test_elements_are_capped() -> None:

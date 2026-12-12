@@ -217,13 +217,12 @@ def test_fifi_harness_viewport_separation_coords_safety_and_media(
     )
     assert "Opened youtube.com in Chrome" in url_out.text
 
-    # Unchanged screen after click invokes vision_refine_fn automatically, or warns if unchanged.
+    # Browser targets without a DOM match are vision-refined before the click.
     refined_calls: list[tuple[str, tuple[int, int]]] = []
     after_jpg = b"\xff\xd8\xff\xe0CHANGED_JPG"
     cap_seq = iter(
         [
             cap,  # pre
-            cap,  # unchanged first click
             ViewportCapture(
                 jpeg_bytes=after_jpg, origin_x=0, origin_y=0, width=1920, height=1080
             ),
@@ -246,8 +245,10 @@ def test_fifi_harness_viewport_separation_coords_safety_and_media(
         "click_screen", {"x": 156, "y": 171, "label": "Compose button"}
     )
     assert refined_calls == [("Compose button", (156, 171))]
-    assert len(ref_clicks) == 2
-    assert "refined to (98, 213)" in heal_res.text
+    assert ref_clicks == [
+        normalize_to_screen_px(98, 213, bounds=(0, 0, 1920, 1080))
+    ]
+    assert "Clicked Compose button." in heal_res.text
 
     tab_res = healed_harness.execute_tool(
         "browser_action", {"action": "switch_tab", "value": "Gmail"}

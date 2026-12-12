@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shutil
 import threading
 import wave
@@ -18,8 +19,9 @@ from fifi.core.redaction import redact_payload
 
 
 def default_recordings_root() -> Path:
-    """Store captured voice clips and telemetry under workspace `logs/recordings/`."""
-    return Path("logs") / "recordings"
+    """Store captured voice clips and telemetry under the user's Fifi data directory."""
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    return local_app_data / "fifi" / "logs" / "recordings"
 
 
 class SessionRecorder:

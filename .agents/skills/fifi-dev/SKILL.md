@@ -448,11 +448,11 @@ Target: 60-70%
 **Log Analysis**:
 ```powershell
 # Check tier usage
-Get-Content logs/fifi_session.log | Select-String "tier_orchestrator:route"
+Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "tier_orchestrator:route"
 
 # Count Computer Use actions
-$cu = (Get-Content logs/fifi_session.log | Select-String "tier=computer_use").Count
-$total = (Get-Content logs/fifi_session.log | Select-String "tier_orchestrator:route").Count
+$cu = (Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "tier=computer_use").Count
+$total = (Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "tier_orchestrator:route").Count
 Write-Host "Computer Use: $cu / $total = $(($cu/$total*100).ToString('0.0'))%"
 
 # Target: <15%
@@ -463,7 +463,7 @@ Write-Host "Computer Use: $cu / $total = $(($cu/$total*100).ToString('0.0'))%"
 ```powershell
 # Count Computer Use actions today
 $today = Get-Date -Format "yyyy-MM-dd"
-$cu_actions = (Get-Content logs/fifi_session.log | Select-String "computer_use:planned_action" | Select-String $today).Count
+$cu_actions = (Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "computer_use:planned_action" | Select-String $today).Count
 
 # Calculate cost (Gemini: $0.002/action)
 $cost = $cu_actions * 0.002
@@ -545,7 +545,7 @@ COMPUTER_USE_API_KEY=AIzaSy...
 
 **Check routing decision**:
 ```powershell
-Get-Content logs/fifi_session.log | Select-String "tier_orchestrator:route"
+Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "tier_orchestrator:route"
 ```
 
 **Adjust confidence threshold**:
@@ -564,7 +564,7 @@ computer_use:
 
 **Check logs**:
 ```powershell
-Get-Content logs/fifi_session.log | Select-String "computer_use:planned_action"
+Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "computer_use:planned_action"
 ```
 
 ### "Costs higher than expected"
@@ -572,7 +572,7 @@ Get-Content logs/fifi_session.log | Select-String "computer_use:planned_action"
 **Analyze usage**:
 ```powershell
 # Check Computer Use percentage
-$logs = Get-Content logs/fifi_session.log
+$logs = Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log"
 $total = ($logs | Select-String "tier_orchestrator:route").Count
 $cu = ($logs | Select-String "tier=computer_use").Count
 Write-Host "Computer Use: $(($cu/$total*100).ToString('0.0'))% (target: <15%)"
@@ -667,14 +667,28 @@ uv run pytest tests/ -v
 .\.venv\Scripts\python.exe .agents\skills\fifi-dev\scripts\verify.py
 
 # Check logs
-Get-Content logs/fifi_session.log -Tail 50
+Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" -Tail 50
 
 # Check tier usage
-Get-Content logs/fifi_session.log | Select-String "tier="
+Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "tier="
 
 # Check API calls
-Get-Content logs/fifi_session.log | Select-String "computer_use:planned_action"
+Get-Content "$env:LOCALAPPDATA\fifi\logs\fifi_session.log" | Select-String "computer_use:planned_action"
+
+# Inspect target-grounding stages in the newest debug recording
+$recording = Get-ChildItem "$env:LOCALAPPDATA\fifi\logs\recordings" -Directory |
+    Sort-Object Name -Descending | Select-Object -First 1
+Get-Content (Join-Path $recording.FullName "events.jsonl") |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object kind -eq "grounding_debug" |
+    Select-Object ts, trace_id, stage, result, target, method, foreground_process,
+        candidate_count, element_count, matched, screen_point, pixel_diff, error_type, error
 ```
+
+Grounding events share a `trace_id` for each inspect/click attempt. They record whether DOM,
+world-graph, UIA, or vision lookup matched; UIA/vision errors; the selected coordinate source;
+the actual screen point; and whether the screen changed after the click. Events are written only
+when debug recording is enabled and pass through the normal telemetry redaction.
 
 ### Key Files to Check
 

@@ -11,7 +11,7 @@ import base64
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from fifi.core.task_loop import ActionStep, PlannerDecision, StepEvidence
@@ -52,10 +52,14 @@ class ComputerUsePlanner:
         capture_fn: Callable[[], CaptureLike | None],
         *,
         context_fn: Callable[[str], str] | None = None,
+        foreground_fn: Callable[[], str] | None = None,
+        target_browser: str = "chrome",
     ) -> None:
         self._provider = provider
         self._capture_fn = capture_fn
         self._context_fn = context_fn
+        self._foreground_fn = foreground_fn
+        self._target_browser = target_browser
         self._history: list[ComputerUseResult] = []
 
     def decide(
@@ -65,10 +69,13 @@ class ComputerUsePlanner:
         user_answer: str | None,
     ) -> PlannerDecision:
         """Ask the Computer Use model for the next grounded action."""
+        focus_step = self._required_browser_focus_step(goal)
+        if focus_step is not None:
+            return PlannerDecision("steps", steps=(focus_step,))
+        memory_context = self._context_fn(goal) if self._context_fn is not None else ""
         capture = self._capture_fn()
         if capture is None:
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
-        memory_context = self._context_fn(goal) if self._context_fn is not None else ""
         prompt = self._build_prompt(goal, evidence, user_answer, memory_context)
         try:
             result = self._provider.plan_action(
@@ -85,6 +92,9 @@ class ComputerUsePlanner:
                 question="Should I retry the task?",
                 options=("retry", "cancel"),
             )
+        focus_step = self._required_browser_focus_step(goal)
+        if focus_step is not None:
+            return PlannerDecision("steps", steps=(focus_step,))
         self._history.append(result)
         self._history = self._history[-_MAX_HISTORY:]
 
@@ -102,6 +112,29 @@ class ComputerUsePlanner:
                 question=result.intent or "May I continue with that action?",
                 options=("yes", "no"),
             )
+        if result.action == "ask_user":
+            return PlannerDecision(
+                "needs_user",
+                summary=result.intent or "The screen requires your choice.",
+                question=(
+                    result.question
+                    or result.intent
+                    or "How would you like me to proceed?"
+                ),
+                options=result.options,
+            )
+        if result.is_complete and not any(item.ok for item in evidence):
+            return PlannerDecision(
+                "steps",
+                steps=(
+                    ActionStep(
+                        "inspect_screen",
+                        {},
+                        expect="current screen observed before task completion",
+                    ),
+                ),
+                summary="Checking the current screen before accepting completion.",
+            )
         if result.is_complete:
             return PlannerDecision("done", summary=result.intent or "Task complete.")
 
@@ -111,7 +144,27 @@ class ComputerUsePlanner:
                 "failed",
                 summary=f"Planner returned an unsupported action: {result.action}",
             )
+        if (
+            self._foreground_fn is not None
+            and "gmail" in goal.lower()
+            and step.tool != "window_control"
+        ):
+            step = replace(step, required_foreground=self._target_browser)
         return PlannerDecision("steps", steps=(step,), summary=result.intent)
+
+    def _required_browser_focus_step(self, goal: str) -> ActionStep | None:
+        """Keep Gmail tasks in the configured browser before planning or acting."""
+        if (
+            self._foreground_fn is None
+            or "gmail" not in goal.lower()
+            or self._target_browser.lower() in self._foreground_fn().lower()
+        ):
+            return None
+        return ActionStep(
+            "window_control",
+            {"action": "open", "app_name": self._target_browser},
+            expect=f"{self._target_browser} foreground",
+        )
 
     def _to_step(self, result: ComputerUseResult) -> ActionStep | None:
         x = round((result.x_norm or 0.0) * 1000)
@@ -155,6 +208,12 @@ class ComputerUsePlanner:
                 expect="page navigated",
             )
         if result.action == "key_press" and result.key:
+            if result.key.lower() == "win" and result.text:
+                return ActionStep(
+                    "window_control",
+                    {"action": "open", "app_name": result.text},
+                    expect=f"open {result.text}",
+                )
             return ActionStep("press_hotkey", {"keys": result.key}, expect="key pressed")
         if result.action == "drag":
             return ActionStep(
@@ -180,6 +239,17 @@ class ComputerUsePlanner:
         memory_context: str = "",
     ) -> str:
         lines = [f"TASK: {goal}"]
+        lines.append(
+            "Reason from the current screen and observed tool evidence, not from assumptions "
+            "about the app or the task. If the expected target is absent or the screen shows an "
+            "unexpected prerequisite, choose a step that matches what is actually visible or ask "
+            "the user when their choice or authentication is required. A click or pixel change "
+            "alone does not prove success; mark the task complete only after the requested result "
+            "is visible. Do not repeat a failed or ungrounded target unless the screen state "
+            "changes. If the screen presents multiple accounts, profiles, identities, or other "
+            "choices requiring the user's preference or authorization, ask_user with the visible "
+            "choices; never guess or choose one for the user."
+        )
         if memory_context.strip():
             lines.append(
                 "MEMORY CONTEXT (preferences and past episodes):\n"
@@ -190,7 +260,7 @@ class ComputerUsePlanner:
             for item in evidence[-5:]:
                 status = "ok" if item.ok else "FAILED"
                 lines.append(
-                    f"- [{status}] {item.step.tool} {item.step.args} -> {item.output[:160]}"
+                    f"- [{status}] {item.step.tool} {item.step.args} -> {item.output[:360]}"
                 )
                 if item.world_summary:
                     lines.append(f"  state: {item.world_summary[:200]}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sys
 import threading
@@ -141,6 +142,7 @@ class FifiDesktopApp:
             episodic=self._episodic,
             vault=self._vault,
             world_state=self._world_state,
+            recorder=self._recorder,
         )
 
         # Initialize Computer Use provider (Phase 1 + 2)
@@ -177,6 +179,49 @@ class FifiDesktopApp:
 
             def _planner_context(goal: str) -> str:
                 parts: list[str] = []
+                screen_context = self._fifi_harness.planner_screen_context()
+                if screen_context.strip():
+                    parts.append(
+                        "LIVE ACCESSIBILITY OBSERVATION (current foreground window):\n"
+                        f"{screen_context}"
+                    )
+                foreground = self._fifi_harness.foreground_process_name().lower()
+                target_browser = config.mcp.playwright_browser.lower()
+                if (
+                    self._mcp_bridge is not None
+                    and self._mcp_bridge.playwright_enabled
+                    and target_browser in foreground
+                    and self._mcp_bridge.playwright_active
+                ):
+                    try:
+                        browser_context = self._mcp_bridge.refresh_browser_context(
+                            force=False
+                        )
+                    except Exception as exc:
+                        self._log.log(
+                            f"[FIFI BROWSER] Planner context refresh failed: {exc}"
+                        )
+                        browser_context = {}
+                    if browser_context:
+                        parts.append(
+                            "LIVE BROWSER STATE (Playwright observation): "
+                            + json.dumps(browser_context, ensure_ascii=True)[:1100]
+                        )
+                    else:
+                        self._log.log(
+                            "[FIFI BROWSER] Playwright is active but no page context was "
+                            "available to the task planner."
+                        )
+                        parts.append(
+                            "BROWSER OBSERVATION: the active Playwright session has no page "
+                            "context; do not assume the requested page or control is open."
+                        )
+                elif target_browser in foreground:
+                    parts.append(
+                        "BROWSER OBSERVATION: Playwright is not attached to the visible "
+                        "browser. Use the screenshot and live accessibility observation; do "
+                        "not treat a separate managed browser page as the visible window."
+                    )
                 with contextlib.suppress(Exception):
                     parts.append(self._memory.render_prompt_context())
                 with contextlib.suppress(Exception):
@@ -185,13 +230,15 @@ class FifiDesktopApp:
                     parts.append(
                         self._skills.select_prompt_context(goal, max_chars=500)
                     )
-                return "\n".join(part for part in parts if part.strip())[:1200]
+                return "\n".join(part for part in parts if part.strip())[:2200]
 
             self._task_manager = TaskManager(
                 lambda: ComputerUsePlanner(
                     planner_provider,
                     _capture_for_planner,
                     context_fn=_planner_context,
+                    foreground_fn=self._fifi_harness.foreground_process_name,
+                    target_browser=config.mcp.playwright_browser,
                 ),
                 HarnessStepExecutor(self._fifi_harness),
                 log=self._log.log,
@@ -250,6 +297,7 @@ class FifiDesktopApp:
         os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
         os.environ.setdefault("QT_LOGGING_RULES", "qt.gui.icc=false")
         self._log.start_session()
+        self._log.log(f"[FIFI DEBUG] Session log: {self._log.path}")
         rec_dir = self._recorder.start_session()
         if rec_dir is not None:
             self._log.log(f"[FIFI DEBUG] Recording to: {rec_dir}")

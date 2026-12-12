@@ -184,7 +184,7 @@ class TaskManager:
     @staticmethod
     def _render_result(result: TaskResult) -> str:
         head = f"{result.task_id} {result.state.value.upper()}: {result.summary}"
-        extra = f" ({result.verified_steps} verified step(s))"
+        extra = f" ({result.verified_steps} step(s) without a reported failure)"
         if result.question:
             options = f" options: {', '.join(result.options)}" if result.options else ""
             return f"{head}{extra}\nQuestion: {result.question}{options}"

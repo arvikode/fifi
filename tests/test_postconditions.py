@@ -38,10 +38,48 @@ def test_window_open_contract() -> None:
     )
     assert result.status == "passed"
 
+    background = WorldProbe(
+        foreground_title="GitHub Copilot",
+        foreground_process="github.exe",
+        open_windows=("Paint",),
+    )
+    result = check_postcondition(
+        "window_control", {"action": "open", "app_name": "paint"}, "Opened Paint.", background
+    )
+    assert result.status == "failed"
+
     missing = check_postcondition(
         "window_control", {"action": "open", "app_name": "paint"}, "Opened Paint.", WorldProbe()
     )
     assert missing.status == "failed"
+
+
+def test_window_switch_requires_target_in_foreground() -> None:
+    background = WorldProbe(
+        foreground_title="GitHub Copilot",
+        foreground_process="github.exe",
+        open_windows=("Google Chrome",),
+    )
+    result = check_postcondition(
+        "window_control",
+        {"action": "switch", "app_name": "Chrome"},
+        "Switched to Chrome.",
+        background,
+    )
+    assert result.status == "failed"
+    assert "not in the foreground" in result.detail
+
+    foreground = WorldProbe(
+        foreground_title="Gmail - Google Chrome",
+        foreground_process="chrome.exe",
+    )
+    result = check_postcondition(
+        "window_control",
+        {"action": "switch", "app_name": "Chrome"},
+        "Switched to Chrome.",
+        foreground,
+    )
+    assert result.status == "passed"
 
 
 def test_window_close_contract() -> None:
@@ -116,7 +154,7 @@ def test_harness_appends_verified_verdict() -> None:
     result = harness._apply_postcondition(
         "window_control", {"action": "open", "app_name": "paint"}, outcome, None
     )
-    assert "[VERIFIED: paint is present]" in result.text
+    assert "[VERIFIED: paint is in the foreground]" in result.text
 
 
 def test_harness_appends_failed_verdict() -> None:

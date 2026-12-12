@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,7 @@ from fifi.core.guardrails import GuardrailPolicy, build_guardrail_policy
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.planner import ActionLedger
 from fifi.core.postconditions import WorldProbe, check_postcondition
+from fifi.core.recorder import SessionRecorder
 from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_fifi
 from fifi.core.task_loop import ActionStep, StepEvidence
 from fifi.core.task_manager import TaskManager
@@ -658,6 +660,7 @@ def _find_uia_target_norm_xy(
     *,
     editable_only: bool = False,
     hint_xy: tuple[int, int] | None = None,
+    on_error: Callable[[str], None] | None = None,
 ) -> tuple[int, int] | None:
     """Locate a named interactive control inside `hwnd` via bounded Windows UIA search."""
     if sys.platform != "win32" or not hwnd or not label.strip():
@@ -685,6 +688,7 @@ def _find_uia_target_norm_xy(
             "DocumentControl",
         }
     )
+    errors: list[str] = []
     try:
         import uiautomation as auto
 
@@ -714,7 +718,7 @@ def _find_uia_target_norm_xy(
                     ):
                         rank = 2
                     if rank is not None:
-                        with contextlib.suppress(Exception):
+                        try:
                             rc = node.BoundingRectangle
                             if rc and rc.width() > 4 and rc.height() > 4:
                                 cx = int((rc.left + rc.right) // 2)
@@ -738,15 +742,32 @@ def _find_uia_target_norm_xy(
                                     ):
                                         continue
                                     if ctype in {"EditControl", "ComboBoxControl"} and rank == 0:
+                                        if errors and on_error is not None:
+                                            on_error("; ".join(errors))
                                         return nx, ny
                                     if best is None or rank < best[0]:
                                         best = (rank, (nx, ny))
+                        except Exception as exc:
+                            if len(errors) < 5:
+                                errors.append(
+                                    f"bounds {type(exc).__name__}: {exc}"[:160]
+                                )
                 if depth < 14:
-                    with contextlib.suppress(Exception):
+                    try:
                         for child in node.GetChildren():
                             queue.append((child, depth + 1))
+                    except Exception as exc:
+                        if len(errors) < 5:
+                            errors.append(
+                                f"child enumeration {type(exc).__name__}: {exc}"[:160]
+                            )
+            if errors and on_error is not None:
+                on_error("; ".join(errors))
             return best[1] if best is not None else None
-    except Exception:
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}"[:160])
+        if on_error is not None:
+            on_error("; ".join(errors))
         return None
 
 
@@ -758,6 +779,7 @@ def refine_click_target_via_flash(
     api_key: str,
     model_id: str = "gemini-3.6-flash",
     client: httpx.Client | None = None,
+    on_error: Callable[[str], None] | None = None,
 ) -> tuple[int, int] | None:
     """Refine exact [0..1000] click center using fast non-thinking Flash vision grounding."""
     if not api_key or not label.strip() or not jpeg_bytes:
@@ -806,9 +828,13 @@ def refine_click_target_via_flash(
             try:
                 resp = http.post(url, headers={"x-goog-api-key": api_key}, json=payload)
                 if resp.status_code == 429:
+                    if on_error is not None:
+                        on_error(f"{cand}: HTTP 429")
                     _FLASH_COOLDOWN_UNTIL[cand] = time.monotonic() + 60.0
                     continue
                 if resp.status_code != 200:
+                    if on_error is not None:
+                        on_error(f"{cand}: HTTP {resp.status_code}")
                     _FLASH_COOLDOWN_UNTIL[cand] = time.monotonic() + 25.0
                     continue
                 data = resp.json()
@@ -820,7 +846,9 @@ def refine_click_target_via_flash(
                 rx = max(0, min(1000, round(float(parsed["x"]))))
                 ry = max(0, min(1000, round(float(parsed["y"]))))
                 return rx, ry
-            except Exception:
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(f"{cand}: {type(exc).__name__}: {exc}"[:240])
                 _FLASH_COOLDOWN_UNTIL[cand] = time.monotonic() + 25.0
                 continue
         return None
@@ -865,17 +893,26 @@ _ACTIONABLE_UIA_TYPES: dict[str, tuple[str, bool]] = {
 }
 
 
-def _collect_uia_elements(hwnd: int, *, max_items: int = 200) -> list[ElementNode]:
+def _collect_uia_elements(
+    hwnd: int,
+    *,
+    max_items: int = 200,
+    on_error: Callable[[str], None] | None = None,
+) -> list[ElementNode]:
     """Walk one window's UIA tree and index its actionable, named controls."""
     if sys.platform != "win32" or not hwnd:
         return []
     found: list[ElementNode] = []
+    errors: list[str] = []
     try:
         import uiautomation as auto
 
         with auto.UIAutomationInitializerInThread():
             root = auto.ControlFromHandle(hwnd)
             if root is None:
+                errors.append("ControlFromHandle returned no root")
+                if on_error is not None:
+                    on_error("ControlFromHandle returned no root")
                 return []
             queue: list[tuple[Any, int]] = [(root, 0)]
             visited = 0
@@ -913,11 +950,22 @@ def _collect_uia_elements(hwnd: int, *, max_items: int = 200) -> list[ElementNod
                     "ScrollBarControl",
                     "StatusBarControl",
                 }:
-                    with contextlib.suppress(Exception):
+                    try:
                         for child in node.GetChildren():
                             queue.append((child, depth + 1))
-    except Exception:
+                    except Exception as exc:
+                        if len(errors) < 5:
+                            errors.append(
+                                f"child enumeration {type(exc).__name__}: {exc}"[:160]
+                            )
+    except Exception as exc:
+        if len(errors) < 5:
+            errors.append(f"tree scan {type(exc).__name__}: {exc}"[:160])
+        if errors and on_error is not None:
+            on_error("; ".join(errors))
         return found
+    if errors and on_error is not None:
+        on_error("; ".join(errors))
     return found
 
 
@@ -1424,6 +1472,7 @@ class FifiHarness:
         world_state: WorldStateTracker | None = None,
         task_manager: TaskManager | None = None,
         guardrail: GuardrailPolicy | None = None,
+        recorder: SessionRecorder | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
@@ -1436,6 +1485,7 @@ class FifiHarness:
         self._world = world_state or WorldStateTracker()
         self._task_manager = task_manager
         self._guardrail = guardrail or build_guardrail_policy()
+        self._recorder = recorder
         self._action_ledger = ActionLedger()
         self._audio_meter = audio_meter or WindowsAudioMeter()
         self._search_engine = search_engine
@@ -1465,21 +1515,39 @@ class FifiHarness:
             if live_api_key and vision_refine_fn is None
             else None
         )
+        self._vision_refine_diagnostic_fn: (
+            Callable[
+                [bytes, str, tuple[int, int], Callable[[str], None]],
+                tuple[int, int] | None,
+            ]
+            | None
+        ) = None
         if vision_refine_fn is not None:
             self._vision_refine_fn: Callable[
                 [bytes, str, tuple[int, int]], tuple[int, int] | None
             ] | None = vision_refine_fn
         elif live_api_key and self._http_client is not None:
             http_ref = self._http_client
-            self._vision_refine_fn = (
-                lambda jpg, lbl, hint: refine_click_target_via_flash(
+
+            def refine_with_diagnostics(
+                jpg: bytes,
+                lbl: str,
+                hint: tuple[int, int],
+                on_error: Callable[[str], None],
+            ) -> tuple[int, int] | None:
+                return refine_click_target_via_flash(
                     jpg,
                     lbl,
                     hint,
                     api_key=live_api_key,
                     model_id=vision_model,
                     client=http_ref,
+                    on_error=on_error,
                 )
+
+            self._vision_refine_diagnostic_fn = refine_with_diagnostics
+            self._vision_refine_fn = lambda jpg, lbl, hint: refine_with_diagnostics(
+                jpg, lbl, hint, lambda _error: None
             )
         else:
             self._vision_refine_fn = None
@@ -1532,6 +1600,16 @@ class FifiHarness:
         """Compact world-state text for task-loop evidence."""
         return self._world.compact_summary()
 
+    def foreground_process_name(self) -> str:
+        """Return the process owning the current foreground window."""
+        return self._fg_fn()[2]
+
+    def planner_screen_context(self, *, max_chars: int = 1200) -> str:
+        """Refresh accessible foreground controls for the vision planner."""
+        self._refresh_world_state()
+        self._ensure_world_elements(force=True)
+        return self._world.planner_context(max_chars=max_chars)
+
     def _refresh_world_state(self) -> tuple[int, str, str, tuple[int, int, int, int]]:
         """Cheaply reconcile foreground + open windows into the state graph."""
         hwnd, title, proc, rect = self._fg_fn()
@@ -1547,21 +1625,48 @@ class FifiHarness:
             self._elements_at = 0.0
         return hwnd, title, proc, rect
 
-    def _ensure_world_elements(self, *, force: bool = False) -> None:
+    def _ensure_world_elements(
+        self, *, force: bool = False, trace_id: str | None = None
+    ) -> None:
         """Refresh the indexed UIA element graph for the foreground window (throttled)."""
         now = time.monotonic()
         if not force and (now - self._elements_at) < 1.5:
+            if trace_id:
+                self._record_grounding_debug(
+                    trace_id,
+                    "world_elements_refresh",
+                    result="cached",
+                    age_ms=round((now - self._elements_at) * 1000),
+                    element_count=self._world.element_count(),
+                )
             return
         hwnd, _title, _proc, _rect = self._fg_fn()
         if not hwnd:
+            if trace_id:
+                self._record_grounding_debug(
+                    trace_id,
+                    "world_elements_refresh",
+                    result="no_foreground_window",
+                )
             return
-        elements = _collect_uia_elements(hwnd)
+        def record_uia_error(error: str) -> None:
+            if trace_id:
+                self._record_grounding_debug(
+                    trace_id,
+                    "uia_tree_scan",
+                    result="partial_error",
+                    error=error,
+                )
+
+        elements = _collect_uia_elements(hwnd, on_error=record_uia_error)
+        uia_count = len(elements)
+        browser_count = 0
         if self._mcp is not None and self._mcp.playwright_active:
             # Browser DOM refs come first in the graph: they are the most
             # reliable identity for web controls that UIA renders anonymously.
-            with contextlib.suppress(Exception):
+            try:
                 _url, _page_title, items, _ts = self._mcp.cached_playwright_items()
-                elements.extend(
+                browser_elements = [
                     ElementNode(
                         window_hwnd=hwnd,
                         role=item.role,
@@ -1570,29 +1675,149 @@ class FifiHarness:
                     )
                     for item in items[:80]
                     if item.title.strip()
-                )
-        if elements:
+                ]
+                browser_count = len(browser_elements)
+                elements.extend(browser_elements)
+            except Exception as exc:
+                if trace_id:
+                    self._record_grounding_debug(
+                        trace_id,
+                        "world_elements_refresh",
+                        result="browser_elements_exception",
+                        error_type=type(exc).__name__,
+                        error=str(exc)[:240],
+                    )
+        if elements or self._world.element_count(hwnd):
             self._world.update_elements(hwnd, elements)
         self._elements_at = now
+        if trace_id:
+            self._record_grounding_debug(
+                trace_id,
+                "world_elements_refresh",
+                result="refreshed",
+                uia_element_count=uia_count,
+                browser_element_count=browser_count,
+                element_count=len(elements),
+                cache_updated=bool(elements),
+            )
 
-    def _click_browser_ref(self, label: str) -> HarnessToolOutcome | None:
+    def _click_browser_ref(
+        self,
+        label: str,
+        *,
+        trace_id: str | None = None,
+        pre_capture: ViewportCapture | None = None,
+    ) -> HarnessToolOutcome | None:
         """Click a Chrome element by its Playwright ARIA ref before falling back to pixels."""
+        trace_id = trace_id or uuid.uuid4().hex[:12]
         mcp = self._mcp
-        if mcp is None or not mcp.playwright_active:
+        if mcp is None:
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_lookup",
+                target=label,
+                result="skipped",
+                reason="mcp_unavailable",
+            )
             return None
-        if self._fg_fn()[2].lower() not in _BROWSER_PROCESS_HINTS:
+        if not mcp.playwright_active:
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_lookup",
+                target=label,
+                result="skipped",
+                reason="playwright_inactive",
+            )
             return None
-        _url, _title, items, _ts = mcp.cached_playwright_items()
+        foreground_process = self._fg_fn()[2].lower()
+        if foreground_process not in _BROWSER_PROCESS_HINTS:
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_lookup",
+                target=label,
+                result="skipped",
+                reason="foreground_not_browser",
+                foreground_process=foreground_process,
+            )
+            return None
+        try:
+            _url, _title, items, _ts = mcp.cached_playwright_items()
+        except Exception as exc:
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_lookup",
+                target=label,
+                result="exception",
+                error_type=type(exc).__name__,
+                error=str(exc)[:240],
+            )
+            raise
         item = match_playwright_page_item(items, query=label)
         if item is None:
+            query_tokens = [token.lower() for token in label.split() if len(token) >= 2]
+            candidates = [
+                {"role": candidate.role, "title": candidate.title[:100]}
+                for candidate in items
+                if query_tokens
+                and any(token in candidate.title.lower() for token in query_tokens)
+            ][:8]
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_lookup",
+                target=label,
+                result="no_match",
+                candidate_count=len(items),
+                related_candidates=candidates,
+            )
             return None
-        raw = mcp.call_tool("browser_click", {"target": item.ref, "element": item.title})
+        self._record_grounding_debug(
+            trace_id,
+            "browser_dom_lookup",
+            target=label,
+            result="matched",
+            candidate_count=len(items),
+            matched={"role": item.role, "title": item.title[:100], "ref": item.ref},
+        )
+        try:
+            raw = mcp.call_tool("browser_click", {"target": item.ref, "element": item.title})
+        except Exception as exc:
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_click",
+                target=label,
+                result="exception",
+                error_type=type(exc).__name__,
+                error=str(exc)[:240],
+            )
+            raise
         low = raw.lower()
         if low.startswith("mcp tool error") or "unknown tool" in low or "failed" in low[:80]:
+            self._record_grounding_debug(
+                trace_id,
+                "browser_dom_click",
+                target=label,
+                result="failed",
+                matched={"role": item.role, "title": item.title[:100], "ref": item.ref},
+                response=raw[:240],
+            )
             return None
         time.sleep(0.3)
         post = self._capture_fn()
         summary = self.describe_viewport_and_apps()
+        diff = (
+            jpegs_mean_diff(pre_capture.jpeg_bytes, post.jpeg_bytes)
+            if pre_capture is not None and post is not None
+            else None
+        )
+        self._record_grounding_debug(
+            trace_id,
+            "browser_dom_click",
+            target=label,
+            result="returned",
+            matched={"role": item.role, "title": item.title[:100], "ref": item.ref},
+            response=raw[:240],
+            pixel_diff=round(diff, 4) if diff is not None else None,
+        )
         return HarnessToolOutcome(
             text=f"Clicked {item.title[:60]!r} via browser DOM ref {item.ref}.\n{summary}",
             screenshot_jpeg=post.jpeg_bytes if post else None,
@@ -1709,6 +1934,17 @@ class FifiHarness:
                 )
             )
 
+    def _record_grounding_debug(self, trace_id: str, stage: str, **details: Any) -> None:
+        """Record redacted, per-attempt target-grounding details in debug sessions."""
+        if self._recorder is None or not self._recorder.enabled:
+            return
+        self._recorder.record_event(
+            "grounding_debug",
+            trace_id=trace_id,
+            stage=stage,
+            **details,
+        )
+
     def _ground_target_xy(
         self,
         fg_hwnd: int,
@@ -1716,11 +1952,13 @@ class FifiHarness:
         label: str,
         hint_xy: tuple[int, int],
         *,
+        trace_id: str | None = None,
         flash_label: str | None = None,
         allow_flash: bool = True,
         editable_only: bool = False,
     ) -> tuple[tuple[int, int] | None, str]:
         """Resolve normalized [0..1000] target via CUA-Driver, Windows UIA, then Flash."""
+        trace_id = trace_id or uuid.uuid4().hex[:12]
         if not label.strip():
             return None, ""
         bounds = (
@@ -1729,35 +1967,116 @@ class FifiHarness:
             else get_virtual_screen_bounds()
         )
         if self._cua is not None and fg_hwnd:
-            cua_hit = self._cua.find_element(
-                fg_hwnd,
-                label,
-                bounds,
-                editable_only=editable_only,
-                hint_xy=hint_xy,
+            try:
+                cua_hit = self._cua.find_element(
+                    fg_hwnd,
+                    label,
+                    bounds,
+                    editable_only=editable_only,
+                    hint_xy=hint_xy,
+                )
+            except Exception as exc:
+                self._record_grounding_debug(
+                    trace_id,
+                    "coordinate_refinement",
+                    method="cua",
+                    target=label,
+                    result="exception",
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:240],
+                )
+                raise
+            self._record_grounding_debug(
+                trace_id,
+                "coordinate_refinement",
+                method="cua",
+                target=label,
+                result="matched" if cua_hit is not None else "no_match",
+                coordinates=cua_hit[1] if cua_hit is not None else None,
             )
             if cua_hit is not None:
                 return cua_hit[1], "CUA"
-        if self._uia_target_fn is _find_uia_target_norm_xy:
-            uia_xy = _find_uia_target_norm_xy(
-                fg_hwnd,
-                label,
-                bounds,
-                editable_only=editable_only,
-                hint_xy=hint_xy,
+        def record_uia_target_error(error: str) -> None:
+            self._record_grounding_debug(
+                trace_id,
+                "coordinate_refinement",
+                method="uia",
+                target=label,
+                result="exception",
+                error=error,
             )
-        else:
-            uia_xy = self._uia_target_fn(fg_hwnd, label, bounds)
+
+        try:
+            if self._uia_target_fn is _find_uia_target_norm_xy:
+                uia_xy = _find_uia_target_norm_xy(
+                    fg_hwnd,
+                    label,
+                    bounds,
+                    editable_only=editable_only,
+                    hint_xy=hint_xy,
+                    on_error=record_uia_target_error,
+                )
+            else:
+                uia_xy = self._uia_target_fn(fg_hwnd, label, bounds)
+        except Exception as exc:
+            record_uia_target_error(f"{type(exc).__name__}: {exc}"[:240])
+            raise
+        self._record_grounding_debug(
+            trace_id,
+            "coordinate_refinement",
+            method="uia",
+            target=label,
+            result="matched" if uia_xy is not None else "no_match",
+            coordinates=uia_xy,
+        )
         if uia_xy is not None:
             return uia_xy, "UIA"
         if allow_flash and self._vision_refine_fn is not None and pre is not None:
-            flash_xy = self._vision_refine_fn(
-                pre.jpeg_bytes,
-                flash_label or label,
-                hint_xy,
+            def record_flash_error(error: str) -> None:
+                self._record_grounding_debug(
+                    trace_id,
+                    "coordinate_refinement",
+                    method="flash",
+                    target=flash_label or label,
+                    result="exception",
+                    error=error,
+                )
+
+            try:
+                if self._vision_refine_diagnostic_fn is not None:
+                    flash_xy = self._vision_refine_diagnostic_fn(
+                        pre.jpeg_bytes,
+                        flash_label or label,
+                        hint_xy,
+                        record_flash_error,
+                    )
+                else:
+                    flash_xy = self._vision_refine_fn(
+                        pre.jpeg_bytes,
+                        flash_label or label,
+                        hint_xy,
+                    )
+            except Exception as exc:
+                record_flash_error(f"{type(exc).__name__}: {exc}"[:240])
+                raise
+            self._record_grounding_debug(
+                trace_id,
+                "coordinate_refinement",
+                method="flash",
+                target=flash_label or label,
+                result="matched" if flash_xy is not None else "no_match",
+                coordinates=flash_xy,
             )
             if flash_xy is not None:
                 return flash_xy, "Flash"
+        elif allow_flash:
+            self._record_grounding_debug(
+                trace_id,
+                "coordinate_refinement",
+                method="flash",
+                target=flash_label or label,
+                result="unavailable",
+            )
         return None, ""
 
     _GUARDED_TOOLS: frozenset[str] = frozenset(
@@ -1907,17 +2226,72 @@ class FifiHarness:
         """Run one structured Fifi tool call and attach fresh verification state."""
         params = dict(args or {})
         if name == "inspect_screen":
+            trace_id = uuid.uuid4().hex[:12]
             cap = self._capture_fn()
             fg_hwnd, fg_title, fg_proc, _ = self._fg_fn()
             summary = self.describe_viewport_and_apps()
             query = str(params.get("query") or "").strip()
             cua_tree = ""
+            cua_attempted = self._cua is not None and bool(fg_hwnd)
             if self._cua is not None and fg_hwnd:
-                tree = self._cua.inspect_window_tree(fg_hwnd, query=query, max_elements=30)
+                try:
+                    tree = self._cua.inspect_window_tree(
+                        fg_hwnd, query=query, max_elements=30
+                    )
+                except Exception as exc:
+                    self._record_grounding_debug(
+                        trace_id,
+                        "cua_inspection",
+                        target=query,
+                        result="exception",
+                        error_type=type(exc).__name__,
+                        error=str(exc)[:240],
+                    )
+                    raise
                 if tree:
                     cua_tree = f"\nCUA UI TREE ({fg_title or fg_proc}):\n{tree}"
             skill_hint = self._maybe_skill_hint(f"{fg_title} {query}")
-            self._ensure_world_elements()
+            self._ensure_world_elements(trace_id=trace_id)
+            world_snapshot = self._world.snapshot()
+            query_tokens = [token.lower() for token in query.split() if len(token) >= 2]
+            world_candidates = [
+                {
+                    "role": element.role,
+                    "name": element.name,
+                    "source": element.source,
+                    "bounds": element.bounds,
+                }
+                for element in world_snapshot.elements
+                if query_tokens
+                and any(token in element.search_text for token in query_tokens)
+            ][:8]
+            cua_matches = [
+                line.strip()[:160]
+                for line in cua_tree.splitlines()
+                if query and query.casefold() in line.casefold()
+            ][:8]
+            resolved = self._world.resolve_element(query) if query else None
+            self._record_grounding_debug(
+                trace_id,
+                "inspect_screen",
+                query=query,
+                foreground_process=fg_proc,
+                cua_attempted=cua_attempted,
+                cua_tree_returned=bool(cua_tree),
+                cua_query_matches=cua_matches,
+                world_element_count=len(world_snapshot.elements),
+                world_query_candidates=world_candidates,
+                world_resolved=(
+                    {
+                        "role": resolved.role,
+                        "name": resolved.name,
+                        "source": resolved.source,
+                        "bounds": resolved.bounds,
+                    }
+                    if resolved is not None
+                    else None
+                ),
+            )
             world_ctx = self._world.planner_context()
             episodic_ctx = (
                 self._episodic.render_prompt_context(self._last_user_prompt)
@@ -1948,6 +2322,7 @@ class FifiHarness:
             )
 
         if name == "click_screen":
+            trace_id = uuid.uuid4().hex[:12]
             label = str(params.get("label") or "").strip()
             low_lbl = label.lower()
             auth_blocker = self._page_handoff_blocker()
@@ -1969,39 +2344,175 @@ class FifiHarness:
             y_val = float(params.get("y", 500))
             btn = str(params.get("button") or "left").lower()
             clicks = int(params.get("clicks") or 1)
-            fg_before = self._fg_fn()[0]
+            fg_hwnd, fg_title, fg_proc, _ = self._fg_fn()
+            fg_before = fg_hwnd
             px, py, pre = self._safe_click_bounds(x_val, y_val)
+            self._record_grounding_debug(
+                trace_id,
+                "click_request",
+                target=label,
+                requested_normalized=(x_val, y_val),
+                initial_screen_point=(px, py),
+                viewport=(
+                    {
+                        "origin": (pre.origin_x, pre.origin_y),
+                        "size": (pre.width, pre.height),
+                    }
+                    if pre is not None
+                    else None
+                ),
+                foreground_process=fg_proc,
+                button=btn,
+                click_count=clicks,
+            )
 
             # Browser DOM refs first: when Playwright owns Chrome, click the
             # accessibility ref instead of guessing pixels.
             if label and btn == "left" and clicks == 1 and pre is not None:
-                dom_outcome = self._click_browser_ref(label)
+                dom_outcome = self._click_browser_ref(
+                    label, trace_id=trace_id, pre_capture=pre
+                )
                 if dom_outcome is not None:
                     return dom_outcome
 
             element: ElementNode | None = None
+            visual_grounding_source = ""
             if label and btn == "left" and clicks == 1 and pre is not None:
-                self._ensure_world_elements()
+                self._ensure_world_elements(trace_id=trace_id)
                 element = self._world.resolve_element(label)
+                snapshot = self._world.snapshot()
+                self._record_grounding_debug(
+                    trace_id,
+                    "world_graph_lookup",
+                    target=label,
+                    element_count=len(snapshot.elements),
+                    result="matched" if element is not None else "no_match",
+                    matched=(
+                        {
+                            "role": element.role,
+                            "name": element.name,
+                            "source": element.source,
+                            "bounds": element.bounds,
+                            "enabled": element.enabled,
+                            "invokable": element.invokable,
+                        }
+                        if element is not None
+                        else None
+                    ),
+                )
+                foreground_elements = [
+                    item
+                    for item in snapshot.elements
+                    if item.window_hwnd == fg_hwnd
+                ]
+                browser_vision_attempted = (
+                    element is None
+                    and fg_proc.lower() in _BROWSER_PROCESS_HINTS
+                    and self._vision_refine_fn is not None
+                )
+                if browser_vision_attempted:
+                    browser_target_xy, visual_grounding_source = self._ground_target_xy(
+                        fg_hwnd,
+                        pre,
+                        label,
+                        (round(x_val), round(y_val)),
+                        trace_id=trace_id,
+                    )
+                    if browser_target_xy is not None:
+                        px, py, _ = self._safe_click_bounds(
+                            browser_target_xy[0], browser_target_xy[1], cached_cap=pre
+                        )
+                if (
+                    element is None
+                    and (foreground_elements or browser_vision_attempted)
+                    and not visual_grounding_source
+                ):
+                    available = [item.name[:60] for item in foreground_elements[:8]]
+                    self._record_grounding_debug(
+                        trace_id,
+                        "target_grounding",
+                        target=label,
+                        result="no_semantic_match",
+                        available_controls=available,
+                    )
+                    summary = self.describe_viewport_and_apps()
+                    controls = "; ".join(available) or "unnamed controls"
+                    return HarnessToolOutcome(
+                        text=(
+                            f"[VERIFY: I could not ground {label!r} to an accessible "
+                            f"control or confirm it visually. No click was made. "
+                            f"Current controls: {controls}. Reassess the screen and "
+                            f"choose a grounded next step.]\n{summary}"
+                        ),
+                        screenshot_jpeg=pre.jpeg_bytes,
+                        viewport_summary=summary,
+                        screenshot_width=pre.width,
+                        screenshot_height=pre.height,
+                    )
                 if element is not None and element.bounds != (0, 0, 0, 0):
                     # The indexed element's real bounds beat model-guessed coordinates.
                     px, py = element.center
+                    self._record_grounding_debug(
+                        trace_id,
+                        "target_selection",
+                        source="world_graph_bounds",
+                        screen_point=(px, py),
+                    )
+                else:
+                    self._record_grounding_debug(
+                        trace_id,
+                        "target_selection",
+                        source=(
+                            f"{visual_grounding_source}_refinement"
+                            if visual_grounding_source
+                            else "model_normalized_coordinates"
+                        ),
+                        screen_point=(px, py),
+                    )
 
             # Element-first: invoke the UIA control directly (no cursor) when possible.
             # Cursor coordinates remain the fallback once invocation keeps failing.
-            if label and btn == "left" and clicks == 1 and pre is not None:
+            if (
+                label
+                and btn == "left"
+                and clicks == 1
+                and pre is not None
+                and not visual_grounding_source
+            ):
                 invoke_key = low_lbl
                 if self._invoke_failures.get(invoke_key, 0) < 2:
                     target_name = element.name if element is not None else label
-                    invoke_msg = click_desktop_control(
-                        target_name, app_hint=self._fg_fn()[2]
-                    )
+                    try:
+                        invoke_msg = click_desktop_control(
+                            target_name, app_hint=fg_proc
+                        )
+                    except Exception as exc:
+                        self._record_grounding_debug(
+                            trace_id,
+                            "uia_invoke",
+                            target=label,
+                            invoke_target=target_name,
+                            result="exception",
+                            error_type=type(exc).__name__,
+                            error=str(exc)[:240],
+                        )
+                        raise
                     if invoke_msg.lower().startswith("clicked"):
                         time.sleep(0.18)
                         post_invoke = self._capture_fn()
                         invoke_diff = jpegs_mean_diff(
                             pre.jpeg_bytes,
                             post_invoke.jpeg_bytes if post_invoke else None,
+                        )
+                        self._record_grounding_debug(
+                            trace_id,
+                            "uia_invoke",
+                            target=label,
+                            invoke_target=target_name,
+                            result="visible_change" if invoke_diff >= 0.08 else "no_visible_change",
+                            response=invoke_msg[:240],
+                            pixel_diff=round(invoke_diff, 4),
+                            pixel_diff_threshold=0.08,
                         )
                         if invoke_diff >= 0.08:
                             self._invoke_failures.pop(invoke_key, None)
@@ -2023,8 +2534,25 @@ class FifiHarness:
                                 screenshot_width=post_invoke.width if post_invoke else 0,
                                 screenshot_height=post_invoke.height if post_invoke else 0,
                             )
+                    else:
+                        self._record_grounding_debug(
+                            trace_id,
+                            "uia_invoke",
+                            target=label,
+                            invoke_target=target_name,
+                            result="not_clicked",
+                            response=invoke_msg[:240],
+                        )
                     self._invoke_failures[invoke_key] = (
                         self._invoke_failures.get(invoke_key, 0) + 1
+                    )
+                else:
+                    self._record_grounding_debug(
+                        trace_id,
+                        "uia_invoke",
+                        target=label,
+                        result="skipped_after_repeated_failures",
+                        failure_count=self._invoke_failures.get(invoke_key, 0),
                     )
 
             ok = self._click_fn(px, py, btn, clicks)
@@ -2034,27 +2562,60 @@ class FifiHarness:
 
             # Self-healing click refinement when initial coordinates left screen unchanged.
             refined_xy: tuple[int, int] | None = None
+            via = ""
+            refinement_applied = False
             diff = jpegs_mean_diff(
                 pre.jpeg_bytes if pre else None,
                 post.jpeg_bytes if post else None,
+            )
+            self._record_grounding_debug(
+                trace_id,
+                "coordinate_click",
+                target=label,
+                source=(
+                    "world_graph_bounds"
+                    if element is not None and element.bounds != (0, 0, 0, 0)
+                    else (
+                        f"{visual_grounding_source}_refinement"
+                        if visual_grounding_source
+                        else "model_normalized_coordinates"
+                    )
+                ),
+                requested_normalized=(x_val, y_val),
+                screen_point=(px, py),
+                click_returned=ok,
+                foreground_changed=fg_before != fg_after,
+                pixel_diff=round(diff, 4),
+                unchanged_threshold=1.1,
             )
             if (
                 ok
                 and btn == "left"
                 and clicks == 1
                 and label
+                and not visual_grounding_source
                 and fg_before == fg_after
                 and diff < 1.1
             ):
-                refined_xy, _via = self._ground_target_xy(
+                refined_xy, via = self._ground_target_xy(
                     fg_before,
                     pre,
                     label,
                     (round(x_val), round(y_val)),
+                    trace_id=trace_id,
                 )
-                if refined_xy is not None and (
+                refinement_applied = refined_xy is not None and (
                     abs(refined_xy[0] - x_val) >= 12 or abs(refined_xy[1] - y_val) >= 12
-                ):
+                )
+                self._record_grounding_debug(
+                    trace_id,
+                    "click_refinement",
+                    target=label,
+                    method=via or "no_match",
+                    candidate_normalized=refined_xy,
+                    applied=refinement_applied,
+                )
+                if refinement_applied and refined_xy is not None:
                     rpx, rpy, _ = self._safe_click_bounds(
                         refined_xy[0], refined_xy[1], cached_cap=pre
                     )
@@ -2065,6 +2626,18 @@ class FifiHarness:
                     diff = jpegs_mean_diff(
                         pre.jpeg_bytes if pre else None,
                         post.jpeg_bytes if post else None,
+                    )
+                    self._record_grounding_debug(
+                        trace_id,
+                        "coordinate_click",
+                        target=label,
+                        source=f"{via}_refinement",
+                        requested_normalized=refined_xy,
+                        screen_point=(rpx, rpy),
+                        click_returned=ok,
+                        foreground_changed=fg_before != fg_after,
+                        pixel_diff=round(diff, 4),
+                        unchanged_threshold=1.1,
                     )
 
             summary = self.describe_viewport_and_apps()
@@ -2079,6 +2652,19 @@ class FifiHarness:
                     summary,
                     f"Click on {label or f'({x_val}, {y_val})'} left screen unchanged",
                 )
+            self._record_grounding_debug(
+                trace_id,
+                "click_result",
+                target=label,
+                result="click_failed" if not ok else (
+                    "unchanged" if fg_before == fg_after and diff < 1.1 else "changed"
+                ),
+                click_returned=ok,
+                foreground_changed=fg_before != fg_after,
+                pixel_diff=round(diff, 4),
+                refinement_method=via or None,
+                refinement_applied=refinement_applied,
+            )
             skill_hint = self._maybe_skill_hint(label) if fg_after != fg_before else ""
             at_lbl = (
                 f" (refined to {refined_xy})"
@@ -3072,6 +3658,28 @@ class HarnessStepExecutor:
 
     def execute(self, step: ActionStep) -> StepEvidence:
         """Execute one step and report whether the outcome looks verified."""
+        required_foreground = step.required_foreground.strip()
+        if required_foreground:
+            foreground = self._harness.foreground_process_name().lower()
+            if required_foreground.lower() not in foreground:
+                focus_outcome = self._harness.execute_tool(
+                    "window_control",
+                    {"action": "open", "app_name": required_foreground},
+                )
+                foreground = self._harness.foreground_process_name().lower()
+                if (
+                    _looks_like_failure(focus_outcome.text)
+                    or required_foreground.lower() not in foreground
+                ):
+                    return StepEvidence(
+                        step=step,
+                        ok=False,
+                        output=(
+                            f"[VERIFY: {required_foreground} was not in the foreground "
+                            "before the planned action; action not executed.]"
+                        ),
+                        world_summary=self._harness.world_summary(),
+                    )
         outcome = self._harness.execute_tool(step.tool, dict(step.args))
         return StepEvidence(
             step=step,

@@ -12,7 +12,9 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from fifi.core.cu_planner import ComputerUsePlanner, parse_planner_reply
-from fifi.core.world_state import ElementNode
+from fifi.core.episodic_memory import EpisodicMemoryStore
+from fifi.core.postconditions import WorldProbe, check_postcondition, strip_harness_context
+from fifi.core.world_state import ElementNode, WorldStateTracker
 from fifi.providers.computer_use_gemini import (
     ComputerUseResult,
     GeminiComputerUseProvider,
@@ -369,3 +371,241 @@ def test_uia_control_variants_apostrophe_expand_hotkeys_and_apps_fallbacks(
     )
     open_desktop_app("mspaint")
     assert started == [r"C:\WindowsApps\mspaint.exe"]
+
+
+def test_inspect_screen_ignores_failure_markers_in_past_episodes(
+    monkeypatch: Any, tmp_path: Any
+) -> None:
+    primary = "VIEWPORT RIGHT NOW: Paint (mspaint.exe)"
+    past = (
+        "RELEVANT PAST EPISODES:\n"
+        "- 2026-01-01 10:00 [failed] click File | outcome=[VERIFY: screen unchanged]"
+    )
+    full_text = f"{primary}\n{past}"
+    assert strip_harness_context(full_text) == primary
+    assert harness_module._looks_like_failure(full_text) is False
+    verdict = check_postcondition("inspect_screen", {}, full_text, WorldProbe())
+    assert verdict.status == "unverifiable"
+    assert verdict.ok is True
+
+    store = EpisodicMemoryStore(tmp_path / "episodes.db")
+    store.remember(
+        "inspect paint screen",
+        app="mspaint.exe",
+        actions="click_screen File",
+        outcome="[VERIFY: screen unchanged]",
+        success=False,
+    )
+    try:
+        monkeypatch.setattr(harness_module, "_collect_uia_elements", lambda *_a, **_kw: [])
+        monkeypatch.setattr(harness_module.time, "sleep", lambda _s: None)
+        frame = _make_solid_jpeg(320, 180)
+        harness = FifiHarness(
+            capture_fn=lambda: ViewportCapture(frame, 0, 0, 320, 180),
+            fg_fn=lambda: (7, "Paint", "mspaint.exe", (0, 0, 320, 180)),
+            windows_fn=lambda _o, _l: ["Paint"],
+            focus_label_fn=lambda: "",
+            episodic=store,
+        )
+        harness.set_turn_context(1, "inspect paint")
+        out = harness.execute_tool("inspect_screen", {"query": "Save"})
+        assert "RELEVANT PAST EPISODES:" in out.text
+        assert "[failed]" in out.text
+        assert "[VERIFY: screen unchanged]" in out.text
+        assert "[VERIFY: postcondition failed" not in out.text
+        assert harness_module._looks_like_failure(out.text) is False
+    finally:
+        store.close()
+
+
+def test_world_state_resolve_element_is_foreground_window_only() -> None:
+    tracker = WorldStateTracker()
+    tracker.update_foreground(7, "Untitled - Paint", "mspaint.exe")
+    tracker.update_elements(
+        7, [ElementNode(7, "button", "Save", bounds=(0, 0, 20, 20))]
+    )
+    tracker.update_elements(
+        99, [ElementNode(99, "button", "BackgroundOnly", bounds=(0, 0, 20, 20))]
+    )
+    assert tracker.resolve_element("BackgroundOnly") is None
+    resolved = tracker.resolve_element("Save")
+    assert resolved is not None
+    assert resolved.name == "Save"
+    assert resolved.window_hwnd == 7
+
+
+def test_coordinate_only_paint_click_bypasses_grounding_and_warn(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(
+        harness_module,
+        "_collect_uia_elements",
+        lambda *_a, **_kw: [
+            ElementNode(7, "button", "Save", bounds=(0, 0, 40, 20)),
+            ElementNode(7, "button", "Fill", bounds=(40, 0, 80, 20)),
+        ],
+    )
+    invoke_calls: list[str] = []
+
+    def _record_invoke(*_args: Any, **_kwargs: Any) -> str:
+        invoke_calls.append("invoke")
+        return "Clicked."
+
+    monkeypatch.setattr(harness_module, "click_desktop_control", _record_invoke)
+    monkeypatch.setattr(harness_module.time, "sleep", lambda _s: None)
+    frames = [
+        ViewportCapture(_make_solid_jpeg(320, 180), 0, 0, 320, 180),
+        ViewportCapture(
+            _make_solid_jpeg(320, 180, box=((112, 72, 136, 92), (240, 240, 240))),
+            0,
+            0,
+            320,
+            180,
+        ),
+        ViewportCapture(
+            _make_solid_jpeg(320, 180, box=((124, 72, 148, 92), (240, 240, 240))),
+            0,
+            0,
+            320,
+            180,
+        ),
+        ViewportCapture(
+            _make_solid_jpeg(320, 180, box=((112, 80, 136, 100), (240, 240, 240))),
+            0,
+            0,
+            320,
+            180,
+        ),
+    ]
+    # Capture order per click is pre-frame then post-frame; repeat the last
+    # frame for the pre-capture of clicks 2 and 3 by interleaving copies.
+    capture_frames = [frames[0], frames[1], frames[1], frames[2], frames[2], frames[3]]
+    caps = iter(capture_frames)
+    last_frame = capture_frames[-1]
+    clicks: list[tuple[int, int]] = []
+
+    def _record_click(px: int, py: int, _btn: str, _count: int) -> bool:
+        clicks.append((px, py))
+        return True
+
+    harness = FifiHarness(
+        capture_fn=lambda: next(caps, last_frame),
+        fg_fn=lambda: (7, "Untitled - Paint", "mspaint.exe", (0, 0, 320, 180)),
+        windows_fn=lambda _o, _l: ["Untitled - Paint"],
+        click_fn=_record_click,
+        uia_target_fn=lambda *_args: None,
+        focus_label_fn=lambda: "",
+    )
+    coords = [(390, 457), (430, 457), (390, 497)]
+    outs = [
+        harness.execute_tool(
+            "click_screen",
+            {"x": x, "y": y, "label": "Dog nose", "coordinate_only": True},
+        )
+        for x, y in coords
+    ]
+    assert clicks == [(124, 82), (137, 82), (124, 89)]
+    assert invoke_calls == []
+    for out in outs:
+        assert "could not ground" not in out.text.lower()
+        assert "No click was made" not in out.text
+        assert "[STOP:" not in out.text
+        assert "[WARN: Screen pixels look unchanged" not in out.text
+
+
+def test_drag_screen_app_name_foreground_lock(monkeypatch: Any) -> None:
+    monkeypatch.setattr(harness_module.time, "sleep", lambda _s: None)
+    cap = ViewportCapture(_make_solid_jpeg(320, 180), 0, 0, 320, 180)
+    drag_args: dict[str, Any] = {
+        "start_x": 100,
+        "start_y": 100,
+        "end_x": 200,
+        "end_y": 200,
+        "label": "canvas stroke",
+        "app_name": "paint",
+    }
+    antigravity = (99, "Antigravity", "antigravity.exe", (0, 0, 320, 180))
+    paint = (7, "Untitled - Paint", "mspaint.exe", (0, 0, 320, 180))
+    state: dict[str, tuple[int, str, str, tuple[int, int, int, int]]] = {
+        "fg": antigravity
+    }
+    focused: list[str] = []
+    drags: list[tuple[int, int, int, int]] = []
+
+    def _record_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
+        drags.append((sx, sy, ex, ey))
+        return True
+
+    def _focus_paint(name: str) -> int:
+        focused.append(name)
+        state["fg"] = paint
+        return paint[0]
+
+    def _make_harness() -> FifiHarness:
+        return FifiHarness(
+            capture_fn=lambda: cap,
+            fg_fn=lambda: state["fg"],
+            windows_fn=lambda _o, _l: ["Paint"],
+            drag_fn=_record_drag,
+            focus_label_fn=lambda: "",
+        )
+
+    monkeypatch.setattr(harness_module, "focus_window_reliable", _focus_paint)
+    out = _make_harness().execute_tool("drag_screen", dict(drag_args))
+    assert focused == ["paint"]
+    assert drags == [(32, 18, 64, 36)]
+    assert "Could not focus 'paint'" not in out.text
+    assert "Dragged" in out.text
+
+    def _focus_fails(name: str) -> int:
+        focused.append(name)
+        return 0
+
+    state["fg"] = antigravity
+    focused.clear()
+    drags.clear()
+    monkeypatch.setattr(harness_module, "focus_window_reliable", _focus_fails)
+    refused = _make_harness().execute_tool("drag_screen", dict(drag_args))
+    assert focused == ["paint"]
+    assert drags == []
+    assert "Could not focus 'paint'" in refused.text
+
+
+def test_drag_screen_batch_limit_executes_36_segments(monkeypatch: Any) -> None:
+    monkeypatch.setattr(harness_module.time, "sleep", lambda _s: None)
+    assert harness_module._MAX_DRAG_SEGMENTS == 36
+    cap = ViewportCapture(_make_solid_jpeg(320, 180), 0, 0, 320, 180)
+    drags: list[tuple[int, int, int, int]] = []
+
+    def _record_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
+        drags.append((sx, sy, ex, ey))
+        return True
+
+    def _path(count: int) -> str:
+        strokes = [f"{i * 10},{i * 10}->{i * 10 + 5},{i * 10 + 5}" for i in range(count)]
+        return "; ".join(strokes)
+
+    harness = FifiHarness(
+        capture_fn=lambda: cap,
+        fg_fn=lambda: (7, "Untitled - Paint", "mspaint.exe", (0, 0, 320, 180)),
+        windows_fn=lambda _o, _l: ["Untitled - Paint"],
+        drag_fn=_record_drag,
+        focus_label_fn=lambda: "",
+    )
+    base_args: dict[str, Any] = {
+        "start_x": 0,
+        "start_y": 0,
+        "end_x": 10,
+        "end_y": 10,
+        "label": "stroke batch",
+    }
+    out20 = harness.execute_tool("drag_screen", {**base_args, "path": _path(20)})
+    assert len(drags) == 20
+    assert "20 stroke(s)" in out20.text
+    assert "[STOP:" not in out20.text
+
+    drags.clear()
+    out40 = harness.execute_tool("drag_screen", {**base_args, "path": _path(40)})
+    assert len(drags) == 36
+    assert "36 of 40 stroke(s)" in out40.text
+    assert "[STOP:" not in out40.text

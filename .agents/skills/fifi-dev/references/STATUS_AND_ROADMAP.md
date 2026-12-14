@@ -292,3 +292,10 @@ Inbox-to-Chat click after the target-selection fix.
   and created `.agents/skills/opencode-delegate/` (`SKILL.md` + `scripts/delegate.py`) using
   verified free max-reasoning models (`opencode/muse-ember-1.1-free#max`,
   `opencode/deepseek-v4.1-flash-free#max`, `opencode/nemotron-3.5-super-vl-free#xhigh`).
+
+### Live MS Paint planner run & harness reliability hardening (2026-12-14)
+- Tested opening and sketching a full dog in MS Paint directly via `fifi-harness` MCP, surfacing and
+  fixing episodic postcondition self-poisoning (`strip_harness_context`), foreground-only element
+  resolution (`WorldStateTracker.resolve_element`), `app_name` focus locking on input tools,
+  `coordinate_only` canvas clicks with regional pixel diff, distance-scaled `drag_screen` (`36`
+  stroke batching), and `@norm(x, y)` `QUERY MATCHES` in `inspect_screen`.

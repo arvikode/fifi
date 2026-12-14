@@ -16,6 +16,25 @@ from typing import Any, Literal
 PostconditionStatus = Literal["passed", "failed", "unverifiable"]
 
 _HARD_FAILURE_MARKERS = ("[warn", "could not", "failed", "not found", "unable to")
+_CONTEXT_SECTION_MARKERS = (
+    "\nworld state:",
+    "\nrelevant past episodes:",
+    "\nrelevant memory vault",
+    "\nworkflow skills & context:",
+    "\nopen windows in background:",
+)
+
+
+def strip_harness_context(text: str) -> str:
+    """Return only the primary action outcome text, omitting appended telemetry sections."""
+    raw = text or ""
+    low = raw.lower()
+    cut = len(raw)
+    for marker in _CONTEXT_SECTION_MARKERS:
+        idx = low.find(marker)
+        if idx != -1 and idx < cut:
+            cut = idx
+    return raw[:cut]
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +151,7 @@ def check_postcondition(
     probe: WorldProbe,
 ) -> PostconditionResult:
     """Evaluate the postcondition contract for one tool outcome."""
-    low = (outcome_text or "").lower()
+    low = strip_harness_context(outcome_text).lower()
     if any(marker in low for marker in _HARD_FAILURE_MARKERS):
         return _failed("the tool reported a warning or failure")
 

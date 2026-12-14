@@ -8,6 +8,7 @@ import ctypes
 import ctypes.wintypes
 import io
 import json
+import math
 import re
 import sys
 import time
@@ -27,7 +28,7 @@ from fifi.config import SafetyConfig
 from fifi.core.guardrails import GuardrailPolicy, build_guardrail_policy
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.planner import ActionLedger
-from fifi.core.postconditions import WorldProbe, check_postcondition
+from fifi.core.postconditions import WorldProbe, check_postcondition, strip_harness_context
 from fifi.core.recorder import SessionRecorder
 from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_fifi
 from fifi.core.task_loop import ActionStep, StepEvidence
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from fifi.core.memory import UserMemoryStore
     from fifi.core.notes import NoteManager
     from fifi.core.vault import PiiVault
-from fifi.tools.apps import close_desktop_app, open_desktop_app
+from fifi.tools.apps import _APP_ALIASES, close_desktop_app, open_desktop_app
 from fifi.tools.cua_bridge import CuaDriverBridge, _expand_search_needles
 from fifi.tools.desktop_harness import (
     _dpi_aware_context,
@@ -342,12 +343,13 @@ def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
             user32 = ctypes.windll.user32
             if not user32.SetCursorPos(int(sx), int(sy)):
                 return False
-            time.sleep(0.05)
+            time.sleep(0.025)
             down = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, 0)))
             if int(user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INP))) != 1:
                 return False
-            time.sleep(0.04)
-            steps = 16
+            time.sleep(0.025)
+            dist = math.hypot(ex - sx, ey - sy)
+            steps = max(4, min(14, round(dist / 24.0) + 2))
             prev_x, prev_y = int(sx), int(sy)
             for step in range(1, steps + 1):
                 cur_x = round(sx + (ex - sx) * (step / steps))
@@ -360,8 +362,8 @@ def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
                     if not user32.SetCursorPos(cur_x, cur_y):
                         break
                 prev_x, prev_y = cur_x, cur_y
-                time.sleep(0.012)
-            time.sleep(0.04)
+                time.sleep(0.008)
+            time.sleep(0.025)
             up = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTUP, 0, 0)))
             if int(user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INP))) != 1:
                 return False
@@ -598,8 +600,20 @@ _FAILURE_MARKERS = (
 
 def _looks_like_failure(text: str) -> bool:
     """Heuristic: did a tool outcome describe a failed or unverified action?"""
-    low = (text or "").lower()
+    low = strip_harness_context(text).lower()
     return any(marker in low for marker in _FAILURE_MARKERS)
+
+
+_MAX_DRAG_SEGMENTS = 36
+_CANVAS_LABEL_TOKENS = (
+    "canvas",
+    "interior",
+    "pixel",
+    "coordinate",
+    "region",
+    "area",
+    "point",
+)
 
 
 _PIXEL_CHECKED_TOOLS: frozenset[str] = frozenset(
@@ -1152,7 +1166,8 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
             name="click_screen",
             description=(
                 "Click visibly rendered content on screen at normalized [0..1000] coordinates "
-                "(x=0 left..1000 right, y=0 top..1000 bottom)."
+                "(x=0 left..1000 right, y=0 top..1000 bottom). Set `coordinate_only=true` when "
+                "clicking non-UIA surfaces like a Paint drawing canvas."
             ),
             parameters={
                 "type": "object",
@@ -1165,6 +1180,18 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
                         "description": "1 for single click, 2 for double",
                     },
                     "label": {"type": "string", "description": "Visible label/title being clicked"},
+                    "app_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional window/app to keep foreground before clicking (e.g. 'paint')"
+                        ),
+                    },
+                    "coordinate_only": {
+                        "type": "boolean",
+                        "description": (
+                            "Bypass UIA label matching and click exact (x, y) pixels directly"
+                        ),
+                    },
                 },
                 "required": ["x", "y", "label"],
             },
@@ -1172,8 +1199,9 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="drag_screen",
             description=(
-                "Click and drag from [start_x, start_y] to [end_x, end_y] (0..1000) OR draw "
-                "multiple Paint strokes in ONE call using `path='x1,y1->x2,y2; x3,y3->x4,y4'`."
+                "Click and drag from [start_x, start_y] to [end_x, end_y] (0..1000) OR draw up to "
+                f"{_MAX_DRAG_SEGMENTS} Paint strokes in ONE call using "
+                "`path='x1,y1->x2,y2; x3,y3->x4,y4'`."
             ),
             parameters={
                 "type": "object",
@@ -1189,6 +1217,12 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
                         ),
                     },
                     "label": {"type": "string", "description": "What is being drawn or dragged"},
+                    "app_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional window/app to keep foreground before dragging (e.g. 'paint')"
+                        ),
+                    },
                 },
                 "required": ["start_x", "start_y", "end_x", "end_y", "label"],
             },
@@ -1211,6 +1245,10 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
                     },
                     "x": {"type": "integer", "description": "Optional cursor x 0..1000"},
                     "y": {"type": "integer", "description": "Optional cursor y 0..1000"},
+                    "app_name": {
+                        "type": "string",
+                        "description": "Optional window/app to keep foreground before scrolling",
+                    },
                 },
                 "required": ["direction"],
             },
@@ -1246,6 +1284,10 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
                             "Select-all & clear before typing (replace misplaced text)"
                         ),
                     },
+                    "app_name": {
+                        "type": "string",
+                        "description": "Optional window/app to keep foreground before typing",
+                    },
                 },
                 "required": ["text"],
             },
@@ -1260,6 +1302,10 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
                 "type": "object",
                 "properties": {
                     "keys": {"type": "string", "description": "Plus-separated shortcut keys"},
+                    "app_name": {
+                        "type": "string",
+                        "description": "Optional window/app to keep foreground before sending keys",
+                    },
                 },
                 "required": ["keys"],
             },
@@ -2249,11 +2295,65 @@ class FifiHarness:
             if name in _PIXEL_CHECKED_TOOLS and self._last_capture is not None
             else None
         )
+        if name in _PIXEL_CHECKED_TOOLS:
+            switched, focus_error = self._ensure_foreground_target(params, name)
+            if focus_error is not None:
+                focus_error = self._apply_postcondition(name, params, focus_error, before_jpeg)
+                focus_error = self._apply_guardrail(focus_error)
+                self._remember_episode(name, params, focus_error)
+                return focus_error
+            if switched:
+                switched_cap = self._capture_fn()
+                if switched_cap is not None:
+                    self._last_capture = switched_cap
+                    before_jpeg = switched_cap.jpeg_bytes
         outcome = self._execute_tool_inner(name, params)
         outcome = self._apply_postcondition(name, params, outcome, before_jpeg)
         outcome = self._apply_guardrail(outcome)
         self._remember_episode(name, params, outcome)
         return outcome
+
+    @staticmethod
+    def _matches_app_target(target: str, fg_title: str, fg_proc: str) -> bool:
+        """Return whether the current foreground title/process matches `target`."""
+        cleaned = " ".join(target.strip().lower().split())
+        if not cleaned:
+            return True
+        fg_low = f"{fg_title} {fg_proc}".lower()
+        if cleaned in fg_low:
+            return True
+        aliases = _APP_ALIASES.get(cleaned, ())
+        return any(alias.lower() in fg_low for alias in aliases)
+
+    def _ensure_foreground_target(
+        self, params: dict[str, Any], tool_name: str
+    ) -> tuple[bool, HarnessToolOutcome | None]:
+        """Keep the requested app in foreground before dispatching mouse/key input."""
+        target = str(params.get("app_name") or "").strip()
+        if not target:
+            return False, None
+        _hwnd, fg_title, fg_proc, _rect = self._fg_fn()
+        if self._matches_app_target(target, fg_title, fg_proc):
+            return False, None
+        focus_window_reliable(target)
+        time.sleep(0.15)
+        self._refresh_world_state()
+        _hwnd2, fg_title2, fg_proc2, _rect2 = self._fg_fn()
+        if self._matches_app_target(target, fg_title2, fg_proc2):
+            return True, None
+        cap = self._capture_fn()
+        summary = self.describe_viewport_and_apps()
+        actual = fg_title2 or fg_proc2 or "unknown"
+        return False, HarnessToolOutcome(
+            text=(
+                f"Could not focus {target!r} before {tool_name} "
+                f"(foreground is {actual!r}).\n{summary}"
+            ),
+            screenshot_jpeg=cap.jpeg_bytes if cap else None,
+            viewport_summary=summary,
+            screenshot_width=cap.width if cap else 0,
+            screenshot_height=cap.height if cap else 0,
+        )
 
     @staticmethod
     def _action_family(name: str, params: dict[str, Any]) -> str:
@@ -2268,6 +2368,8 @@ class FifiHarness:
                 f"{str(params.get('value', '')).lower()[:40]}"
             )
         if name == "click_screen":
+            if bool(params.get("coordinate_only", False)):
+                return f"click_screen:{params.get('x')}:{params.get('y')}"
             label = str(params.get("label") or "").strip().lower()
             return f"click_screen:{label or (params.get('x'), params.get('y'))}"
         if name == "type_text":
@@ -2346,6 +2448,34 @@ class FifiHarness:
                 if query and query.casefold() in line.casefold()
             ][:8]
             resolved = self._world.resolve_element(query) if query else None
+            query_match_items = [
+                el
+                for el in world_snapshot.elements
+                if query_tokens
+                and any(token in el.search_text for token in query_tokens)
+                and el.bounds != (0, 0, 0, 0)
+            ][:8]
+            query_matches_line = ""
+            if query_match_items:
+                formatted_matches: list[str] = []
+                for el in query_match_items:
+                    cx, cy = el.center
+                    if cap and cap.width > 1 and cap.height > 1:
+                        nx = max(
+                            0,
+                            min(1000, round(((cx - cap.origin_x) / (cap.width - 1)) * 1000)),
+                        )
+                        ny = max(
+                            0,
+                            min(1000, round(((cy - cap.origin_y) / (cap.height - 1)) * 1000)),
+                        )
+                        loc = f"@norm({nx}, {ny})"
+                    else:
+                        loc = f"@px({cx}, {cy})"
+                    formatted_matches.append(
+                        f"{el.role.replace('Control', '')} {el.name[:32]!r} {loc}"
+                    )
+                query_matches_line = "\nQUERY MATCHES: " + "; ".join(formatted_matches)
             self._record_grounding_debug(
                 trace_id,
                 "inspect_screen",
@@ -2389,7 +2519,7 @@ class FifiHarness:
             ]
             extra_ctx = "".join(f"\n{block}" for block in blocks)
             return HarnessToolOutcome(
-                text=f"{summary}{cua_tree}{skill_hint}{extra_ctx}",
+                text=f"{summary}{cua_tree}{query_matches_line}{skill_hint}{extra_ctx}",
                 screenshot_jpeg=cap.jpeg_bytes if cap else None,
                 viewport_summary=summary,
                 screenshot_width=cap.width if cap else 0,
@@ -2441,9 +2571,13 @@ class FifiHarness:
                 click_count=clicks,
             )
 
+            coordinate_only = bool(params.get("coordinate_only", False)) or (
+                fg_proc.lower() == "mspaint.exe"
+                and any(tok in low_lbl for tok in _CANVAS_LABEL_TOKENS)
+            )
             # Browser DOM refs first: when Playwright owns Chrome, click the
             # accessibility ref instead of guessing pixels.
-            if label and btn == "left" and clicks == 1 and pre is not None:
+            if not coordinate_only and label and btn == "left" and clicks == 1 and pre is not None:
                 dom_outcome = self._click_browser_ref(
                     label, trace_id=trace_id, pre_capture=pre
                 )
@@ -2452,7 +2586,7 @@ class FifiHarness:
 
             element: ElementNode | None = None
             visual_grounding_source = ""
-            if label and btn == "left" and clicks == 1 and pre is not None:
+            if not coordinate_only and label and btn == "left" and clicks == 1 and pre is not None:
                 self._ensure_world_elements(trace_id=trace_id)
                 element = self._world.resolve_element(label)
                 snapshot = self._world.snapshot()
@@ -2567,7 +2701,8 @@ class FifiHarness:
             # Element-first: invoke the UIA control directly (no cursor) when possible.
             # Cursor coordinates remain the fallback once invocation keeps failing.
             if (
-                label
+                not coordinate_only
+                and label
                 and btn == "left"
                 and clicks == 1
                 and pre is not None
@@ -2718,6 +2853,7 @@ class FifiHarness:
             )
             if (
                 ok
+                and not coordinate_only
                 and btn == "left"
                 and clicks == 1
                 and label
@@ -2769,9 +2905,22 @@ class FifiHarness:
                         unchanged_threshold=1.1,
                     )
 
+            effective_diff = diff
+            if coordinate_only and pre is not None and post is not None:
+                effective_diff = max(
+                    diff,
+                    jpegs_region_diff(
+                        pre.jpeg_bytes,
+                        post.jpeg_bytes,
+                        x_val,
+                        y_val,
+                        rx_norm=80.0,
+                        ry_norm=80.0,
+                    ),
+                )
             summary = self.describe_viewport_and_apps()
             warn_note = ""
-            if ok and fg_before == fg_after and diff < 1.1:
+            if ok and fg_before == fg_after and effective_diff < 1.1:
                 warn_note = (
                     "\n[WARN: Screen pixels look unchanged after click — target likely missed. "
                     "Do NOT claim it succeeded; check screenshot or use a shortcut.]"
@@ -2825,19 +2974,25 @@ class FifiHarness:
                     )
                 ]
             ok = True
-            for (raw_sx, raw_sy), (raw_ex, raw_ey) in segments[:12]:
+            executed = segments[:_MAX_DRAG_SEGMENTS]
+            for (raw_sx, raw_sy), (raw_ex, raw_ey) in executed:
                 sx, sy, _ = self._safe_click_bounds(raw_sx, raw_sy)
                 ex, ey, _ = self._safe_click_bounds(raw_ex, raw_ey)
                 if not self._drag_fn(sx, sy, ex, ey):
                     ok = False
-                if len(segments) > 1:
-                    time.sleep(0.04)
-            time.sleep(0.20)
+                if len(executed) > 1:
+                    time.sleep(0.025)
+            time.sleep(0.18)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
             desc = lbl or "across screen"
+            count_desc = (
+                f"{len(executed)} of {len(segments)} stroke(s); max {_MAX_DRAG_SEGMENTS} per call"
+                if len(segments) > _MAX_DRAG_SEGMENTS
+                else f"{len(executed)} stroke(s)"
+            )
             msg = (
-                f"Dragged {desc} ({len(segments)} stroke(s))."
+                f"Dragged {desc} ({count_desc})."
                 if ok
                 else (f"Failed drag {lbl}." if lbl else "Failed to drag.")
             )

@@ -257,11 +257,17 @@ class WorldStateTracker:
             return None
         with self._lock:
             fg_hwnd = self._foreground.hwnd if self._foreground else 0
-            pool = [
-                (hwnd, element)
-                for hwnd, items in self._elements.items()
-                for element in items
-            ]
+            if fg_hwnd:
+                pool = [
+                    (fg_hwnd, element)
+                    for element in self._elements.get(fg_hwnd, [])
+                ]
+            else:
+                pool = [
+                    (hwnd, element)
+                    for hwnd, items in self._elements.items()
+                    for element in items
+                ]
         scored: list[tuple[int, ElementNode]] = []
         for hwnd, element in pool:
             if role and role.lower() not in element.role.lower():

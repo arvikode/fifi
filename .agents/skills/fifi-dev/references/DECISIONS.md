@@ -437,3 +437,26 @@ history.
   `tests/test_fifi_mcp.py` (`--client opencode`), live `delegate.py` architecture review on
   `opencode/muse-ember-1.1-free#max`, `ruff`/`mypy` on `delegate.py`, and `verify.py`.
 
+## 29. Fix live Paint/canvas grounding, focus-lock, and postcondition poisoning
+- **Decision (2026-12-14):** Address four gaps surfaced while driving MS Paint live via MCP:
+  1. Strip appended harness metadata (`WORLD STATE:`, `RELEVANT PAST EPISODES:`, etc.) in
+     `postconditions.strip_harness_context()` before scanning `_HARD_FAILURE_MARKERS` in both
+     `check_postcondition()` and `_looks_like_failure()` so historical `[failed]` episodes do not
+     self-poison subsequent `inspect_screen` outcomes.
+  2. Scope `WorldStateTracker.resolve_element()` strictly to foreground `hwnd` elements when a
+     foreground window is tracked so background IDE/desktop elements cannot hijack UIA resolution.
+  3. Add optional `app_name` foreground-lock validation (`_ensure_foreground_target` using
+     `_APP_ALIASES` + `focus_window_reliable`) across `click_screen`, `drag_screen`,
+     `scroll_screen`, `type_text`, and `press_hotkey`, and add `coordinate_only` support on
+     `click_screen` (plus Paint canvas keyword passthrough and local `jpegs_region_diff` checks)
+     so canvas tools/fills work without false UIA refusals or stale-action blocks.
+  4. Increase `drag_screen` batch limit (`_MAX_DRAG_SEGMENTS = 36`) with accurate truncation
+     reporting, scale `_perform_win32_mouse_drag()` steps by pixel distance, and include normalized
+     `@norm(x, y)` coordinates in `inspect_screen(query=...)` `QUERY MATCHES:`.
+- **Why:** Direct MS Paint sketching + filling via `fifi-harness` revealed focus drift between LLM
+  turns onto Antigravity, UIA semantic gating rejecting Paint canvas clicks, `inspect_screen`
+  reporting `[VERIFY: postcondition failed]` from `RELEVANT PAST EPISODES`, and silent `[:12]`
+  stroke clipping in `drag_screen`.
+- **Validation:** Covered by `tests/test_harness_fixes.py` (5 new tests drafted via
+  `opencode-delegate`), live MS Paint dog sketching via `fifi-harness`, and `verify.py`.
+

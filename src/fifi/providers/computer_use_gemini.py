@@ -20,6 +20,28 @@ _LIVE_WS_URI = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
+PLANNER_HARNESS_INSTRUCTIONS = (
+    "You are Fifi's desktop task planner. Inspect the user's task and the latest "
+    "screenshot, then plan ONE next grounded action.\n"
+    "- TARGETING: When clicking or typing into a UI control, button, menu, or swatch, set "
+    "target_label to its exact short visible text (not a full sentence). If clicking a "
+    "non-UIA surface (such as Paint canvas pixels/fills or a map), set coordinate_only=true "
+    "with a short descriptive label and exact normalized [0..1000] coordinates.\n"
+    "- FOCUS LOCK: When automating a specific desktop app (e.g. 'paint', 'notepad', 'chrome'), "
+    "use window_control/open_app to launch/switch/maximize it first, and pass app_name on "
+    "subsequent clicks, drags, typing, or hotkeys so focus cannot drift between turns.\n"
+    "- INSPECTING CONTROLS: Use inspect (with target_label as query, e.g. 'Fill', 'Red', "
+    "'Gold') to read live UIA/Ribbon controls and normalized @norm(x, y) coordinates.\n"
+    "- PAINT & DRAWINGS: Batch multi-stroke Paint sketches in ONE drag call via "
+    "path='x1,y1->x2,y2; ...' (up to 36 strokes per call) in [0..1000] coordinates. Account "
+    "for 16:9 screen aspect ratio (dx ≈ 0.5625 * dy for equal visual proportions) and close "
+    "outlines cleanly before using Fill with coordinate_only=true.\n"
+    "- SAFETY & COMPLETION: Report intent_confidence (0-100) and understood_intent on every "
+    "action; ask_user below threshold or when visible accounts/choices conflict. Never claim an "
+    "action already succeeded or pass destructive close without confirmation. Mark done ONLY "
+    "after inspecting the updated screenshot confirms the requested result."
+)
+
 _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
     "name": "plan_action",
     "description": (
@@ -42,6 +64,8 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
                     "go_back",
                     "go_forward",
                     "open_app",
+                    "window_control",
+                    "inspect",
                     "ask_user",
                     "done",
                 ],
@@ -49,9 +73,8 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
             "target_label": {
                 "type": "STRING",
                 "description": (
-                    "Exact short visible label of the target control or input box being clicked "
-                    "or typed into (e.g. 'Chat', 'File', 'Compose', 'Subject', 'To', 'Close'), or "
-                    "empty string when not targeting a labeled control."
+                    "Exact short visible label of the target control, input box, swatch, or "
+                    "inspect query (e.g. 'Chat', 'File', 'Fill', 'Red', 'Dog nose')."
                 ),
             },
             "intent": {"type": "STRING"},
@@ -76,15 +99,48 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
             "y": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
             "end_x": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
             "end_y": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
+            "path": {
+                "type": "STRING",
+                "description": (
+                    "Optional batched drag strokes (up to 36) like '300,300->400,400; ...' "
+                    "in [0..1000] coordinates."
+                ),
+            },
+            "clicks": {
+                "type": "INTEGER",
+                "description": "1 for single click, 2 for double click.",
+            },
+            "coordinate_only": {
+                "type": "BOOLEAN",
+                "description": (
+                    "Set true when clicking raw canvas/pixel positions (e.g. Paint Fill) "
+                    "without UIA button grounding."
+                ),
+            },
             "text": {"type": "STRING"},
             "press_enter": {"type": "BOOLEAN"},
+            "clear_first": {
+                "type": "BOOLEAN",
+                "description": "Select-all and clear the field before typing.",
+            },
             "keys": {"type": "STRING"},
             "direction": {
                 "type": "STRING",
                 "enum": ["up", "down", "left", "right"],
             },
             "url": {"type": "STRING"},
-            "app_name": {"type": "STRING"},
+            "app_name": {
+                "type": "STRING",
+                "description": (
+                    "App/window name (e.g. 'paint', 'notepad', 'chrome') for open_app/"
+                    "window_control or to lock foreground before clicking/dragging/typing."
+                ),
+            },
+            "window_action": {
+                "type": "STRING",
+                "enum": ["open", "switch", "maximize", "minimize", "restore", "close", "list_open"],
+                "description": "Action to perform when action='window_control'.",
+            },
             "question": {"type": "STRING"},
             "options": {"type": "ARRAY", "items": {"type": "STRING"}},
         },
@@ -140,6 +196,8 @@ ComputerUseAction = Literal[
     "key_press",
     "drag",
     "wait",
+    "inspect",
+    "window_control",
     "navigate",
     "ask_user",
 ]
@@ -172,6 +230,11 @@ class ComputerUseResult:
     understood_intent: str = ""
     clarification_question: str = ""
     target_label: str = ""
+    path: str = ""
+    coordinate_only: bool = False
+    app_name: str = ""
+    window_action: str = ""
+    clear_first: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,43 +397,7 @@ class GeminiComputerUseProvider:
                 "model": f"models/{self._model}",
                 "generationConfig": {"responseModalities": ["AUDIO"]},
                 "systemInstruction": {
-                    "parts": [
-                        {
-                            "text": (
-                                "You are Fifi's desktop task planner. Inspect the "
-                                "user's task and the latest screenshot, then call "
-                                "plan_action exactly once with one next action. "
-                                "When clicking or typing into a labeled control or "
-                                "field, set target_label to its exact short "
-                                "visible text (not a full sentence). "
-                                "Every call must include intent_confidence "
-                                "(0-100) for how clearly you understood the "
-                                "user's requested outcome, understood_intent as a "
-                                "short restatement, and clarification_question "
-                                "when intent is uncertain. Confidence in "
-                                "coordinates is not intent confidence. When "
-                                "intent_confidence is below the configured "
-                                "threshold, ask for clarification instead of "
-                                "acting. "
-                                "Never claim an action has already been executed. "
-                                "Coordinates must be normalized from 0 to 1000. "
-                                "Treat ordinary navigation and window/tab "
-                                "switching that are necessary for the user's "
-                                "explicit task as authorized; do not ask for "
-                                "permission again to open a named destination. "
-                                "Use ask_user when the screenshot or observed "
-                                "controls show multiple accounts, profiles, "
-                                "identities, or another choice that requires the "
-                                "user's preference or authorization. Describe the "
-                                "visible choices and do not select one for "
-                                "the user. "
-                                "If screenshot and browser context conflict, trust "
-                                "the current screenshot. "
-                                "Use done only when the screenshot proves the task "
-                                "is already complete."
-                            )
-                        }
-                    ]
+                    "parts": [{"text": PLANNER_HARNESS_INSTRUCTIONS}]
                 },
                 "tools": [
                     {
@@ -490,13 +517,20 @@ class GeminiComputerUseProvider:
                             action_name, args, intent
                         )
                         raw_confidence = args.get("intent_confidence")
-                        confidence = (
-                            raw_confidence
-                            if isinstance(raw_confidence, int)
-                            and not isinstance(raw_confidence, bool)
-                            and 0 <= raw_confidence <= 100
-                            else None
-                        )
+                        confidence: int | None = None
+                        if isinstance(raw_confidence, int) and not isinstance(
+                            raw_confidence, bool
+                        ):
+                            if 0 <= raw_confidence <= 100:
+                                confidence = raw_confidence
+                        elif isinstance(raw_confidence, float):
+                            scaled = (
+                                round(raw_confidence * 100)
+                                if 0.0 < raw_confidence <= 1.0
+                                else round(raw_confidence)
+                            )
+                            if 0 <= scaled <= 100:
+                                confidence = scaled
                         result = replace(
                             result,
                             intent_confidence=confidence,
@@ -509,6 +543,11 @@ class GeminiComputerUseProvider:
                             target_label=str(
                                 args.get("target_label") or ""
                             ).strip(),
+                            path=str(args.get("path") or "").strip(),
+                            coordinate_only=bool(args.get("coordinate_only", False)),
+                            app_name=str(args.get("app_name") or "").strip(),
+                            window_action=str(args.get("window_action") or "").strip(),
+                            clear_first=bool(args.get("clear_first", False)),
                         )
                         if action_name == "done":
                             result = replace(
@@ -616,9 +655,18 @@ class GeminiComputerUseProvider:
 
         x = norm(args.get("x"))
         y = norm(args.get("y"))
+        raw_clicks = args.get("clicks", 1)
+        try:
+            clicks = max(1, min(3, int(raw_clicks)))
+        except (TypeError, ValueError):
+            clicks = 1
         if name == "click_at":
             return ComputerUseResult(
-                action="mouse_click", intent=intent or "Click", x_norm=x, y_norm=y
+                action="mouse_click",
+                intent=intent or "Click",
+                x_norm=x,
+                y_norm=y,
+                clicks=clicks,
             )
         if name == "hover_at":
             return ComputerUseResult(
@@ -650,6 +698,8 @@ class GeminiComputerUseProvider:
             return ComputerUseResult(
                 action="scroll",
                 intent=intent or f"Scroll {direction}",
+                x_norm=x,
+                y_norm=y,
                 scroll_direction=direction,  # type: ignore[arg-type]
                 scroll_amount=500,
             )
@@ -661,6 +711,13 @@ class GeminiComputerUseProvider:
                 y_norm=y,
                 end_x_norm=norm(args.get("end_x")),
                 end_y_norm=norm(args.get("end_y")),
+            )
+        if name == "inspect":
+            return ComputerUseResult(action="inspect", intent=intent or "Inspect screen")
+        if name == "window_control":
+            return ComputerUseResult(
+                action="window_control",
+                intent=intent or "Control window",
             )
         if name == "navigate":
             return ComputerUseResult(
@@ -890,6 +947,18 @@ def execute_computer_use_action(
             return {"success": True, "error": None}
 
         elif result.action == "drag":
+            from fifi.tools.fifi_harness import _parse_drag_path, _perform_win32_mouse_drag
+
+            segments = _parse_drag_path(result.path) if result.path else []
+            if segments:
+                for (raw_sx, raw_sy), (raw_ex, raw_ey) in segments[:36]:
+                    sx = round(max(0.0, min(1000.0, raw_sx)) / 1000.0 * viewport_width)
+                    sy = round(max(0.0, min(1000.0, raw_sy)) / 1000.0 * viewport_height)
+                    ex = round(max(0.0, min(1000.0, raw_ex)) / 1000.0 * viewport_width)
+                    ey = round(max(0.0, min(1000.0, raw_ey)) / 1000.0 * viewport_height)
+                    if not _perform_win32_mouse_drag(sx, sy, ex, ey):
+                        return {"success": False, "error": "Drag failed"}
+                return {"success": True, "error": None}
             if px is None or py is None:
                 return {"success": False, "error": "No start coordinates"}
             if result.end_x_norm is None or result.end_y_norm is None:
@@ -897,8 +966,6 @@ def execute_computer_use_action(
 
             ex = round(result.end_x_norm * viewport_width)
             ey = round(result.end_y_norm * viewport_height)
-
-            from fifi.tools.fifi_harness import _perform_win32_mouse_drag
 
             success = _perform_win32_mouse_drag(px, py, ex, ey)
             return {"success": success, "error": None if success else "Drag failed"}

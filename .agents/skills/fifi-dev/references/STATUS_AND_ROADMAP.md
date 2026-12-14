@@ -299,3 +299,11 @@ Inbox-to-Chat click after the target-selection fix.
   resolution (`WorldStateTracker.resolve_element`), `app_name` focus locking on input tools,
   `coordinate_only` canvas clicks with regional pixel diff, distance-scaled `drag_screen` (`36`
   stroke batching), and `@norm(x, y)` `QUERY MATCHES` in `inspect_screen`.
+
+### Unified planner capabilities & `.env` model selection (2026-12-14)
+- Added `VOICE_MODEL` / `PLANNER_PROVIDER` / `PLANNER_MODEL` / `PLANNER_BASE_URL` / `PLANNER_API_KEY`
+  `.env` overrides with strict key isolation, dynamic `app.py` task-manager wiring (supporting
+  `gemini`, `gemini-chat`, `opencode`, `ollama`, `openai`, `nvidia`, `openrouter`, and `custom`),
+  shared `_VisualPlannerBase` / `PLANNER_HARNESS_INSTRUCTIONS`, and full `path` / `coordinate_only` /
+  `app_name` / `inspect` / `window_control` support across both `GeminiComputerUseProvider` and
+  `ChatCompletionsPlanner` (`tests/test_unified_planner.py`).

@@ -460,3 +460,19 @@ history.
 - **Validation:** Covered by `tests/test_harness_fixes.py` (5 new tests drafted via
   `opencode-delegate`), live MS Paint dog sketching via `fifi-harness`, and `verify.py`.
 
+## 30. Unify Voice/Planner `.env` model selection and planner-harness parity
+- **Decision (2026-12-14):** Add simple `.env` overrides in `FifiConfig.load()` (`VOICE_MODEL`,
+  `VOICE_VISION_MODEL`, `VOICE_NAME`, `PLANNER_PROVIDER`, `PLANNER_MODEL`, `PLANNER_BASE_URL`,
+  `PLANNER_API_KEY`, reusing `_parse_dotenv()` / `_read_env_setting()` with provider prefix
+  auto-inference for `opencode/` and `ollama/` and strict non-Gemini key isolation so `GEMINI_API_KEY`
+  is never sent to non-Gemini endpoints), fix `_init_computer_use()` + `_build_task_manager()` in
+  `app.py` to honor configured `model`, `base_url`, and keyless local/OpenCode endpoints, and bring
+  full `FifiHarness` parity (`path`, `coordinate_only`, `app_name` focus-lock, `inspect`,
+  `window_control`, shared `PLANNER_HARNESS_INSTRUCTIONS`, and `_VisualPlannerBase` Gmail/completion
+  guards) to BOTH `GeminiComputerUseProvider`/`ComputerUsePlanner` and `ChatCompletionsPlanner`.
+- **Why:** Earlier, only direct `GeminiLiveAgent` / `fifi mcp` callers could pass `drag_screen(path)`,
+  `coordinate_only`, `app_name`, `inspect_screen(query)`, or `window_control`, while `_build_task_manager`
+  hardcoded preset models, dropped `base_url`/`opencode`/`ollama` setups when `api_key` was empty,
+  and skipped `ComputerUsePlanner` policy guards in `ChatCompletionsPlanner`.
+- **Validation:** Covered by `tests/test_unified_planner.py` and `verify.py`.
+

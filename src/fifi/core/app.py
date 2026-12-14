@@ -155,6 +155,7 @@ def _build_task_manager(
         CaptureLike,
         ChatCompletionsPlanner,
         ComputerUsePlanner,
+        PlannerProvider,
         build_complete_fn,
     )
     from fifi.core.task_loop import Planner
@@ -176,8 +177,14 @@ def _build_task_manager(
         )
 
     provider_name = config.computer_use.provider.strip().lower()
+    if not config.computer_use.enabled:
+        return None
     planner_factory: Callable[[], Planner] | None = None
-    if provider_name == "gemini" and computer_use is not None:
+    if (
+        provider_name in {"gemini", "gemini-live", "gemini_live"}
+        and not config.computer_use.base_url.strip()
+        and computer_use is not None
+    ):
         planner_provider = computer_use
 
         def _make_gemini_planner() -> Planner:
@@ -195,25 +202,46 @@ def _build_task_manager(
             )
 
         planner_factory = _make_gemini_planner
-    elif provider_name in PLANNER_PROVIDERS and config.computer_use.api_key:
-        provider_spec = PLANNER_PROVIDERS[provider_name]
-        complete_fn = build_complete_fn(
-            provider_spec,
-            config.computer_use.api_key,
-            timeout=config.computer_use.timeout_seconds,
+    else:
+        preset = PLANNER_PROVIDERS.get(provider_name)
+        resolved_url = config.computer_use.base_url.strip() or (
+            preset.base_url if preset is not None else ""
         )
-
-        def _make_chat_planner() -> Planner:
-            return ChatCompletionsPlanner(
-                complete_fn,
-                _capture_for_planner,
-                context_fn=_planner_context,
-                intent_confidence_threshold=config.computer_use.intent_confidence_threshold,
-                model_name=provider_spec.model,
-                provider_name=provider_spec.name,
+        resolved_model = config.computer_use.model.strip() or (
+            preset.model if preset is not None else ""
+        )
+        requires_key = preset.requires_api_key if preset is not None else False
+        default_key = preset.default_api_key if preset is not None else ""
+        api_key = config.computer_use.api_key.strip()
+        if resolved_url and resolved_model and (not requires_key or api_key):
+            effective_spec = PlannerProvider(
+                name=provider_name or "custom",
+                base_url=resolved_url,
+                model=resolved_model,
+                requires_api_key=requires_key,
+                default_api_key=default_key,
+            )
+            complete_fn = build_complete_fn(
+                effective_spec,
+                api_key,
+                timeout=config.computer_use.timeout_seconds,
             )
 
-        planner_factory = _make_chat_planner
+            def _make_chat_planner() -> Planner:
+                return ChatCompletionsPlanner(
+                    complete_fn,
+                    _capture_for_planner,
+                    context_fn=_planner_context,
+                    foreground_fn=harness.foreground_process_name,
+                    foreground_title_fn=harness.foreground_window_title,
+                    gmail_chat_active_fn=harness.gmail_chat_active_state,
+                    target_browser=config.mcp.playwright_browser,
+                    intent_confidence_threshold=config.computer_use.intent_confidence_threshold,
+                    model_name=resolved_model,
+                    provider_name=effective_spec.name,
+                )
+
+            planner_factory = _make_chat_planner
 
     if planner_factory is None:
         return None
@@ -224,7 +252,9 @@ def _build_task_manager(
         log=log.log,
     )
     harness.attach_task_manager(manager)
-    log.log(f"[FIFI TASK] Planner ready ({config.computer_use.model}).")
+    log.log(
+        f"[FIFI TASK] Planner ready ({config.computer_use.provider}: {config.computer_use.model})."
+    )
     return manager
 
 
@@ -240,7 +270,8 @@ def _wire_planner_debug_window(
     def _on_prompt(text: str) -> None:
         if task_manager is None:
             window.append_system_note(
-                "No planner is configured. Set VOICE_API_KEY or COMPUTER_USE_API_KEY in .env."
+                "No planner is configured. Set PLANNER_PROVIDER / PLANNER_MODEL / "
+                "VOICE_API_KEY / COMPUTER_USE_API_KEY in .env."
             )
             return
         msg = task_manager.submit_input(text)
@@ -264,7 +295,12 @@ def _wire_planner_debug_window(
 def _init_computer_use(
     config: FifiConfig, log: SessionLogger
 ) -> GeminiComputerUseProvider | None:
-    if not config.computer_use.enabled:
+    provider = config.computer_use.provider.strip().lower()
+    if (
+        not config.computer_use.enabled
+        or provider not in {"gemini", "gemini-live", "gemini_live"}
+        or bool(config.computer_use.base_url.strip())
+    ):
         return None
     cu_key = config.computer_use.api_key or config.live.api_key
     if not cu_key:

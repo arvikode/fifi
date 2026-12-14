@@ -130,15 +130,80 @@ class MCPConfig(BaseModel):
     call_timeout_seconds: float = Field(default=30.0, gt=1.0)
 
 
+_GEMINI_PLANNER_PROVIDERS = frozenset(
+    {"gemini", "gemini-live", "gemini_live", "gemini-chat", "gemini_chat"}
+)
+
+_PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "claude": ("ANTHROPIC_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "opencode": ("OPENCODE_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "nvidia": ("NVIDIA_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+}
+
+
+def _strip_dotenv_value(raw: str) -> str:
+    """Unquote a `.env` value while discarding unquoted whitespace-preceded `# comments`."""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in {'"', "'"} and len(val) >= 2:
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            return val[1:end].strip()
+    for idx, ch in enumerate(val):
+        if ch == "#" and idx > 0 and val[idx - 1].isspace():
+            val = val[:idx].strip()
+            break
+    return val.strip("\"'").strip()
+
+
+def _parse_dotenv(env_file: Path) -> dict[str, str]:
+    """Read key=value entries from a `.env` file cleanly."""
+    if not env_file.is_file():
+        return {}
+    entries: dict[str, str] = {}
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[len("export ") :].strip()
+        if "=" not in stripped:
+            continue
+        key, raw_val = stripped.split("=", 1)
+        clean_key = key.strip()
+        clean_val = _strip_dotenv_value(raw_val)
+        if clean_key and clean_val:
+            entries[clean_key] = clean_val
+    return entries
+
+
+def _read_env_setting(*names: str, dotenv: dict[str, str] | None = None) -> str:
+    """Return the first non-empty setting from process env or `.env`."""
+    for name in names:
+        env_val = os.environ.get(name, "").strip()
+        if env_val:
+            return env_val
+    file_vals = dotenv if dotenv is not None else _parse_dotenv(Path(".env"))
+    for name in names:
+        file_val = file_vals.get(name, "").strip()
+        if file_val:
+            return file_val
+    return ""
+
+
 class ComputerUseConfig(BaseModel):
-    """Gemini Computer Use settings for spatial/unlabeled UI tasks."""
+    """Model-agnostic desktop task planner settings."""
 
     enabled: bool = True
     provider: str = "gemini"
-    # The planner currently shares the Live model.  A dedicated Computer Use
-    # model can be swapped in here later without touching the architecture.
     model: str = "gemini-4-live"
-    api_key: str = ""  # Optional separate key; falls back to GEMINI_API_KEY
+    base_url: str = ""
+    api_key: str = ""  # Optional dedicated key; Gemini falls back to GEMINI_API_KEY
     environment: Literal["browser", "desktop", "mobile"] = "desktop"
     safety_policy: str = "default"
     fallback_enabled: bool = True
@@ -179,89 +244,64 @@ class FifiConfig(BaseSettings):
             if isinstance(raw, dict):
                 yaml_data = raw
         cfg = cls(**yaml_data)
-        
-        # Load API key for voice provider
+        dotenv = _parse_dotenv(Path(".env"))
+
+        # Simple `.env` / environment overrides for voice (STT/TTS) and planner models.
+        voice_model = _read_env_setting("VOICE_MODEL", dotenv=dotenv)
+        if voice_model:
+            cfg.live.model = voice_model
+        voice_vision = _read_env_setting("VOICE_VISION_MODEL", dotenv=dotenv)
+        if voice_vision:
+            cfg.live.vision_model = voice_vision
+        voice_name = _read_env_setting("VOICE_NAME", dotenv=dotenv)
+        if voice_name:
+            cfg.live.voice_name = voice_name
+
+        planner_provider_env = _read_env_setting(
+            "PLANNER_PROVIDER", "COMPUTER_USE_PROVIDER", dotenv=dotenv
+        )
+        if planner_provider_env:
+            cfg.computer_use.provider = planner_provider_env
+
+        planner_model = _read_env_setting(
+            "PLANNER_MODEL", "COMPUTER_USE_MODEL", dotenv=dotenv
+        )
+        if planner_model:
+            cfg.computer_use.model = planner_model
+            if not planner_provider_env:
+                low_model = planner_model.strip().lower()
+                if low_model.startswith("opencode/"):
+                    cfg.computer_use.provider = "opencode"
+                elif low_model.startswith("ollama/"):
+                    cfg.computer_use.provider = "ollama"
+
+        planner_base_url = _read_env_setting(
+            "PLANNER_BASE_URL", "COMPUTER_USE_BASE_URL", dotenv=dotenv
+        )
+        if planner_base_url:
+            cfg.computer_use.base_url = planner_base_url
+
         if not cfg.live.api_key:
-            # Try generic VOICE_API_KEY first
-            env_key = os.environ.get("VOICE_API_KEY", "").strip()
-            if not env_key:
-                env_file = Path(".env")
-                if env_file.is_file():
-                    for ln in env_file.read_text(encoding="utf-8").splitlines():
-                        s = ln.strip()
-                        if s.startswith("VOICE_API_KEY="):
-                            env_key = s.split("=", 1)[1].strip().strip("\"'")
-                            break
-            
-            # Fall back to GEMINI_API_KEY (backward compatibility + provider-specific)
-            if not env_key:
-                env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-                if not env_key:
-                    env_file = Path(".env")
-                    if env_file.is_file():
-                        for ln in env_file.read_text(encoding="utf-8").splitlines():
-                            s = ln.strip()
-                            if s.startswith("GEMINI_API_KEY="):
-                                env_key = s.split("=", 1)[1].strip().strip("\"'")
-                                break
-            
-            if env_key:
-                cfg.live.api_key = env_key
-        
-        # Load COMPUTER_USE_API_KEY (or provider-specific key, or fall back to GEMINI_API_KEY)
+            voice_key = _read_env_setting("VOICE_API_KEY", "GEMINI_API_KEY", dotenv=dotenv)
+            if voice_key:
+                cfg.live.api_key = voice_key
+
         if not cfg.computer_use.api_key:
-            cu_key = ""
-            
-            # Check provider-specific key first (for backward compatibility and explicit usage)
-            if cfg.computer_use.provider == "claude":
-                # Try ANTHROPIC_API_KEY for Claude
-                cu_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-                if not cu_key:
-                    env_file = Path(".env")
-                    if env_file.is_file():
-                        for ln in env_file.read_text(encoding="utf-8").splitlines():
-                            s = ln.strip()
-                            if s.startswith("ANTHROPIC_API_KEY="):
-                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
-                                break
-            
-            # Try generic COMPUTER_USE_API_KEY
-            if not cu_key:
-                cu_key = os.environ.get("COMPUTER_USE_API_KEY", "").strip()
-                if not cu_key:
-                    env_file = Path(".env")
-                    if env_file.is_file():
-                        for ln in env_file.read_text(encoding="utf-8").splitlines():
-                            s = ln.strip()
-                            if s.startswith("COMPUTER_USE_API_KEY="):
-                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
-                                break
-            
-            # Try legacy GEMINI_COMPUTER_USE_API_KEY (backward compatibility)
-            if not cu_key:
-                cu_key = os.environ.get("GEMINI_COMPUTER_USE_API_KEY", "").strip()
-                if not cu_key:
-                    env_file = Path(".env")
-                    if env_file.is_file():
-                        for ln in env_file.read_text(encoding="utf-8").splitlines():
-                            s = ln.strip()
-                            if s.startswith("GEMINI_COMPUTER_USE_API_KEY="):
-                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
-                                break
-            
-            # Fall back to shared GEMINI_API_KEY if no dedicated key
-            if not cu_key:
-                cu_key = cfg.live.api_key or os.environ.get("GEMINI_API_KEY", "").strip()
-                if not cu_key:
-                    env_file = Path(".env")
-                    if env_file.is_file():
-                        for ln in env_file.read_text(encoding="utf-8").splitlines():
-                            s = ln.strip()
-                            if s.startswith("GEMINI_API_KEY="):
-                                cu_key = s.split("=", 1)[1].strip().strip("\"'")
-                                break
-            
+            provider_key_names = _PROVIDER_KEY_ENV.get(
+                cfg.computer_use.provider.strip().lower(), ()
+            )
+            planner_keys: list[str] = [
+                *provider_key_names,
+                "PLANNER_API_KEY",
+                "COMPUTER_USE_API_KEY",
+            ]
+            cu_prov = cfg.computer_use.provider.strip().lower()
+            if cu_prov in _GEMINI_PLANNER_PROVIDERS:
+                planner_keys.extend(["GEMINI_COMPUTER_USE_API_KEY", "GEMINI_API_KEY"])
+            cu_key = _read_env_setting(*planner_keys, dotenv=dotenv)
+            if not cu_key and cu_prov in _GEMINI_PLANNER_PROVIDERS:
+                cu_key = cfg.live.api_key
             if cu_key:
                 cfg.computer_use.api_key = cu_key
-        
+
         return cfg

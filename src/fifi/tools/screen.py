@@ -294,7 +294,12 @@ def list_visible_windows(exclude_hwnds: set[int] | None = None, limit: int = 10)
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             text = buf.value.strip()
-            if text and text not in {"Program Manager", "Settings"} and text not in titles:
+            if (
+                text
+                and text not in {"Program Manager", "Settings"}
+                and not text.startswith("Cua.AgentCursorOverlay")
+                and text not in titles
+            ):
                 titles.append(text)
             return True
 
@@ -506,11 +511,10 @@ def send_unicode_text(text: str, *, press_enter: bool = False) -> bool:
             down = _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(0, code, 0x0004, 0, 0)))
             up = _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(0, code, 0x0006, 0, 0)))
             pair = (_INPUT * 2)(down, up)
-            user32.SendInput(2, pair, ctypes.sizeof(_INPUT))
+            if int(user32.SendInput(2, pair, ctypes.sizeof(_INPUT))) != 2:
+                return False
             time.sleep(0.015)
-        if press_enter:
-            send_hotkey(0x0D)
-        return True
+        return not (press_enter and not send_hotkey(0x0D))
     except Exception:
         return False
 

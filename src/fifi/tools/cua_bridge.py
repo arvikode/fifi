@@ -26,7 +26,9 @@ _CHROME_BAR_TERMS: tuple[str, ...] = (
     "extension",
     "close",
     "minimize",
+    "minimise",
     "maximize",
+    "maximise",
 )
 _EDITABLE_ROLES: frozenset[str] = frozenset(
     {
@@ -89,6 +91,56 @@ def _normalize_label(label: str) -> str:
     for suffix in (" input field", " input box", " field", " line", " box", " button"):
         clean = clean.removesuffix(suffix).strip()
     return clean
+
+
+_ACTION_LEAD_RE = re.compile(
+    r"^(?:click(?:ing)?|tap(?:ping)?|press(?:ing)?|select(?:ing)?|"
+    r"open(?:ing)?|hover(?:ing)?)\s+(?:the\s+|on\s+|on the\s+)?",
+    re.IGNORECASE,
+)
+_LABEL_NOISE_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "at",
+        "to",
+        "from",
+        "of",
+        "icon",
+        "button",
+        "menu",
+        "menuitem",
+        "tab",
+        "link",
+        "field",
+        "box",
+        "option",
+        "tile",
+    }
+)
+
+
+def _expand_search_needles(clean_lbl: str) -> tuple[str, ...]:
+    """Expand alias variants plus short noun extracts from verbose action phrases."""
+    out: list[str] = list(_FIELD_ALIASES.get(clean_lbl, (clean_lbl,)))
+    for quoted in re.findall(r"""['"]([^'"]+)['"]""", clean_lbl):
+        q_clean = _normalize_label(quoted)
+        if q_clean and q_clean not in out:
+            out.append(q_clean)
+    if _ACTION_LEAD_RE.match(clean_lbl):
+        stripped = _ACTION_LEAD_RE.sub("", clean_lbl).strip()
+        words = [w for w in re.findall(r"[a-z0-9.+/-]+", stripped) if w not in _LABEL_NOISE_WORDS]
+        if 1 <= len(words) <= 3:
+            phrase = " ".join(words)
+            if phrase not in out:
+                out.append(phrase)
+            for alias in _FIELD_ALIASES.get(phrase, ()):
+                if alias not in out:
+                    out.append(alias)
+    return tuple(out)
 
 
 def _parse_frame_xy(
@@ -303,13 +355,14 @@ class CuaDriverBridge:
         editable_only: bool = False,
         actionable_only: bool = False,
         hint_xy: tuple[int, int] | None = None,
+        is_browser: bool | None = None,
     ) -> tuple[str, tuple[int, int]] | None:
         """Find `(element_token, (nx, ny))` in `hwnd` via Rust single-COM UIA batch walk."""
         pid = _pid_from_hwnd(hwnd)
         clean_lbl = _normalize_label(label)
         if pid is None or not clean_lbl:
             return None
-        needles = _FIELD_ALIASES.get(clean_lbl, (clean_lbl,))
+        needles = _expand_search_needles(clean_lbl)
         query_expr = "|".join(dict.fromkeys(needles))
         data = self.call_tool(
             "get_window_state",
@@ -330,8 +383,15 @@ class CuaDriverBridge:
         if not isinstance(elements, list):
             return None
 
-        short_exact = len(clean_lbl) <= 3
-        allow_top_bar = any(tok in clean_lbl for tok in _CHROME_BAR_TERMS)
+        short_exact = all(len(n) <= 3 for n in needles)
+        allow_top_bar = any(
+            any(tok in n for tok in _CHROME_BAR_TERMS) for n in needles
+        )
+        browser_mode = (
+            is_browser
+            if is_browser is not None
+            else any(isinstance(el, dict) and el.get("in_web_content") is True for el in elements)
+        )
         best: tuple[tuple[int, int, int], str, tuple[int, int]] | None = None
 
         for item in elements:
@@ -405,7 +465,7 @@ class CuaDriverBridge:
                 continue
             _nx, ny = xy
             in_web = item.get("in_web_content") is True
-            if ny < 105 and not allow_top_bar:
+            if browser_mode and not in_web and ny < 105 and not allow_top_bar:
                 continue
             if hint_xy is not None and hint_xy[1] >= 120 and abs(ny - hint_xy[1]) > 340:
                 continue
@@ -502,9 +562,15 @@ class CuaDriverBridge:
         if query.strip():
             args["query"] = query.strip()
         data = self.call_tool("get_window_state", args, timeout=2.5)
-        if not isinstance(data, dict):
-            return ""
-        md = str(data.get("tree_markdown") or data.get("text") or "").strip()
+        md = ""
+        if isinstance(data, dict):
+            md = str(data.get("tree_markdown") or data.get("text") or "").strip()
+        if not md and query.strip():
+            fallback_args = dict(args)
+            fallback_args.pop("query", None)
+            data = self.call_tool("get_window_state", fallback_args, timeout=2.5)
+            if isinstance(data, dict):
+                md = str(data.get("tree_markdown") or data.get("text") or "").strip()
         if not md:
             return ""
         lines: Sequence[str] = [ln.rstrip() for ln in md.splitlines() if ln.strip()]

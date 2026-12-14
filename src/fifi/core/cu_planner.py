@@ -727,7 +727,8 @@ class ComputerUsePlanner:
     def _to_step(self, result: ComputerUseResult) -> ActionStep | None:
         x = round((result.x_norm or 0.0) * 1000)
         y = round((result.y_norm or 0.0) * 1000)
-        label = (result.intent or "")[:60]
+        explicit_label = str(getattr(result, "target_label", "") or "").strip()
+        label = (explicit_label or result.intent or "").strip()[:60]
         if result.action == "mouse_click":
             return ActionStep(
                 "click_screen",
@@ -753,6 +754,8 @@ class ComputerUsePlanner:
             )
         if result.action == "type_text" and result.text:
             args: dict[str, object] = {"text": result.text, "press_enter": False}
+            if explicit_label:
+                args["label"] = explicit_label[:60]
             if result.x_norm is not None and result.y_norm is not None:
                 args["x"] = round(result.x_norm * 1000)
                 args["y"] = round(result.y_norm * 1000)
@@ -849,7 +852,7 @@ _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _ACTION_PROMPT = (
     "Return exactly ONE JSON action and nothing else: "
     '{"action":"click|type|hotkey|scroll|drag|ask_user|done",'
-    '"x":0-1000,"y":0-1000,"text":"","keys":"","direction":"up|down|left|right",'
+    '"x":0-1000,"y":0-1000,"label":"","text":"","keys":"","direction":"up|down|left|right",'
     '"end_x":0-1000,"end_y":0-1000,"reason":"","question":"","options":[],'
     '"intent_confidence":0-100,"understood_intent":"","clarification_question":""}'
 )
@@ -958,8 +961,9 @@ def parse_planner_reply(
             question=question,
             options=options,
         )
+    target_label = str(data.get("label") or "").strip()[:60]
     if action in {"click", "left_click", "right_click"}:
-        args: dict[str, object] = {"x": x, "y": y, "label": reason}
+        args: dict[str, object] = {"x": x, "y": y, "label": target_label or reason}
         if action == "right_click":
             args["button"] = "right"
         return PlannerDecision(
@@ -968,12 +972,21 @@ def parse_planner_reply(
             summary=reason,
         )
     if action == "type":
+        type_args: dict[str, object] = {
+            "text": str(data.get("text") or ""),
+            "press_enter": bool(data.get("press_enter", False)),
+        }
+        if target_label:
+            type_args["label"] = target_label
+        if data.get("x") is not None and data.get("y") is not None:
+            type_args["x"] = x
+            type_args["y"] = y
         return PlannerDecision(
             "steps",
             steps=(
                 ActionStep(
                     "type_text",
-                    {"text": str(data.get("text") or ""), "press_enter": False},
+                    type_args,
                     expect="text entered",
                 ),
             ),

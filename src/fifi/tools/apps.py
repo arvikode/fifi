@@ -209,13 +209,23 @@ def open_desktop_app(app_name: str, *, reuse_existing: bool = True) -> str:
         else:
             detached = getattr(subprocess, "DETACHED_PROCESS", 0)
             new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            proc = subprocess.Popen(
-                [target],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                creationflags=detached | new_group,
-            )
+            try:
+                proc = subprocess.Popen(
+                    [target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=detached | new_group,
+                )
+            except OSError:
+                try:
+                    os.startfile(target)
+                except OSError:
+                    store = _lookup_start_apps(cleaned)
+                    if store is None:
+                        raise
+                    display_name, store_target = store
+                    os.startfile(store_target)
 
         # Verify the launched app creates/focuses a visible window instead of claiming blindly.
         hint = "calculator" if "calc" in display_name.lower() else display_name.lower()
@@ -239,14 +249,17 @@ def open_desktop_app(app_name: str, *, reuse_existing: bool = True) -> str:
 
 def _is_exe_running(exe: str, creationflags: int) -> bool:
     """Return True if at least one process matching `exe` is currently running."""
-    chk = subprocess.run(
-        ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"],
-        capture_output=True,
-        text=True,
-        timeout=2.5,
-        creationflags=creationflags,
-        check=False,
-    )
+    try:
+        chk = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            creationflags=creationflags,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return exe.lower() in (chk.stdout or "").lower()
 
 
@@ -304,6 +317,48 @@ def close_desktop_app(app_name: str, *, force: bool = False) -> str:
                 "or confirm closing. Ask the user whether to save, discard, or cancel before "
                 "forcing close."
             )
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
             continue
+    with contextlib.suppress(Exception):
+        from fifi.tools.desktop_harness import (
+            close_window_by_hwnd,
+            focus_window_reliable,
+            list_matching_windows,
+        )
+
+        hint = "calculator" if cleaned in {"calculator", "calc"} else app_name
+        matches = list_matching_windows(hint) or (
+            list_matching_windows(cleaned) if cleaned and cleaned != hint else []
+        )
+        if matches:
+            for hwnd, _title, _proc in matches:
+                close_window_by_hwnd(hwnd)
+            time.sleep(0.25)
+            remaining = list_matching_windows(hint)
+            if not remaining:
+                return f"Closed {app_name}."
+            if force and cleaned not in force_safe_deny:
+                killed_any = False
+                for _hwnd, _t, proc_name in remaining:
+                    if proc_name.lower().endswith(".exe"):
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            subprocess.run(
+                                ["taskkill", "/IM", proc_name, "/F"],
+                                capture_output=True,
+                                text=True,
+                                timeout=2.5,
+                                creationflags=creationflags,
+                                check=False,
+                            )
+                            killed_any = True
+                if killed_any:
+                    time.sleep(0.2)
+                    if not list_matching_windows(hint):
+                        return f"Closed {app_name}."
+            focus_window_reliable(hint)
+            return (
+                f"{app_name} is still open — it may be prompting to save unsaved changes "
+                "or confirm closing. Ask the user whether to save, discard, or cancel before "
+                "forcing close."
+            )
     return f"{app_name} doesn't appear to be open right now."

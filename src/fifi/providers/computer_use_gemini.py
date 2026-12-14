@@ -46,6 +46,14 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
                     "done",
                 ],
             },
+            "target_label": {
+                "type": "STRING",
+                "description": (
+                    "Exact short visible label of the target control or input box being clicked "
+                    "or typed into (e.g. 'Chat', 'File', 'Compose', 'Subject', 'To', 'Close'), or "
+                    "empty string when not targeting a labeled control."
+                ),
+            },
             "intent": {"type": "STRING"},
             "intent_confidence": {
                 "type": "INTEGER",
@@ -163,6 +171,7 @@ class ComputerUseResult:
     intent_confidence: int | None = None
     understood_intent: str = ""
     clarification_question: str = ""
+    target_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +340,9 @@ class GeminiComputerUseProvider:
                                 "You are Fifi's desktop task planner. Inspect the "
                                 "user's task and the latest screenshot, then call "
                                 "plan_action exactly once with one next action. "
+                                "When clicking or typing into a labeled control or "
+                                "field, set target_label to its exact short "
+                                "visible text (not a full sentence). "
                                 "Every call must include intent_confidence "
                                 "(0-100) for how clearly you understood the "
                                 "user's requested outcome, understood_intent as a "
@@ -493,6 +505,9 @@ class GeminiComputerUseProvider:
                             ).strip(),
                             clarification_question=str(
                                 args.get("clarification_question") or ""
+                            ).strip(),
+                            target_label=str(
+                                args.get("target_label") or ""
                             ).strip(),
                         )
                         if action_name == "done":

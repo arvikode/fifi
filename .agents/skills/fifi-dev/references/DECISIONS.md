@@ -372,3 +372,32 @@ history.
 - **Validation:** Covered by `tests/test_planner_debug.py` (`verify.py` offscreen pytest + `ruff` +
   `mypy --strict`).
 
+## 26. Harden planner-harness label contracts and Windows UIA/input verification
+- **Decision (2026-12-14):** Fix eight planner-harness reliability gaps surfaced during direct
+  Action Planner testing against `FifiHarness`:
+  1. Add `target_label` to the Live `plan_action` schema, `ComputerUseResult`, `ComputerUsePlanner._to_step`
+     (including `type_text`), and `ChatCompletionsPlanner` (`_ACTION_PROMPT` / `parse_planner_reply`)
+     instead of forwarding prose `intent` sentences or omitting typing field labels.
+  2. Check `SendInput` return counts in `send_unicode_text()` and `send_desktop_hotkey()`, add a UIA
+     `ValuePattern` fallback/read-back guard on focused desktop controls in `type_text`, and warn on
+     unverified no-coordinate empty-pixel typing.
+  3. Scope the `ny < 105` top-bar filter in `_find_uia_target_norm_xy` and `CuaDriverBridge.find_element`
+     to browser windows only, index `ToolBarControl` children in `_collect_uia_elements`, and allow
+     visual/CUA grounding fallback in non-browser apps that expose only frame buttons.
+  4. Retry `CuaDriverBridge.inspect_window_tree` unfiltered when a `query` returns empty markdown,
+     and exclude `Cua.AgentCursorOverlay*` helper windows from `list_visible_windows` /
+     `_default_list_windows`.
+  5. Prefer `ExpandCollapsePattern.Expand()` for `MenuItemControl` / `ComboBoxControl` in
+     `_activate_uia_control`, preserve apostrophes in `_control_name_variants`, pass foreground
+     `hwnd` to `click_desktop_control`, and use regional diffs (`jpegs_region_diff`) when checking
+     UIA-invoked clicks so unrelated background animation does not certify a missed click.
+  6. Add `list_matching_windows` + `close_window_by_hwnd` fallback in `close_desktop_app` when
+     `tasklist` misses/times out, add `os.startfile` / `shell:AppsFolder` fallback in
+     `open_desktop_app`, and fix `F1`-`F12` + chord syntax in `send_desktop_hotkey`.
+- **Why:** Direct step-by-step execution against Notepad and UIA/CUA paths showed `type_text`
+  claiming `[VERIFIED]` on an empty editor, `window_control(close)` missing visible windows,
+  `Don't Save` modal buttons failing apostrophe matching, `MenuItem` UIA invokes being
+  certified by background pixels, and desktop menus above `ny=105` being filtered out.
+- **Validation:** Covered by `tests/test_harness_fixes.py`, live Win32/UIA Notepad workflow,
+  `fifi eval` replay, and `verify.py`.
+

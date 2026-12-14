@@ -846,12 +846,33 @@ def _control_desktop_window_impl(target: str, action: str) -> str:
 
 
 def _activate_uia_control(ctrl: Any) -> bool:
-    """Activate a Windows UIA control via native InvokePattern -> LegacyDefault -> visual Click."""
+    """Activate a Windows UIA control cleanly (Expand for Menu/Combo, then Invoke/Click)."""
+    ct = getattr(ctrl, "ControlType", None)
+    prefer_expand = False
+    with contextlib.suppress(Exception):
+        import uiautomation as auto
+
+        prefer_expand = ct in {
+            auto.ControlType.MenuItemControl,
+            auto.ControlType.ComboBoxControl,
+        }
+    if prefer_expand:
+        with contextlib.suppress(Exception):
+            ec = ctrl.GetExpandCollapsePattern()
+            if ec is not None:
+                ec.Expand()
+                return True
     with contextlib.suppress(Exception):
         pat = ctrl.GetInvokePattern()
         if pat is not None:
             pat.Invoke()
             return True
+    if not prefer_expand:
+        with contextlib.suppress(Exception):
+            ec = ctrl.GetExpandCollapsePattern()
+            if ec is not None:
+                ec.Expand()
+                return True
     with contextlib.suppress(Exception):
         pat = ctrl.GetTogglePattern()
         if pat is not None:
@@ -863,17 +884,23 @@ def _activate_uia_control(ctrl: Any) -> bool:
             pat.Select()
             return True
     with contextlib.suppress(Exception):
+        lp = ctrl.GetLegacyIAccessiblePattern()
+        if lp is not None:
+            lp.DoDefaultAction()
+            return True
+    with contextlib.suppress(Exception):
         ctrl.Click(simulateMove=False)
         return True
     return False
 
 
 def _control_name_variants(query: str) -> tuple[str, ...]:
-    clean = " ".join(re.findall(r"[a-z0-9.+*/=-]+", query.lower())).strip()
+    clean = " ".join(re.findall(r"[a-z0-9'.+*/=-]+", query.lower())).strip()
+    plain = clean.replace("'", "")
     stripped = re.sub(r"\b(?:the|button|key|icon|tab|link|now)\b", " ", clean)
     stripped = " ".join(stripped.split()).strip()
     out: list[str] = []
-    for cand in (clean, stripped):
+    for cand in (clean, plain, stripped):
         if cand and cand not in out:
             out.append(cand)
         for alias in _BUTTON_ALIASES.get(cand, ()):
@@ -907,11 +934,11 @@ def _find_uia_control_by_name(root_ctrl: Any, target: str) -> Any | None:
         visited += 1
         if visited > 450:
             break
-        name = (ctrl.Name or "").strip()
+        name = (ctrl.Name or "").replace("&", "").strip()
         auto_id = (getattr(ctrl, "AutomationId", "") or "").strip().lower()
         if not name and not auto_id:
             continue
-        low = name.lower()
+        low = " ".join(name.lower().split())
         ct = ctrl.ControlType
         for v in variants:
             v_low = v.lower()
@@ -998,7 +1025,7 @@ def _uia_list_elements_for_hwnd(hwnd: int, max_items: int = 80) -> list[dict[str
         return []
 
 
-def click_desktop_control(target: str, app_hint: str = "") -> str:
+def click_desktop_control(target: str, app_hint: str = "", *, hwnd: int = 0) -> str:
     """Reliably click/invoke a named desktop UI control using UIA InvokePattern + Touchpoint."""
     if sys.platform != "win32":
         return "Desktop control interaction is supported on Windows only."
@@ -1022,8 +1049,16 @@ def click_desktop_control(target: str, app_hint: str = "") -> str:
         import uiautomation as auto
 
         with auto.UIAutomationInitializerInThread():
-            hwnd = focus_window_reliable(app_hint) if app_hint else 0
-            root = auto.ControlFromHandle(hwnd) if hwnd else auto.GetForegroundControl()
+            target_hwnd = (
+                int(hwnd)
+                if hwnd
+                else (focus_window_reliable(app_hint) if app_hint else 0)
+            )
+            root = (
+                auto.ControlFromHandle(target_hwnd)
+                if target_hwnd
+                else auto.GetForegroundControl()
+            )
             if root is None:
                 root = auto.GetRootControl()
             ctrl = _find_uia_control_by_name(root, clean)
@@ -1288,8 +1323,103 @@ def type_into_desktop_app(
         return f"I couldn't type into {app_name or 'the active window'}: {exc}"
 
 
+_HOTKEY_VK_MAP: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "shift": 0x10,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "super": 0x5B,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "escape": 0x1B,
+    "esc": 0x1B,
+    "tab": 0x09,
+    "backspace": 0x08,
+    "back": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "insert": 0x2D,
+    "ins": 0x2D,
+    "space": 0x20,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pgup": 0x21,
+    "pagedown": 0x22,
+    "pgdn": 0x22,
+    **{f"f{n}": 0x6F + n for n in range(1, 13)},
+}
+
+
+def _parts_to_vk_codes(parts: list[str]) -> list[int] | None:
+    """Translate `parts` into Win32 virtual-key codes when every token is mappable."""
+    vks: list[int] = []
+    for part in parts:
+        if part in _HOTKEY_VK_MAP:
+            vks.append(_HOTKEY_VK_MAP[part])
+        elif len(part) == 1 and "a" <= part <= "z":
+            vks.append(ord(part.upper()))
+        elif len(part) == 1 and "0" <= part <= "9":
+            vks.append(ord(part))
+        else:
+            return None
+    return vks or None
+
+
+def _format_sendkeys_chord(parts: list[str]) -> str:
+    """Build valid `uiautomation.SendKeys` syntax (e.g. `{CTRL}({SHIFT}(t))`, `{F11}`)."""
+    key_map: dict[str, str] = {
+        "ctrl": "{CTRL}",
+        "control": "{CTRL}",
+        "alt": "{ALT}",
+        "shift": "{SHIFT}",
+        "win": "{LWIN}",
+        "lwin": "{LWIN}",
+        "super": "{LWIN}",
+        "enter": "{ENTER}",
+        "return": "{ENTER}",
+        "escape": "{ESC}",
+        "esc": "{ESC}",
+        "tab": "{TAB}",
+        "backspace": "{BACK}",
+        "back": "{BACK}",
+        "delete": "{DEL}",
+        "del": "{DEL}",
+        "insert": "{INS}",
+        "ins": "{INS}",
+        "space": " ",
+        "up": "{UP}",
+        "down": "{DOWN}",
+        "left": "{LEFT}",
+        "right": "{RIGHT}",
+        "home": "{HOME}",
+        "end": "{END}",
+        "pageup": "{PGUP}",
+        "pgup": "{PGUP}",
+        "pagedown": "{PGDN}",
+        "pgdn": "{PGDN}",
+        **{f"f{n}": f"{{F{n}}}" for n in range(1, 13)},
+    }
+    modifiers = {"ctrl", "control", "alt", "shift", "win", "lwin", "super"}
+    if not parts:
+        return ""
+    mods = [key_map[p] for p in parts[:-1] if p in modifiers]
+    non_mods = [key_map.get(p, p) for p in parts[:-1] if p not in modifiers]
+    tail = key_map.get(parts[-1], parts[-1])
+    inner = "".join(non_mods) + tail
+    for mod in reversed(mods):
+        inner = f"{mod}({inner})"
+    return inner
+
+
 def send_desktop_hotkey(*keys: str) -> str:
-    """Send a named keyboard shortcut (`ctrl+c`, `alt+tab`, `enter`, `escape`) reliably."""
+    """Send a named keyboard shortcut (`ctrl+c`, `alt+tab`, `enter`, `escape`, `f11`)."""
     if sys.platform != "win32" or not keys:
         return "Keyboard shortcuts are supported on Windows desktop only."
     combo = "+".join(k.strip().lower() for k in keys if k.strip())
@@ -1306,31 +1436,19 @@ def send_desktop_hotkey(*keys: str) -> str:
                 tp.hotkey(*parts)
             return f"Pressed {combo}."
 
+    parts = [p.strip().lower() for p in re.split(r"[+\s]+", combo) if p.strip()]
+    vks = _parts_to_vk_codes(parts)
+    if vks is not None:
+        from fifi.tools.screen import send_hotkey
+
+        if send_hotkey(*vks):
+            return f"Pressed {combo}."
+        return f"Could not press {combo}: OS rejected keyboard input."
+
     try:
         import uiautomation as auto
 
-        key_map = {
-            "ctrl": "{CTRL}",
-            "control": "{CTRL}",
-            "alt": "{ALT}",
-            "shift": "{SHIFT}",
-            "enter": "{ENTER}",
-            "return": "{ENTER}",
-            "escape": "{ESC}",
-            "esc": "{ESC}",
-            "tab": "{TAB}",
-            "backspace": "{BACK}",
-            "delete": "{DEL}",
-            "space": " ",
-            "up": "{UP}",
-            "down": "{DOWN}",
-            "left": "{LEFT}",
-            "right": "{RIGHT}",
-            "home": "{HOME}",
-            "end": "{END}",
-        }
-        parts = [p.strip().lower() for p in re.split(r"[+\s]+", combo) if p.strip()]
-        seq = "".join(key_map.get(p, p) for p in parts)
+        seq = _format_sendkeys_chord(parts)
         with auto.UIAutomationInitializerInThread():
             auto.SendKeys(seq)
         return f"Pressed {combo}."
@@ -1364,6 +1482,72 @@ def _read_uia_editor_text(ctrl: Any) -> str | None:
             if isinstance(val, str):
                 return val.replace("\r\n", "\n").replace("\r", "\n")
     return None
+
+
+def _focused_matches_hwnd(ctrl: Any, expected_hwnd: int) -> bool:
+    if not expected_hwnd:
+        return True
+    try:
+        cur = ctrl
+        for _ in range(16):
+            if cur is None:
+                break
+            if int(getattr(cur, "NativeWindowHandle", 0) or 0) == int(expected_hwnd):
+                return True
+            cur = cur.GetParentControl()
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        return fg == int(expected_hwnd)
+    except Exception:
+        return False
+
+
+def read_focused_uia_value(expected_hwnd: int = 0) -> str | None:
+    """Read the current UIA text/value of the active focused control when available."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            ctrl = auto.GetFocusedControl()
+            if ctrl is None or not _focused_matches_hwnd(ctrl, expected_hwnd):
+                return None
+            return _read_uia_editor_text(ctrl)
+    except Exception:
+        return None
+
+
+def write_focused_uia_value(
+    text: str,
+    *,
+    clear_first: bool = False,
+    press_enter: bool = False,
+    expected_hwnd: int = 0,
+) -> bool:
+    """Fallback write into a UIA ValuePattern control when SendInput is rejected."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            ctrl: Any = auto.GetFocusedControl()
+            if ctrl is None or not _focused_matches_hwnd(ctrl, expected_hwnd):
+                return False
+            vp = ctrl.GetValuePattern()
+            if vp is None:
+                return False
+            current = _read_uia_editor_text(ctrl) or ""
+            suffix = "\r\n" if press_enter else ""
+            payload = (
+                f"{text}{suffix}"
+                if (clear_first or not current)
+                else f"{current}{text}{suffix}"
+            )
+            vp.SetValue(payload)
+            return True
+    except Exception:
+        return False
 
 
 def _set_text_via_clipboard(ctrl: Any, text: str) -> bool:

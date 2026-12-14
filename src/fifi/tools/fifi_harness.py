@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from fifi.core.notes import NoteManager
     from fifi.core.vault import PiiVault
 from fifi.tools.apps import close_desktop_app, open_desktop_app
-from fifi.tools.cua_bridge import CuaDriverBridge
+from fifi.tools.cua_bridge import CuaDriverBridge, _expand_search_needles
 from fifi.tools.desktop_harness import (
     _dpi_aware_context,
     _focus_hwnd,
@@ -50,7 +50,9 @@ from fifi.tools.desktop_harness import (
     execute_calculator_via_uia,
     focus_window_reliable,
     list_matching_windows,
+    read_focused_uia_value,
     send_desktop_hotkey,
+    write_focused_uia_value,
 )
 from fifi.tools.mcp_bridge import MCPToolBridge, match_playwright_page_item
 from fifi.tools.screen import (
@@ -432,7 +434,11 @@ def list_visible_windows_labeled(
             ):
                 return True
             title = (win32gui.GetWindowText(hwnd) or "").strip()
-            if not title or title in {"Fifi", "Program Manager", "Settings"}:
+            if (
+                not title
+                or title in {"Fifi", "Fifi Planner Debug", "Program Manager", "Settings"}
+                or title.startswith("Cua.AgentCursorOverlay")
+            ):
                 return True
             stem = ""
             with contextlib.suppress(Exception):
@@ -444,6 +450,8 @@ def list_visible_windows_labeled(
                         stem = exe.rsplit("\\", 1)[-1].removesuffix(".exe").strip()
                     finally:
                         win32api.CloseHandle(handle)
+            if stem.lower() == "cua-driver":
+                return True
             entry = (
                 f"{title} [{stem}]"
                 if stem and stem.lower() not in title.lower()
@@ -649,8 +657,27 @@ _CHROME_BAR_TERMS = (
     "extension",
     "close",
     "minimize",
+    "minimise",
     "maximize",
+    "maximise",
 )
+
+
+_FRAME_CONTROL_NAMES: frozenset[str] = frozenset(
+    {"system", "minimise", "minimize", "maximise", "maximize", "restore", "close"}
+)
+
+
+def _window_looks_like_browser(hwnd: int) -> bool:
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        ctypes.windll.user32.GetClassNameW(int(hwnd), buf, 128)
+        cls = buf.value.lower()
+        return any(tok in cls for tok in ("chrome_widgetwin", "mozillawindowclass"))
+    except Exception:
+        return False
 
 
 def _find_uia_target_norm_xy(
@@ -662,6 +689,7 @@ def _find_uia_target_norm_xy(
     actionable_only: bool = False,
     hint_xy: tuple[int, int] | None = None,
     on_error: Callable[[str], None] | None = None,
+    is_browser: bool | None = None,
 ) -> tuple[int, int] | None:
     """Locate a named interactive control inside `hwnd` via bounded Windows UIA search."""
     if sys.platform != "win32" or not hwnd or not label.strip():
@@ -674,9 +702,14 @@ def _find_uia_target_norm_xy(
         clean_lbl = clean_lbl.removesuffix(suffix).strip()
     if not clean_lbl:
         return None
-    needles = _UIA_MATCH_ALIASES.get(clean_lbl, (clean_lbl,))
-    short_exact_only = len(clean_lbl) <= 3
-    allow_top_bar = any(tok in clean_lbl for tok in _CHROME_BAR_TERMS)
+    needles = tuple(
+        dict.fromkeys(
+            [*_UIA_MATCH_ALIASES.get(clean_lbl, (clean_lbl,)), *_expand_search_needles(clean_lbl)]
+        )
+    )
+    short_exact_only = all(len(n) <= 3 for n in needles)
+    allow_top_bar = any(any(tok in n for tok in _CHROME_BAR_TERMS) for n in needles)
+    browser_mode = _window_looks_like_browser(hwnd) if is_browser is None else is_browser
     allowed_types = (
         {"EditControl", "ComboBoxControl", "DocumentControl"}
         if editable_only
@@ -748,7 +781,7 @@ def _find_uia_target_norm_xy(
                                         min(1000, round(((cy - oy) / max(1, h - 1)) * 1000)),
                                     )
                                     # Reject Chrome top toolbar / extension icons for page targets.
-                                    if ny < 105 and not allow_top_bar:
+                                    if browser_mode and ny < 105 and not allow_top_bar:
                                         continue
                                     if (
                                         hint_xy is not None
@@ -961,7 +994,6 @@ def _collect_uia_elements(
                         )
                 if depth < 12 and ctype not in {
                     "DocumentControl",
-                    "ToolBarControl",
                     "ScrollBarControl",
                     "StatusBarControl",
                 }:
@@ -2001,6 +2033,7 @@ class FifiHarness:
             if pre is not None
             else get_virtual_screen_bounds()
         )
+        is_browser = self._fg_fn()[2].lower() in _BROWSER_PROCESS_HINTS
         if self._cua is not None and fg_hwnd:
             try:
                 cua_hit = self._cua.find_element(
@@ -2010,6 +2043,7 @@ class FifiHarness:
                     editable_only=editable_only,
                     actionable_only=actionable_only,
                     hint_xy=hint_xy,
+                    is_browser=is_browser,
                 )
             except Exception as exc:
                 self._record_grounding_debug(
@@ -2052,6 +2086,7 @@ class FifiHarness:
                     actionable_only=actionable_only,
                     hint_xy=hint_xy,
                     on_error=record_uia_target_error,
+                    is_browser=is_browser,
                 )
             else:
                 uia_xy = self._uia_target_fn(fg_hwnd, label, bounds)
@@ -2442,30 +2477,48 @@ class FifiHarness:
                     for item in snapshot.elements
                     if item.window_hwnd == fg_hwnd
                 ]
-                browser_vision_attempted = (
-                    element is None
-                    and fg_proc.lower() in _BROWSER_PROCESS_HINTS
-                    and self._vision_refine_fn is not None
+                is_browser = fg_proc.lower() in _BROWSER_PROCESS_HINTS
+                frame_only = bool(foreground_elements) and all(
+                    item.name.strip().lower() in _FRAME_CONTROL_NAMES
+                    for item in foreground_elements
                 )
-                if browser_vision_attempted:
-                    browser_target_xy, visual_grounding_source = self._ground_target_xy(
+                allow_visual_grounding = self._vision_refine_fn is not None and (
+                    is_browser or not foreground_elements or frame_only
+                )
+                extra_grounding_attempted = allow_visual_grounding or (
+                    not is_browser
+                    and (
+                        self._cua is not None
+                        or self._uia_target_fn is not _find_uia_target_norm_xy
+                    )
+                )
+                if element is None and extra_grounding_attempted:
+                    target_xy, grounding_source = self._ground_target_xy(
                         fg_hwnd,
                         pre,
                         label,
                         (round(x_val), round(y_val)),
                         trace_id=trace_id,
                         actionable_only=True,
+                        allow_flash=allow_visual_grounding,
                     )
-                    if browser_target_xy is not None:
+                    if target_xy is not None:
+                        visual_grounding_source = grounding_source
                         px, py, _ = self._safe_click_bounds(
-                            browser_target_xy[0], browser_target_xy[1], cached_cap=pre
+                            target_xy[0], target_xy[1], cached_cap=pre
                         )
                 if (
                     element is None
-                    and (foreground_elements or browser_vision_attempted)
+                    and (foreground_elements or allow_visual_grounding)
                     and not visual_grounding_source
                 ):
-                    available = [item.name[:60] for item in foreground_elements[:8]]
+                    sorted_fg = sorted(
+                        foreground_elements,
+                        key=lambda item: (
+                            1 if item.name.strip().lower() in _FRAME_CONTROL_NAMES else 0
+                        ),
+                    )
+                    available = [item.name[:60] for item in sorted_fg[:14]]
                     self._record_grounding_debug(
                         trace_id,
                         "target_grounding",
@@ -2521,9 +2574,14 @@ class FifiHarness:
                 if self._invoke_failures.get(invoke_key, 0) < 2:
                     target_name = element.name if element is not None else label
                     try:
-                        invoke_msg = click_desktop_control(
-                            target_name, app_hint=fg_proc
-                        )
+                        if click_desktop_control.__module__ == "fifi.tools.desktop_harness":
+                            invoke_msg = click_desktop_control(
+                                target_name, app_hint=fg_proc, hwnd=fg_hwnd
+                            )
+                        else:
+                            invoke_msg = click_desktop_control(
+                                target_name, app_hint=fg_proc
+                            )
                     except Exception as exc:
                         self._record_grounding_debug(
                             trace_id,
@@ -2538,10 +2596,39 @@ class FifiHarness:
                     if invoke_msg.lower().startswith("clicked"):
                         time.sleep(0.18)
                         post_invoke = self._capture_fn()
-                        invoke_diff = jpegs_mean_diff(
-                            pre.jpeg_bytes,
-                            post_invoke.jpeg_bytes if post_invoke else None,
-                        )
+                        fg_invoke_after = self._fg_fn()[0]
+                        if (
+                            fg_invoke_after == fg_before
+                            and element is not None
+                            and element.bounds != (0, 0, 0, 0)
+                            and pre.width > 0
+                            and pre.height > 0
+                        ):
+                            ecx, ecy = element.center
+                            enx = max(
+                                0.0,
+                                min(1000.0, ((ecx - pre.origin_x) / max(1, pre.width - 1)) * 1000),
+                            )
+                            eny = max(
+                                0.0,
+                                min(
+                                    950.0,
+                                    ((ecy - pre.origin_y) / max(1, pre.height - 1)) * 1000 + 70.0,
+                                ),
+                            )
+                            invoke_diff = jpegs_region_diff(
+                                pre.jpeg_bytes,
+                                post_invoke.jpeg_bytes if post_invoke else None,
+                                enx,
+                                eny,
+                                rx_norm=320.0,
+                                ry_norm=320.0,
+                            )
+                        else:
+                            invoke_diff = jpegs_mean_diff(
+                                pre.jpeg_bytes,
+                                post_invoke.jpeg_bytes if post_invoke else None,
+                            )
                         self._record_grounding_debug(
                             trace_id,
                             "uia_invoke",
@@ -2724,7 +2811,7 @@ class FifiHarness:
             )
 
         if name == "drag_screen":
-            lbl = str(params.get("label") or "drag").strip()
+            lbl = str(params.get("label") or "").strip()
             path_txt = str(params.get("path") or "").strip()
             segments = _parse_drag_path(path_txt) if path_txt else []
             if not segments:
@@ -2745,7 +2832,12 @@ class FifiHarness:
             time.sleep(0.20)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
-            msg = f"Dragged {lbl} ({len(segments)} stroke(s))." if ok else f"Failed drag {lbl}."
+            desc = lbl or "across screen"
+            msg = (
+                f"Dragged {desc} ({len(segments)} stroke(s))."
+                if ok
+                else (f"Failed drag {lbl}." if lbl else "Failed to drag.")
+            )
             return HarnessToolOutcome(
                 text=f"{msg}\n{summary}",
                 screenshot_jpeg=post.jpeg_bytes if post else None,
@@ -2899,18 +2991,42 @@ class FifiHarness:
                     screenshot_height=post_focus.height if post_focus else 0,
                 )
 
+            pre_uia_value = (
+                read_focused_uia_value(fg_before)
+                if self._focus_label_fn is _get_focused_uia_label
+                else None
+            )
             if clear_first:
                 send_desktop_hotkey("ctrl+a")
                 time.sleep(0.04)
                 send_hotkey(0x08)  # VK_BACK
                 time.sleep(0.04)
             ok = send_unicode_text(text, press_enter=press_enter) if text else True
+            used_uia_value = False
+            if not ok and text and self._focus_label_fn is _get_focused_uia_label:
+                ok = write_focused_uia_value(
+                    text,
+                    clear_first=clear_first,
+                    press_enter=press_enter,
+                    expected_hwnd=fg_before,
+                )
+                used_uia_value = ok
             time.sleep(0.26)
             post = self._capture_fn()
             fg_after = self._fg_fn()[0]
             diff = jpegs_mean_diff(
                 pre.jpeg_bytes if pre else None,
                 post.jpeg_bytes if post else None,
+            )
+            post_uia_value = (
+                read_focused_uia_value(fg_before)
+                if (
+                    ok
+                    and text
+                    and pre_uia_value is not None
+                    and self._focus_label_fn is _get_focused_uia_label
+                )
+                else None
             )
             summary = self.describe_viewport_and_apps()
             focus_desc = f" [focused='{focused_now}']" if focused_now else ""
@@ -2954,13 +3070,28 @@ class FifiHarness:
                     screenshot_width=post.width if post else 0,
                     screenshot_height=post.height if post else 0,
                 )
+            uia_unchanged = (
+                pre_uia_value is not None
+                and post_uia_value is not None
+                and post_uia_value == pre_uia_value
+                and not clear_first
+                and bool(text)
+            )
             warn_note = ""
-            if (
-                ok
-                and used_xy is not None
-                and fg_before == fg_after
-                and not focus_confirmed
-                and local_diff < 0.35
+            if ok and (
+                uia_unchanged
+                or (
+                    used_xy is not None
+                    and fg_before == fg_after
+                    and not focus_confirmed
+                    and local_diff < 0.35
+                )
+                or (
+                    used_xy is None
+                    and fg_before == fg_after
+                    and not focus_confirmed
+                    and diff < 0.08
+                )
             ):
                 warn_note = (
                     "\n[WARN: Screen pixels look unchanged after typing — no editable field "
@@ -2989,9 +3120,10 @@ class FifiHarness:
                 if refined_field_xy is not None
                 else ""
             )
+            uia_desc = " (via UIA)" if used_uia_value else ""
             return HarnessToolOutcome(
                 text=(
-                    f"{action_desc}{loc_desc}{ref_desc}{focus_desc}.{warn_note}\n{summary}"
+                    f"{action_desc}{loc_desc}{ref_desc}{focus_desc}{uia_desc}.{warn_note}\n{summary}"
                     if ok
                     else "Failed typing into active window."
                 ),

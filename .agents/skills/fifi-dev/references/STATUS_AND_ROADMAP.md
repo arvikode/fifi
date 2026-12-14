@@ -267,3 +267,13 @@ Inbox-to-Chat click after the target-selection fix.
   --planner-debug`, and tray toggle so typed prompts route directly into `TaskManager` -> planner
   -> `FifiHarness` (bypassing Live voice/TTS), with `Short | Long` toggle, inline screenshot
   thumbnails, and `QLocalServer` pipe streaming.
+
+### Planner-harness reliability fixes (2026-12-14)
+- Fixed `target_label` propagation (`plan_action` -> `ComputerUsePlanner` & `ChatCompletionsPlanner`),
+  `SendInput` return verification in `send_unicode_text` & `send_desktop_hotkey` (`F1`-`F12` + chord
+  syntax), UIA `ValuePattern` write/readback & regional invoke pixel verification, browser-only top-bar
+  filtering (`ny < 105`), non-browser visual grounding fallback, `ToolBarControl` UIA indexing,
+  apostrophe/modal-HWND UIA control matching (`Don't Save`), `Cua.AgentCursorOverlay` filtering,
+  unfiltered CUA tree retry on empty query, and HWND-based fallback in `close_desktop_app` /
+  `os.startfile` fallback in `open_desktop_app` (verified in `tests/test_harness_fixes.py`,
+  `fifi eval`, live Notepad UIA E2E, and `verify.py`).

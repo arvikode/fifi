@@ -401,3 +401,19 @@ history.
 - **Validation:** Covered by `tests/test_harness_fixes.py`, live Win32/UIA Notepad workflow,
   `fifi eval` replay, and `verify.py`.
 
+## 27. Expose `FifiHarness` directly as a model-independent MCP server (`fifi mcp`)
+- **Decision (2026-12-14):** Add `fifi.mcp_server.FifiHarnessMCPServer` (on `mcp.server.mcpserver.MCPServer`),
+  CLI command `fifi mcp` (`stdio` and `streamable-http` transports, plus `--print-config`,
+  `--no-playwright`, `--no-trace`), and a workspace plugin bundle at
+  `.agents/plugins/fifi-harness/` (`plugin.json`, `mcp_config.json`, `skills/fifi-harness-mcp/`).
+- **Why:** Fifi separates the planner (`ComputerUsePlanner`, `ChatCompletionsPlanner`, or any
+  external AI coding/desktop agent) from the OS execution boundary (`FifiHarness`). Exposing
+  `FifiHarness` directly over standard MCP returns both verified tool text and live JPEG
+  `ImageContent` frames to any MCP client (and streams calls to `fifi-planner-debug-trace` via
+  named pipe even without Qt in headless server mode) without duplicating tool schemas or touching
+  voice I/O. Also fixed `SetCursorPos()` unchecked return values on Win32 mouse click/drag helpers
+  and added `"mspaint"` -> `"paint"` Store query mapping in `apps.py`.
+- **Validation:** Covered by `tests/test_fifi_mcp.py` (including real `mcp.client.stdio` subprocess
+  roundtrip returning `TextContent` + `ImageContent`, `streamable_http_app()`, CLI config output,
+  and `verify.py`).
+

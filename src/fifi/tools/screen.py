@@ -436,7 +436,8 @@ def click_screen_point(x: int, y: int) -> bool:
         return False
     try:
         user32 = ctypes.windll.user32
-        user32.SetCursorPos(int(x), int(y))
+        if not user32.SetCursorPos(int(x), int(y)):
+            return False
         down = _INPUT(type=0, u=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0002, 0, 0)))
         up = _INPUT(type=0, u=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0)))
         pair = (_INPUT * 2)(down, up)

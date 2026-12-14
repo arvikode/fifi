@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from fifi.core.redaction import redact_payload, redact_text
@@ -270,6 +272,24 @@ def send_trace_to_pipe(
     timeout_ms: int = 300,
 ) -> bool:
     """Best-effort send one serialized trace event to an open Fifi Planner Debug window."""
+    line = (trace_event_to_json(event) + "\n").encode("utf-8")
+    try:
+        from PySide6.QtCore import QCoreApplication, QThread
+        from PySide6.QtNetwork import QLocalSocket
+    except Exception:
+        app = None
+    else:
+        app = QCoreApplication.instance()
+
+    if app is None and os.name == "nt":
+        try:
+            with Path(rf"\\.\pipe\{pipe_name}").open("wb") as pipe:
+                pipe.write(line)
+                pipe.flush()
+            return True
+        except OSError:
+            return False
+
     try:
         import time
 
@@ -278,13 +298,11 @@ def send_trace_to_pipe(
     except Exception:
         return False
 
-    line = (trace_event_to_json(event) + "\n").encode("utf-8")
     sock = QLocalSocket()
     sock.connectToServer(pipe_name)
     if not sock.waitForConnected(timeout_ms):
         return False
 
-    app = QCoreApplication.instance()
     same_qt_thread = app is not None and QThread.currentThread() == app.thread()
     try:
         sock.write(line)

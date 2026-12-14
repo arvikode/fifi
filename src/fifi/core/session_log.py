@@ -20,9 +20,16 @@ def default_session_log_path() -> Path:
 class SessionLogger:
     """Tees timestamped runtime diagnostics to stdout and a rolling local log file."""
 
-    def __init__(self, path: Path | None = None, max_bytes: int = 512_000) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        max_bytes: int = 512_000,
+        *,
+        default_stdout: bool = True,
+    ) -> None:
         self._path = path or default_session_log_path()
         self._max_bytes = max_bytes
+        self._default_stdout = default_stdout
         self._lock = threading.Lock()
         self._initialized = False
 
@@ -43,7 +50,7 @@ class SessionLogger:
                 fh.write(header)
             self._initialized = True
 
-    def log(self, message: str, *, also_stdout: bool = True) -> None:
+    def log(self, message: str, *, also_stdout: bool | None = None) -> None:
         """Write a timestamped line to the session log and optionally stdout."""
         safe_message = redact_text(message)
         stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
@@ -54,7 +61,8 @@ class SessionLogger:
                 self._initialized = True
             with self._path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
-        if also_stdout:
+        emit_stdout = self._default_stdout if also_stdout is None else also_stdout
+        if emit_stdout:
             encoding = getattr(sys.stdout, "encoding", None)
             if encoding:
                 safe_message = safe_message.encode(

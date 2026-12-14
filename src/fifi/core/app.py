@@ -321,6 +321,8 @@ def _build_core_runtime(
     config: FifiConfig,
     log: SessionLogger,
     recorder: SessionRecorder | None = None,
+    *,
+    init_planner: bool = True,
 ) -> _CoreRuntime:
     memory = UserMemoryStore(path=config.memory_path)
     local_app_data = Path(
@@ -372,16 +374,20 @@ def _build_core_runtime(
         world_state=world_state,
         recorder=recorder,
     )
-    computer_use = _init_computer_use(config, log)
-    task_manager = _build_task_manager(
-        config=config,
-        harness=harness,
-        mcp_bridge=mcp_bridge,
-        computer_use=computer_use,
-        memory=memory,
-        episodic=episodic,
-        skills=skills,
-        log=log,
+    computer_use = _init_computer_use(config, log) if init_planner else None
+    task_manager = (
+        _build_task_manager(
+            config=config,
+            harness=harness,
+            mcp_bridge=mcp_bridge,
+            computer_use=computer_use,
+            memory=memory,
+            episodic=episodic,
+            skills=skills,
+            log=log,
+        )
+        if init_planner
+        else None
     )
     return _CoreRuntime(
         memory=memory,

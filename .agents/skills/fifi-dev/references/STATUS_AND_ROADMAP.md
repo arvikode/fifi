@@ -277,3 +277,10 @@ Inbox-to-Chat click after the target-selection fix.
   unfiltered CUA tree retry on empty query, and HWND-based fallback in `close_desktop_app` /
   `os.startfile` fallback in `open_desktop_app` (verified in `tests/test_harness_fixes.py`,
   `fifi eval`, live Notepad UIA E2E, and `verify.py`).
+
+### Standalone MCP Harness server (`fifi mcp`, 2026-12-14)
+- Added `fifi.mcp_server.FifiHarnessMCPServer` and `fifi mcp` (`stdio` + `streamable-http` on
+  `/mcp`, returning `[VERIFIED]`/`[VERIFY]` text plus base64 JPEG `ImageContent` frames, with
+  `--print-config` and `.agents/plugins/fifi-harness/` Antigravity workspace plugin) so any
+  external planner or AI agent can invoke `FifiHarness` directly as MCP tools; also fixed unchecked
+  `SetCursorPos()` return checks and `"mspaint"` -> `"paint"` Store query mapping.

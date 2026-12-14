@@ -47,6 +47,13 @@ _URI_ALIASES: dict[str, str] = {
     "windows settings": "ms-settings:",
 }
 
+_STORE_QUERY_ALIASES: dict[str, str] = {
+    "mspaint": "paint",
+    "ms paint": "paint",
+    "calc": "calculator",
+    "terminal": "windows terminal",
+}
+
 
 def _lookup_app_path_registry(exe_name: str) -> str | None:
     if sys.platform != "win32":
@@ -175,7 +182,7 @@ def resolve_app_target(
     if shortcut is not None:
         return (shortcut.stem, str(shortcut))
     if include_store_apps:
-        return _lookup_start_apps(cleaned)
+        return _lookup_start_apps(_STORE_QUERY_ALIASES.get(cleaned, cleaned))
     return None
 
 
@@ -221,7 +228,7 @@ def open_desktop_app(app_name: str, *, reuse_existing: bool = True) -> str:
                 try:
                     os.startfile(target)
                 except OSError:
-                    store = _lookup_start_apps(cleaned)
+                    store = _lookup_start_apps(_STORE_QUERY_ALIASES.get(cleaned, cleaned))
                     if store is None:
                         raise
                     display_name, store_target = store

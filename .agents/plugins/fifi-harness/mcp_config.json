@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fifi-harness": {
+      "command": ".venv\\Scripts\\python.exe",
+      "args": ["-m", "fifi.cli", "mcp"]
+    }
+  }
+}

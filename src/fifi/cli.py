@@ -64,6 +64,48 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run without showing desktop windows (testing only).",
     )
 
+    mcp_p = sub.add_parser(
+        "mcp",
+        help="Expose FifiHarness tools over Model Context Protocol (stdio or Streamable HTTP).",
+    )
+    mcp_p.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default="stdio",
+        help="MCP transport mechanism (default: stdio).",
+    )
+    mcp_p.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host when --transport streamable-http is used (default: 127.0.0.1).",
+    )
+    mcp_p.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Bind port when --transport streamable-http is used (default: 8765).",
+    )
+    mcp_p.add_argument(
+        "--no-playwright",
+        action="store_true",
+        help="Disable Playwright browser MCP child bridge (desktop UIA/screen tools only).",
+    )
+    mcp_p.add_argument(
+        "--no-trace",
+        action="store_true",
+        help="Do not stream tool traces to the Fifi Planner Debug overlay pipe.",
+    )
+    mcp_p.add_argument(
+        "--include-task-tools",
+        action="store_true",
+        help="Also expose start_task/task_status/resume_task/cancel_task wrapper tools.",
+    )
+    mcp_p.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Print ready-to-paste mcp_config.json JSON for Antigravity or other MCP clients.",
+    )
+
     mon_p = sub.add_parser("monitor", help="Inspect the latest session event log.")
     mon_p.add_argument("--limit", type=int, default=40, help="Number of recent events to show.")
     mon_p.add_argument("--follow", action="store_true", help="Tail the log until Ctrl+C.")
@@ -385,6 +427,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "planner-debug":
         return FifiPlannerDebugApp(config, verbose=bool(args.long)).run(
             headless=bool(args.headless)
+        )
+    if args.command == "mcp":
+        from fifi.mcp_server import render_mcp_client_config, run_fifi_mcp_server
+
+        transport: Literal["stdio", "streamable-http"] = args.transport
+        if args.print_config:
+            print(
+                json.dumps(
+                    render_mcp_client_config(
+                        transport=transport,
+                        host=str(args.host),
+                        port=int(args.port),
+                        enable_playwright=not bool(args.no_playwright),
+                    ),
+                    indent=2,
+                )
+            )
+            return 0
+        return run_fifi_mcp_server(
+            config,
+            transport=transport,
+            host=str(args.host),
+            port=int(args.port),
+            include_task_tools=bool(args.include_task_tools),
+            trace_pipe=None if args.no_trace else "fifi-planner-debug-trace",
+            enable_playwright=not bool(args.no_playwright),
         )
 
     headless = False

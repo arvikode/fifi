@@ -290,7 +290,8 @@ def _perform_win32_mouse_click(px: int, py: int, *, button: str = "left", clicks
     try:
         with _dpi_aware_context():
             user32 = ctypes.windll.user32
-            user32.SetCursorPos(int(px), int(py))
+            if not user32.SetCursorPos(int(px), int(py)):
+                return False
             # Relative move nudge wakes auto-hidden hover controls (e.g., YouTube player bar).
             nudge_a = _INP(type=0, u=_U(mi=_MI(1, 0, 0, _MOUSEEVENTF_MOVE, 0, 0)))
             nudge_b = _INP(type=0, u=_U(mi=_MI(-1, 0, 0, _MOUSEEVENTF_MOVE, 0, 0)))
@@ -339,7 +340,8 @@ def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
     try:
         with _dpi_aware_context():
             user32 = ctypes.windll.user32
-            user32.SetCursorPos(int(sx), int(sy))
+            if not user32.SetCursorPos(int(sx), int(sy)):
+                return False
             time.sleep(0.05)
             down = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, 0)))
             if int(user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INP))) != 1:
@@ -355,7 +357,8 @@ def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
                 if dx or dy:
                     mv = _INP(type=0, u=_U(mi=_MI(dx, dy, 0, _MOUSEEVENTF_MOVE, 0, 0)))
                     user32.SendInput(1, ctypes.byref(mv), ctypes.sizeof(_INP))
-                    user32.SetCursorPos(cur_x, cur_y)
+                    if not user32.SetCursorPos(cur_x, cur_y):
+                        break
                 prev_x, prev_y = cur_x, cur_y
                 time.sleep(0.012)
             time.sleep(0.04)

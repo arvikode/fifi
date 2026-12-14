@@ -8,15 +8,26 @@ grounded action which the executor runs through the Fifi harness.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import re
+import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import Any, Protocol
 
 from fifi.core.intent_gate import clarification_for_intent
-from fifi.core.task_loop import ActionStep, PlannerDecision, StepEvidence
+from fifi.core.planner_trace import (
+    PlannerActionTrace,
+    PlannerImageArtifact,
+    PlannerTraceEvent,
+    PlannerTraceSink,
+    compact_text,
+)
+from fifi.core.task_loop import ActionStep, PlannerDecision, StepEvidence, TaskState
 from fifi.providers.computer_use_gemini import (
+    ComputerUseCallError,
+    ComputerUseExchange,
     ComputerUseResult,
     GeminiComputerUseProvider,
 )
@@ -58,6 +69,9 @@ class ComputerUsePlanner:
         gmail_chat_active_fn: Callable[[], bool | None] | None = None,
         target_browser: str = "chrome",
         intent_confidence_threshold: float = 0.80,
+        on_trace: PlannerTraceSink | None = None,
+        model_name: str = "",
+        provider_name: str = "gemini",
     ) -> None:
         self._provider = provider
         self._capture_fn = capture_fn
@@ -67,7 +81,75 @@ class ComputerUsePlanner:
         self._gmail_chat_active_fn = gmail_chat_active_fn
         self._target_browser = target_browser
         self._intent_confidence_threshold = intent_confidence_threshold
+        self._on_trace = on_trace
+        self._model_name = model_name or str(getattr(provider, "_model", "") or "")
+        self._provider_name = provider_name
+        self._task_id = "task"
+        self._turn_index = 0
         self._history: list[ComputerUseResult] = []
+
+    def set_trace_context(
+        self,
+        task_id: str,
+        turn_index: int,
+        on_trace: PlannerTraceSink | None = None,
+    ) -> None:
+        """Bind task/turn metadata and trace sink for the upcoming decision."""
+        self._task_id = task_id
+        self._turn_index = turn_index
+        if on_trace is not None:
+            self._on_trace = on_trace
+
+    def _emit(self, event: PlannerTraceEvent) -> None:
+        if self._on_trace is None:
+            return
+        with contextlib.suppress(Exception):
+            self._on_trace(event)
+
+    def _emit_policy_decision(
+        self,
+        *,
+        goal: str,
+        evidence: list[StepEvidence],
+        user_answer: str | None,
+        reason: str,
+        decision: PlannerDecision,
+    ) -> PlannerDecision:
+        actions = tuple(
+            PlannerActionTrace(
+                tool=s.tool,
+                args=dict(s.args),
+                expect=s.expect,
+                status="planned",
+            )
+            for s in decision.steps
+        )
+        self._emit(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="planned",
+                goal=goal,
+                user_answer=user_answer,
+                model=self._model_name,
+                provider=self._provider_name,
+                sent_summary=f"Deterministic state guard ({reason}) | evidence={len(evidence)}",
+                thinking_short=compact_text(decision.summary or reason, 160),
+                thinking_full=decision.summary or reason,
+                received_short=(
+                    f"{decision.kind.upper()}: "
+                    f"{compact_text(decision.summary or reason, 140)}"
+                ),
+                received_raw=decision.summary or reason,
+                decision_kind=decision.kind,
+                decision_summary=decision.summary,
+                question=decision.question,
+                options=decision.options,
+                actions=actions,
+                task_state=TaskState.PLANNING.value,
+            )
+        )
+        return decision
 
     def decide(
         self,
@@ -78,26 +160,67 @@ class ComputerUsePlanner:
         """Ask the Computer Use model for the next grounded action."""
         focus_step = self._required_browser_focus_step(goal)
         if focus_step is not None:
-            return PlannerDecision("steps", steps=(focus_step,))
+            return self._emit_policy_decision(
+                goal=goal,
+                evidence=evidence,
+                user_answer=user_answer,
+                reason="required_browser_focus",
+                decision=PlannerDecision(
+                    "steps",
+                    steps=(focus_step,),
+                    summary=f"Focusing {self._target_browser} before browser actions.",
+                ),
+            )
         chat_click_state = self._gmail_chat_click_state(goal, evidence)
         if chat_click_state is not None:
-            return chat_click_state
+            return self._emit_policy_decision(
+                goal=goal,
+                evidence=evidence,
+                user_answer=user_answer,
+                reason="gmail_chat_click_state",
+                decision=chat_click_state,
+            )
         chat_active = self._gmail_chat_active_state(goal)
         if chat_active is True:
-            return PlannerDecision(
-                "done",
-                summary="Gmail's main content exposes the requested Chat view.",
+            return self._emit_policy_decision(
+                goal=goal,
+                evidence=evidence,
+                user_answer=user_answer,
+                reason="gmail_chat_active",
+                decision=PlannerDecision(
+                    "done",
+                    summary="Gmail's main content exposes the requested Chat view.",
+                ),
             )
         inbox_step = self._gmail_chat_inbox_step(goal, chat_active)
         if inbox_step is not None:
-            return PlannerDecision(
-                "steps",
-                steps=(inbox_step,),
-                summary="Gmail Inbox is active; grounding the requested Chat navigation.",
+            return self._emit_policy_decision(
+                goal=goal,
+                evidence=evidence,
+                user_answer=user_answer,
+                reason="gmail_inbox_route",
+                decision=PlannerDecision(
+                    "steps",
+                    steps=(inbox_step,),
+                    summary="Gmail Inbox is active; grounding the requested Chat navigation.",
+                ),
             )
         memory_context = self._context_fn(goal) if self._context_fn is not None else ""
         capture = self._capture_fn()
         if capture is None:
+            self._emit(
+                PlannerTraceEvent(
+                    task_id=self._task_id,
+                    turn_index=self._turn_index,
+                    phase="error",
+                    goal=goal,
+                    user_answer=user_answer,
+                    model=self._model_name,
+                    provider=self._provider_name,
+                    error="No screenshot available to plan from.",
+                    task_state=TaskState.FAILED.value,
+                )
+            )
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
         prompt = self._build_prompt(
             goal,
@@ -106,21 +229,201 @@ class ComputerUsePlanner:
             memory_context,
             self._intent_confidence_threshold,
         )
-        try:
-            result = self._provider.plan_action(
-                capture.jpeg_bytes,
-                prompt,
-                capture.width,
-                capture.height,
-                previous_actions=self._history[-_MAX_HISTORY:],
+        sent_img = PlannerImageArtifact(
+            label=f"Screen ({capture.width}x{capture.height})",
+            jpeg_bytes=capture.jpeg_bytes,
+            width=capture.width,
+            height=capture.height,
+        )
+        sent_summary = (
+            f"Goal: {compact_text(goal, 90)} | "
+            f"evidence={len(evidence)} step(s) | "
+            f"viewport={capture.width}x{capture.height}"
+            + (f" | answer={compact_text(user_answer, 50)}" if user_answer else "")
+        )
+        preview_payload = json.dumps(
+            {
+                "provider": self._provider_name,
+                "model": self._model_name,
+                "viewport": f"{capture.width}x{capture.height}",
+                "previous_actions": [
+                    f"{item.action}: {item.intent}" for item in self._history[-_MAX_HISTORY:]
+                ],
+                "prompt": prompt,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        self._emit(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="sending",
+                goal=goal,
+                user_answer=user_answer,
+                model=self._model_name,
+                provider=self._provider_name,
+                sent_summary=sent_summary,
+                sent_text=prompt,
+                sent_payload_json=preview_payload,
+                sent_images=(sent_img,),
+                task_state=TaskState.PLANNING.value,
             )
+        )
+        exchange: ComputerUseExchange | None = None
+        t0 = time.monotonic()
+        try:
+            if hasattr(self._provider, "plan_action_detailed"):
+                exchange = self._provider.plan_action_detailed(
+                    capture.jpeg_bytes,
+                    prompt,
+                    capture.width,
+                    capture.height,
+                    previous_actions=self._history[-_MAX_HISTORY:],
+                )
+                result = exchange.result
+            else:
+                result = self._provider.plan_action(
+                    capture.jpeg_bytes,
+                    prompt,
+                    capture.width,
+                    capture.height,
+                    previous_actions=self._history[-_MAX_HISTORY:],
+                )
         except Exception as exc:  # provider/network failure must pause, not loop
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            err_sent_text = prompt
+            err_payload = preview_payload
+            err_raw = str(exc)
+            if isinstance(exc, ComputerUseCallError):
+                err_sent_text = exc.sent_prompt or prompt
+                err_payload = exc.sent_payload_json or preview_payload
+                err_raw = exc.raw_response_json or str(exc)
+                latency_ms = exc.latency_ms or latency_ms
+            self._emit(
+                PlannerTraceEvent(
+                    task_id=self._task_id,
+                    turn_index=self._turn_index,
+                    phase="error",
+                    goal=goal,
+                    user_answer=user_answer,
+                    model=self._model_name,
+                    provider=self._provider_name,
+                    sent_summary=sent_summary,
+                    sent_text=err_sent_text,
+                    sent_payload_json=err_payload,
+                    sent_images=(sent_img,),
+                    received_short=compact_text(str(exc), 160),
+                    received_raw=err_raw,
+                    decision_kind="needs_user",
+                    decision_summary=f"I couldn't reach the planner: {exc}",
+                    question="Should I retry the task?",
+                    options=("retry", "cancel"),
+                    task_state=TaskState.WAITING_FOR_USER.value,
+                    latency_ms=latency_ms,
+                    error=str(exc),
+                )
+            )
             return PlannerDecision(
                 "needs_user",
                 summary=f"I couldn't reach the planner: {exc}",
                 question="Should I retry the task?",
                 options=("retry", "cancel"),
             )
+        latency_ms = (
+            exchange.latency_ms
+            if exchange is not None
+            else round((time.monotonic() - t0) * 1000.0, 1)
+        )
+        decision = self._decision_from_result(goal, evidence, result)
+        actions = tuple(
+            PlannerActionTrace(
+                tool=s.tool,
+                args=dict(s.args),
+                expect=s.expect,
+                status="planned",
+            )
+            for s in decision.steps
+        )
+        thinking_parts: list[str] = []
+        if exchange is not None and exchange.thinking_text:
+            thinking_parts.append(exchange.thinking_text)
+        if result.understood_intent:
+            conf_str = (
+                f" ({result.intent_confidence}/100)"
+                if result.intent_confidence is not None
+                else ""
+            )
+            thinking_parts.append(f"Understood{conf_str}: {result.understood_intent}")
+        if result.intent:
+            thinking_parts.append(f"Intent: {result.intent}")
+        if exchange is not None and exchange.usage_metadata:
+            usage_bits = [
+                f"{k}={v}"
+                for k, v in exchange.usage_metadata.items()
+                if isinstance(v, (int, float, str))
+            ]
+            if usage_bits:
+                thinking_parts.append("Tokens: " + ", ".join(usage_bits))
+        thinking_full = "\n".join(thinking_parts).strip() or result.intent or decision.summary
+        thinking_short = compact_text(
+            (exchange.thinking_text if exchange is not None and exchange.thinking_text else "")
+            or result.intent
+            or decision.summary,
+            160,
+        )
+        if exchange is not None and exchange.raw_response_json:
+            raw_back = exchange.raw_response_json
+        elif is_dataclass(result):
+            raw_back = json.dumps(asdict(result), indent=2, ensure_ascii=False)
+        else:
+            raw_back = str(result)
+        step_summary = ", ".join(f"{s.tool}({s.args})" for s in decision.steps)
+        received_short = (
+            f"{decision.kind.upper()}: {step_summary or compact_text(decision.summary, 140)}"
+        )
+        self._emit(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="planned",
+                goal=goal,
+                user_answer=user_answer,
+                model=(
+                    exchange.model
+                    if exchange is not None and exchange.model
+                    else self._model_name
+                ),
+                provider=self._provider_name,
+                sent_summary=sent_summary,
+                sent_text=exchange.sent_prompt if exchange is not None else prompt,
+                sent_payload_json=(
+                    exchange.sent_payload_json
+                    if exchange is not None and exchange.sent_payload_json
+                    else preview_payload
+                ),
+                sent_images=(sent_img,),
+                thinking_short=thinking_short,
+                thinking_full=thinking_full,
+                received_short=received_short,
+                received_raw=raw_back,
+                decision_kind=decision.kind,
+                decision_summary=decision.summary,
+                question=decision.question,
+                options=decision.options,
+                actions=actions,
+                task_state=TaskState.PLANNING.value,
+                latency_ms=latency_ms,
+            )
+        )
+        return decision
+
+    def _decision_from_result(
+        self,
+        goal: str,
+        evidence: list[StepEvidence],
+        result: ComputerUseResult,
+    ) -> PlannerDecision:
         focus_step = self._required_browser_focus_step(goal)
         if focus_step is not None:
             return PlannerDecision("steps", steps=(focus_step,))
@@ -734,11 +1037,37 @@ class ChatCompletionsPlanner:
         *,
         context_fn: Callable[[str], str] | None = None,
         intent_confidence_threshold: float = 0.80,
+        on_trace: PlannerTraceSink | None = None,
+        model_name: str = "",
+        provider_name: str = "openai-compatible",
     ) -> None:
         self._complete_fn = complete_fn
         self._capture_fn = capture_fn
         self._context_fn = context_fn
         self._intent_confidence_threshold = intent_confidence_threshold
+        self._on_trace = on_trace
+        self._model_name = model_name
+        self._provider_name = provider_name
+        self._task_id = "task"
+        self._turn_index = 0
+
+    def set_trace_context(
+        self,
+        task_id: str,
+        turn_index: int,
+        on_trace: PlannerTraceSink | None = None,
+    ) -> None:
+        """Bind task/turn metadata and trace sink for the upcoming decision."""
+        self._task_id = task_id
+        self._turn_index = turn_index
+        if on_trace is not None:
+            self._on_trace = on_trace
+
+    def _emit(self, event: PlannerTraceEvent) -> None:
+        if self._on_trace is None:
+            return
+        with contextlib.suppress(Exception):
+            self._on_trace(event)
 
     def decide(
         self,
@@ -749,6 +1078,19 @@ class ChatCompletionsPlanner:
         """Ask the configured model for one next action."""
         capture = self._capture_fn()
         if capture is None:
+            self._emit(
+                PlannerTraceEvent(
+                    task_id=self._task_id,
+                    turn_index=self._turn_index,
+                    phase="error",
+                    goal=goal,
+                    user_answer=user_answer,
+                    model=self._model_name,
+                    provider=self._provider_name,
+                    error="No screenshot available to plan from.",
+                    task_state=TaskState.FAILED.value,
+                )
+            )
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
         memory_context = self._context_fn(goal) if self._context_fn is not None else ""
         prompt = ComputerUsePlanner._build_prompt(
@@ -758,8 +1100,9 @@ class ChatCompletionsPlanner:
             memory_context,
             self._intent_confidence_threshold,
         )
+        full_text = f"{prompt}\n{_ACTION_PROMPT}"
         content: list[dict[str, Any]] = [
-            {"type": "text", "text": f"{prompt}\n{_ACTION_PROMPT}"},
+            {"type": "text", "text": full_text},
             {
                 "type": "image_url",
                 "image_url": {
@@ -768,20 +1111,139 @@ class ChatCompletionsPlanner:
                 },
             },
         ]
+        sent_img = PlannerImageArtifact(
+            label=f"Screen ({capture.width}x{capture.height})",
+            jpeg_bytes=capture.jpeg_bytes,
+            width=capture.width,
+            height=capture.height,
+        )
+        sent_summary = (
+            f"Goal: {compact_text(goal, 90)} | "
+            f"evidence={len(evidence)} step(s) | "
+            f"viewport={capture.width}x{capture.height}"
+        )
+        preview_payload = json.dumps(
+            {
+                "provider": self._provider_name,
+                "model": self._model_name,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": full_text},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": (
+                                        f"<jpeg: {len(capture.jpeg_bytes)} bytes, "
+                                        f"{capture.width}x{capture.height}>"
+                                    )
+                                },
+                            },
+                        ],
+                    }
+                ],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        self._emit(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="sending",
+                goal=goal,
+                user_answer=user_answer,
+                model=self._model_name,
+                provider=self._provider_name,
+                sent_summary=sent_summary,
+                sent_text=full_text,
+                sent_payload_json=preview_payload,
+                sent_images=(sent_img,),
+                task_state=TaskState.PLANNING.value,
+            )
+        )
+        t0 = time.monotonic()
         try:
             raw = self._complete_fn([{"role": "user", "content": content}])
         except Exception as exc:
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            self._emit(
+                PlannerTraceEvent(
+                    task_id=self._task_id,
+                    turn_index=self._turn_index,
+                    phase="error",
+                    goal=goal,
+                    user_answer=user_answer,
+                    model=self._model_name,
+                    provider=self._provider_name,
+                    sent_summary=sent_summary,
+                    sent_text=full_text,
+                    sent_payload_json=preview_payload,
+                    sent_images=(sent_img,),
+                    received_short=compact_text(str(exc), 160),
+                    received_raw=str(exc),
+                    decision_kind="needs_user",
+                    decision_summary=f"I couldn't reach the planner: {exc}",
+                    question="Should I retry the task?",
+                    options=("retry", "cancel"),
+                    task_state=TaskState.WAITING_FOR_USER.value,
+                    latency_ms=latency_ms,
+                    error=str(exc),
+                )
+            )
             return PlannerDecision(
                 "needs_user",
                 summary=f"I couldn't reach the planner: {exc}",
                 question="Should I retry the task?",
                 options=("retry", "cancel"),
             )
-        return parse_planner_reply(
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        decision = parse_planner_reply(
             raw,
             goal=goal,
             intent_confidence_threshold=self._intent_confidence_threshold,
         )
+        actions = tuple(
+            PlannerActionTrace(
+                tool=s.tool,
+                args=dict(s.args),
+                expect=s.expect,
+                status="planned",
+            )
+            for s in decision.steps
+        )
+        step_summary = ", ".join(f"{s.tool}({s.args})" for s in decision.steps)
+        self._emit(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="planned",
+                goal=goal,
+                user_answer=user_answer,
+                model=self._model_name,
+                provider=self._provider_name,
+                sent_summary=sent_summary,
+                sent_text=full_text,
+                sent_payload_json=preview_payload,
+                sent_images=(sent_img,),
+                thinking_short=compact_text(decision.summary or raw, 160),
+                thinking_full=decision.summary or raw,
+                received_short=(
+                    f"{decision.kind.upper()}: "
+                    f"{step_summary or compact_text(decision.summary, 140)}"
+                ),
+                received_raw=raw,
+                decision_kind=decision.kind,
+                decision_summary=decision.summary,
+                question=decision.question,
+                options=decision.options,
+                actions=actions,
+                task_state=TaskState.PLANNING.value,
+                latency_ms=latency_ms,
+            )
+        )
+        return decision
 
 
 def build_complete_fn(

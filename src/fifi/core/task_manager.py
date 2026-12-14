@@ -7,10 +7,12 @@ responsive, so `TaskManager` owns at most one loop on a daemon thread and answer
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable
 
+from fifi.core.planner_trace import PlannerTraceEvent, PlannerTraceSink
 from fifi.core.task_loop import (
     Planner,
     StepExecutor,
@@ -35,6 +37,7 @@ class TaskManager:
         max_steps: int = 24,
         max_replans: int = 6,
         log: Callable[[str], None] | None = None,
+        on_trace: PlannerTraceSink | None = None,
     ) -> None:
         self._planner_factory = planner_factory
         self._executor = executor
@@ -42,6 +45,9 @@ class TaskManager:
         self._max_replans = max_replans
         self._log = log or (lambda _message: None)
         self._lock = threading.Lock()
+        self._trace_listeners: list[PlannerTraceSink] = []
+        if on_trace is not None:
+            self._trace_listeners.append(on_trace)
         self._thread: threading.Thread | None = None
         self._loop: TaskLoop | None = None
         self._result: TaskResult | None = None
@@ -49,6 +55,51 @@ class TaskManager:
         self._task_id = ""
         self._seq = 0
         self._cancel_wanted = False
+
+    def add_trace_listener(self, listener: PlannerTraceSink) -> Callable[[], None]:
+        """Subscribe to live ``PlannerTraceEvent`` notifications and return unsubscribe."""
+        with self._lock:
+            if listener not in self._trace_listeners:
+                self._trace_listeners.append(listener)
+
+        def _unsubscribe() -> None:
+            self.remove_trace_listener(listener)
+
+        return _unsubscribe
+
+    def remove_trace_listener(self, listener: PlannerTraceSink) -> None:
+        """Remove a previously registered trace listener."""
+        with self._lock:
+            if listener in self._trace_listeners:
+                self._trace_listeners.remove(listener)
+
+    @property
+    def is_running(self) -> bool:
+        """Whether a task loop is currently executing."""
+        with self._lock:
+            return self._running_unlocked()
+
+    @property
+    def is_waiting_for_user(self) -> bool:
+        """Whether the latest task paused for user input."""
+        with self._lock:
+            return (
+                not self._running_unlocked()
+                and self._result is not None
+                and self._result.state is TaskState.WAITING_FOR_USER
+            )
+
+    @property
+    def current_task_id(self) -> str:
+        """Identifier of the active or most recent task."""
+        with self._lock:
+            return self._task_id
+
+    def submit_input(self, text: str) -> str:
+        """Resume a paused task or start a new goal from direct user input."""
+        if self.is_waiting_for_user:
+            return self.resume(text)
+        return self.start(text)
 
     # -- public API -------------------------------------------------------
     def start(self, goal: str) -> str:
@@ -74,6 +125,7 @@ class TaskManager:
                 task_id=self._task_id,
                 max_steps=self._max_steps,
                 max_replans=self._max_replans,
+                on_trace=self._dispatch_trace,
             )
             self._loop = loop
             self._goal = cleaned
@@ -151,6 +203,13 @@ class TaskManager:
                 time.sleep(0.05)
 
     # -- internals --------------------------------------------------------
+    def _dispatch_trace(self, event: PlannerTraceEvent) -> None:
+        with self._lock:
+            listeners = list(self._trace_listeners)
+        for listener in listeners:
+            with contextlib.suppress(Exception):
+                listener(event)
+
     def _running_unlocked(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 

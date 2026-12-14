@@ -7,7 +7,7 @@ import io
 import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from PIL import Image
@@ -91,6 +91,25 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
 }
 
 
+def _sanitize_ws_packet(obj: Any) -> Any:
+    """Copy a Live WebSocket JSON packet while replacing huge binary payloads."""
+    if isinstance(obj, dict):
+        sanitized: dict[str, Any] = {}
+        for key, value in obj.items():
+            if (
+                key == "data"
+                and isinstance(value, str)
+                and len(value) > 256
+            ):
+                sanitized[key] = f"<binary: {len(value)} base64 chars>"
+            else:
+                sanitized[key] = _sanitize_ws_packet(value)
+        return sanitized
+    if isinstance(obj, list):
+        return [_sanitize_ws_packet(item) for item in obj]
+    return obj
+
+
 def _connect_live_websocket(api_key: str, timeout_seconds: float) -> Any:
     """Open one authenticated Gemini Live session for a planner turn."""
     from websockets.sync.client import connect
@@ -144,6 +163,53 @@ class ComputerUseResult:
     intent_confidence: int | None = None
     understood_intent: str = ""
     clarification_question: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ComputerUseExchange:
+    """Full request/response telemetry for one Computer Use planner call."""
+
+    result: ComputerUseResult
+    model: str
+    endpoint: str
+    sent_prompt: str
+    sent_payload_json: str
+    sent_image_jpeg: bytes
+    sent_width: int
+    sent_height: int
+    thinking_text: str = ""
+    raw_response_json: str = ""
+    usage_metadata: dict[str, Any] = field(default_factory=dict)
+    latency_ms: float = 0.0
+
+
+class ComputerUseCallError(RuntimeError):
+    """Provider failure that preserves the request/response debug trace."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: str = "",
+        endpoint: str = "",
+        sent_prompt: str = "",
+        sent_payload_json: str = "",
+        sent_image_jpeg: bytes = b"",
+        sent_width: int = 0,
+        sent_height: int = 0,
+        raw_response_json: str = "",
+        latency_ms: float = 0.0,
+    ) -> None:
+        super().__init__(message)
+        self.model = model
+        self.endpoint = endpoint
+        self.sent_prompt = sent_prompt
+        self.sent_payload_json = sent_payload_json
+        self.sent_image_jpeg = sent_image_jpeg
+        self.sent_width = sent_width
+        self.sent_height = sent_height
+        self.raw_response_json = raw_response_json
+        self.latency_ms = latency_ms
 
 
 class GeminiComputerUseProvider:
@@ -211,6 +277,24 @@ class GeminiComputerUseProvider:
         Raises:
             RuntimeError: If the API call fails.
         """
+        return self.plan_action_detailed(
+            screenshot,
+            user_prompt,
+            viewport_width,
+            viewport_height,
+            previous_actions=previous_actions,
+        ).result
+
+    def plan_action_detailed(
+        self,
+        screenshot: bytes | Image.Image,
+        user_prompt: str,
+        viewport_width: int,
+        viewport_height: int,
+        *,
+        previous_actions: list[ComputerUseResult] | None = None,
+    ) -> ComputerUseExchange:
+        """Ask Gemini Live for the next GUI action and return full trace telemetry."""
         if isinstance(screenshot, Image.Image):
             img = screenshot
         else:
@@ -221,7 +305,8 @@ class GeminiComputerUseProvider:
             img = img.resize((1280, new_height), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
         img.convert("RGB").save(buffer, format="JPEG", quality=85, optimize=False)
-        screenshot_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+        jpeg_bytes = buffer.getvalue()
+        screenshot_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
 
         context = ""
         if previous_actions:
@@ -235,70 +320,90 @@ class GeminiComputerUseProvider:
             f"Viewport: {viewport_width}x{viewport_height}. "
             "Choose the single next GUI action, or finish if the task is complete."
         )
+        setup_body: dict[str, Any] = {
+            "setup": {
+                "model": f"models/{self._model}",
+                "generationConfig": {"responseModalities": ["AUDIO"]},
+                "systemInstruction": {
+                    "parts": [
+                        {
+                            "text": (
+                                "You are Fifi's desktop task planner. Inspect the "
+                                "user's task and the latest screenshot, then call "
+                                "plan_action exactly once with one next action. "
+                                "Every call must include intent_confidence "
+                                "(0-100) for how clearly you understood the "
+                                "user's requested outcome, understood_intent as a "
+                                "short restatement, and clarification_question "
+                                "when intent is uncertain. Confidence in "
+                                "coordinates is not intent confidence. When "
+                                "intent_confidence is below the configured "
+                                "threshold, ask for clarification instead of "
+                                "acting. "
+                                "Never claim an action has already been executed. "
+                                "Coordinates must be normalized from 0 to 1000. "
+                                "Treat ordinary navigation and window/tab "
+                                "switching that are necessary for the user's "
+                                "explicit task as authorized; do not ask for "
+                                "permission again to open a named destination. "
+                                "Use ask_user when the screenshot or observed "
+                                "controls show multiple accounts, profiles, "
+                                "identities, or another choice that requires the "
+                                "user's preference or authorization. Describe the "
+                                "visible choices and do not select one for "
+                                "the user. "
+                                "If screenshot and browser context conflict, trust "
+                                "the current screenshot. "
+                                "Use done only when the screenshot proves the task "
+                                "is already complete."
+                            )
+                        }
+                    ]
+                },
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            _PLANNER_FUNCTION_DECLARATION
+                        ]
+                    }
+                ],
+            }
+        }
+        preview_body: dict[str, Any] = {
+            "setup": setup_body["setup"],
+            "realtimeInput": [
+                {
+                    "video": {
+                        "mimeType": "image/jpeg",
+                        "data": (
+                            f"<jpeg: {len(jpeg_bytes)} bytes, "
+                            f"{img.width}x{img.height}>"
+                        ),
+                    }
+                },
+                {"text": prompt},
+            ],
+        }
+        sent_payload_json = json.dumps(preview_body, indent=2, ensure_ascii=False)
         if self._log:
             self._log.log(
                 f"[COMPUTER USE] Live WebSocket model={self._model} "
                 f"environment={self._environment} prompt={user_prompt[:80]!r}"
             )
+        t0 = time.monotonic()
+        packets_received: list[dict[str, Any]] = []
+        thought_parts: list[str] = []
+        text_parts: list[str] = []
+        usage_dict: dict[str, Any] = {}
         try:
             with _connect_live_websocket(self._api_key, self._timeout) as ws:
-                ws.send(
-                    json.dumps(
-                        {
-                            "setup": {
-                                "model": f"models/{self._model}",
-                                "generationConfig": {"responseModalities": ["AUDIO"]},
-                                "systemInstruction": {
-                                    "parts": [
-                                        {
-                                            "text": (
-                                                "You are Fifi's desktop task planner. Inspect the "
-                                                "user's task and the latest screenshot, then call "
-                                                "plan_action exactly once with one next action. "
-                                                "Every call must include intent_confidence "
-                                                "(0-100) for how clearly you understood the "
-                                                "user's requested outcome, understood_intent as a "
-                                                "short restatement, and clarification_question "
-                                                "when intent is uncertain. Confidence in "
-                                                "coordinates is not intent confidence. When "
-                                                "intent_confidence is below the configured "
-                                                "threshold, ask for clarification instead of "
-                                                "acting. "
-                                                "Never claim an action has already been executed. "
-                                                "Coordinates must be normalized from 0 to 1000. "
-                                                "Treat ordinary navigation and window/tab "
-                                                "switching that are necessary for the user's "
-                                                "explicit task as authorized; do not ask for "
-                                                "permission again to open a named destination. "
-                                                "Use ask_user when the screenshot or observed "
-                                                "controls show multiple accounts, profiles, "
-                                                "identities, or another choice that requires the "
-                                                "user's preference or authorization. Describe the "
-                                                "visible choices and do not select one for "
-                                                "the user. "
-                                                "If screenshot and browser context conflict, trust "
-                                                "the current screenshot. "
-                                                "Use done only when the screenshot proves the task "
-                                                "is already complete."
-                                            )
-                                        }
-                                    ]
-                                },
-                                "tools": [
-                                    {
-                                        "functionDeclarations": [
-                                            _PLANNER_FUNCTION_DECLARATION
-                                        ]
-                                    }
-                                ],
-                            }
-                        }
-                    )
-                )
+                ws.send(json.dumps(setup_body))
                 setup_raw = ws.recv(timeout=self._timeout)
                 setup_packet = json.loads(
                     setup_raw.decode("utf-8") if isinstance(setup_raw, bytes) else setup_raw
                 )
+                if isinstance(setup_packet, dict):
+                    packets_received.append(_sanitize_ws_packet(setup_packet))
                 if "setupComplete" not in setup_packet:
                     raise RuntimeError(
                         f"Unexpected Gemini Live planner setup response: "
@@ -326,8 +431,33 @@ class GeminiComputerUseProvider:
                         raise TimeoutError("Timed out waiting for a Gemini Live planner action.")
                     raw = ws.recv(timeout=remaining)
                     packet = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    if isinstance(packet, dict):
+                        packets_received.append(_sanitize_ws_packet(packet))
+                        usage_meta = packet.get("usageMetadata")
+                        if isinstance(usage_meta, dict):
+                            usage_dict.update(usage_meta)
                     if "error" in packet:
                         raise RuntimeError(f"Gemini Live planner error: {packet['error']}")
+
+                    server_content = packet.get("serverContent")
+                    if isinstance(server_content, dict):
+                        model_turn = server_content.get("modelTurn")
+                        parts = (
+                            model_turn.get("parts", [])
+                            if isinstance(model_turn, dict)
+                            else []
+                        )
+                        for part in parts:
+                            if not isinstance(part, dict):
+                                continue
+                            part_text = str(part.get("text") or "").strip()
+                            if not part_text:
+                                continue
+                            if part.get("thought") is True:
+                                thought_parts.append(part_text)
+                            else:
+                                text_parts.append(part_text)
+
                     tool_call = packet.get("toolCall")
                     calls = (
                         tool_call.get("functionCalls", [])
@@ -404,22 +534,58 @@ class GeminiComputerUseProvider:
                                     }
                                 )
                             )
-                        return result
-                    server_content = packet.get("serverContent")
+                        latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                        thinking_chunks = [t for t in thought_parts if t]
+                        if not thinking_chunks and text_parts:
+                            thinking_chunks = [t for t in text_parts if t]
+                        thinking_text = "\n\n".join(thinking_chunks).strip()
+                        return ComputerUseExchange(
+                            result=result,
+                            model=self._model,
+                            endpoint=_LIVE_WS_URI,
+                            sent_prompt=prompt,
+                            sent_payload_json=sent_payload_json,
+                            sent_image_jpeg=jpeg_bytes,
+                            sent_width=img.width,
+                            sent_height=img.height,
+                            thinking_text=thinking_text,
+                            raw_response_json=json.dumps(
+                                packets_received, indent=2, ensure_ascii=False
+                            ),
+                            usage_metadata=usage_dict,
+                            latency_ms=latency_ms,
+                        )
                     if isinstance(server_content, dict) and server_content.get("turnComplete"):
                         raise RuntimeError(
                             "Gemini Live planner completed without calling plan_action."
                         )
         except Exception as exc:
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
             if self._log:
                 self._log.log(
                     f"[COMPUTER USE ERROR] live_websocket_error "
                     f"{type(exc).__name__}: {str(exc)[:400]}"
                 )
-            if isinstance(exc, RuntimeError):
-                raise
-            raise RuntimeError(
-                f"Gemini Live planner error ({type(exc).__name__}): {exc}"
+            msg = (
+                str(exc)
+                if isinstance(exc, RuntimeError)
+                else f"Gemini Live planner error ({type(exc).__name__}): {exc}"
+            )
+            raise ComputerUseCallError(
+                msg,
+                model=self._model,
+                endpoint=_LIVE_WS_URI,
+                sent_prompt=prompt,
+                sent_payload_json=sent_payload_json,
+                sent_image_jpeg=jpeg_bytes,
+                sent_width=img.width,
+                sent_height=img.height,
+                raw_response_json=(
+                    json.dumps(packets_received, indent=2, ensure_ascii=False)
+                    if packets_received
+                    else str(exc)
+                ),
+                latency_ms=latency_ms,
             ) from exc
 
     def _result_from_function_call(

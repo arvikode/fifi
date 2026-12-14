@@ -354,3 +354,21 @@ history.
   retry returned `DONE` with `semantic_chat_active=True` and no actions, confirming the existing
   Chat page without clicking again. A new live Inbox-to-Chat click has not been exercised.
 
+## 25. Add a direct-to-planner debug overlay (`Fifi Planner Debug`)
+- **Decision (2026-12-14):** Provide a dedicated floating overlay (`PlannerDebugWindow`, runnable
+  standalone via `fifi planner-debug` / `launch_fifi_planner_debug.bat` or alongside Fifi via
+  `fifi run --planner-debug` / tray toggle) that submits typed user instructions directly to
+  `TaskManager.submit_input()` without microphone capture, STT, or TTS. Instrument `TaskLoop`,
+  `TaskManager`, `ComputerUsePlanner`, `ChatCompletionsPlanner`, `GeminiComputerUseProvider`, and
+  `HarnessStepExecutor` with `PlannerTraceEvent` telemetry, exposed through a `Short | Long` view
+  toggle (including inline clickable input and post-action screenshot thumbnails) and a local IPC
+  pipe (`fifi-planner-debug-trace`).
+- **Why:** Separating Live voice I/O from the planner-harness boundary lets us inspect exact
+  screenshots, prompts, model thinking/intent metadata, raw responses, and `[VERIFIED]`/`[VERIFY]`
+  harness outcomes turn by turn, and allows external or human-driven planners to drive `FifiHarness`
+  while observing live visual feedback. Unlike `OverlayWindow`, `PlannerDebugWindow` omits
+  `WindowDoesNotAcceptFocus` so keyboard typing works directly, while retaining capture exclusion
+  (`WDA_EXCLUDEFROMCAPTURE` + `register_own_hwnd`).
+- **Validation:** Covered by `tests/test_planner_debug.py` (`verify.py` offscreen pytest + `ruff` +
+  `mypy --strict`).
+

@@ -8,9 +8,18 @@ going until the task is done, needs the user, or runs out of budget.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
+
+from fifi.core.planner_trace import (
+    PlannerActionTrace,
+    PlannerImageArtifact,
+    PlannerTraceEvent,
+    PlannerTraceSink,
+    compact_text,
+)
 
 
 class TaskState(Enum):
@@ -49,6 +58,10 @@ class StepEvidence:
     output: str = ""
     world_summary: str = ""
     attempts: int = 1
+    screenshot_jpeg: bytes | None = None
+    screenshot_width: int = 0
+    screenshot_height: int = 0
+    duration_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +122,20 @@ class Planner(Protocol):
         ...
 
 
+@runtime_checkable
+class TraceablePlanner(Protocol):
+    """Optional hook allowing a planner to stream live debug trace events."""
+
+    def set_trace_context(
+        self,
+        task_id: str,
+        turn_index: int,
+        on_trace: PlannerTraceSink | None = None,
+    ) -> None:
+        """Bind the active task/turn metadata and optional trace sink."""
+        ...
+
+
 class StepExecutor(Protocol):
     """Runs exactly one step and reports verified evidence."""
 
@@ -128,17 +155,20 @@ class TaskLoop:
         task_id: str = "task",
         max_steps: int = 24,
         max_replans: int = 6,
+        on_trace: PlannerTraceSink | None = None,
     ) -> None:
         self._planner = planner
         self._executor = executor
         self._task_id = task_id
         self._max_steps = max_steps
         self._max_replans = max_replans
+        self._on_trace = on_trace
         self._goal = ""
         self._evidence: list[StepEvidence] = []
         self._decision: PlannerDecision | None = None
         self._steps_run = 0
         self._replans = 0
+        self._turn_index = 0
         self._cancel_requested = False
 
     @property
@@ -152,15 +182,35 @@ class TaskLoop:
         self._evidence = []
         self._steps_run = 0
         self._replans = 0
+        self._turn_index = 0
         self._cancel_requested = False
-        self._decision = self._planner.decide(goal, [], None)
+        self._emit_trace(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=0,
+                phase="task_started",
+                goal=goal,
+                task_state=TaskState.PLANNING.value,
+            )
+        )
+        self._decision = self._decide(goal, [], None)
         return self._drive()
 
     def resume(self, user_answer: str) -> TaskResult:
         """Continue a task that was waiting for the user's answer."""
         if self._decision is None or self._decision.kind != "needs_user":
             raise RuntimeError("no task is waiting for a user answer")
-        self._decision = self._planner.decide(self._goal, self._evidence, user_answer)
+        self._emit_trace(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="task_started",
+                goal=self._goal,
+                user_answer=user_answer,
+                task_state=TaskState.PLANNING.value,
+            )
+        )
+        self._decision = self._decide(self._goal, self._evidence, user_answer)
         return self._drive()
 
     def cancel(self, reason: str = "Cancelled by user.") -> TaskResult:
@@ -186,6 +236,58 @@ class TaskLoop:
         )
 
     # -- internals -------------------------------------------------------
+    def _emit_trace(self, event: PlannerTraceEvent) -> None:
+        if self._on_trace is None:
+            return
+        with contextlib.suppress(Exception):
+            self._on_trace(event)
+
+    def _decide(
+        self,
+        goal: str,
+        evidence: list[StepEvidence],
+        user_answer: str | None,
+    ) -> PlannerDecision:
+        self._turn_index += 1
+        if isinstance(self._planner, TraceablePlanner):
+            self._planner.set_trace_context(
+                self._task_id,
+                self._turn_index,
+                self._on_trace,
+            )
+        decision = self._planner.decide(goal, evidence, user_answer)
+        if not isinstance(self._planner, TraceablePlanner):
+            actions = tuple(
+                PlannerActionTrace(
+                    tool=step.tool,
+                    args=dict(step.args),
+                    expect=step.expect,
+                    status="planned",
+                )
+                for step in decision.steps
+            )
+            self._emit_trace(
+                PlannerTraceEvent(
+                    task_id=self._task_id,
+                    turn_index=self._turn_index,
+                    phase="planned",
+                    goal=goal,
+                    user_answer=user_answer,
+                    sent_summary=f"Goal: {compact_text(goal, 120)} | evidence={len(evidence)}",
+                    thinking_short=compact_text(decision.summary, 160),
+                    thinking_full=decision.summary,
+                    received_short=f"{decision.kind}: {compact_text(decision.summary, 140)}",
+                    received_raw=decision.summary,
+                    decision_kind=decision.kind,
+                    decision_summary=decision.summary,
+                    question=decision.question,
+                    options=decision.options,
+                    actions=actions,
+                    task_state=TaskState.PLANNING.value,
+                )
+            )
+        return decision
+
     def _drive(self) -> TaskResult:
         while True:
             if self._cancel_requested:
@@ -231,9 +333,62 @@ class TaskLoop:
                         "or tell me which control to use.",
                         ("retry", "cancel"),
                     )
+                self._emit_trace(
+                    PlannerTraceEvent(
+                        task_id=self._task_id,
+                        turn_index=self._turn_index,
+                        phase="action_started",
+                        goal=self._goal,
+                        actions=(
+                            PlannerActionTrace(
+                                tool=step.tool,
+                                args=dict(step.args),
+                                expect=step.expect,
+                                status="running",
+                            ),
+                        ),
+                        task_state=TaskState.RUNNING.value,
+                    )
+                )
                 evidence = self._executor.execute(step)
                 self._evidence.append(evidence)
                 self._steps_run += 1
+                after_image = (
+                    PlannerImageArtifact(
+                        label=f"After {step.tool}",
+                        jpeg_bytes=evidence.screenshot_jpeg,
+                        width=evidence.screenshot_width,
+                        height=evidence.screenshot_height,
+                    )
+                    if evidence.screenshot_jpeg
+                    else None
+                )
+                self._emit_trace(
+                    PlannerTraceEvent(
+                        task_id=self._task_id,
+                        turn_index=self._turn_index,
+                        phase="action_finished",
+                        goal=self._goal,
+                        received_short=compact_text(evidence.output, 160),
+                        received_raw=evidence.output,
+                        actions=(
+                            PlannerActionTrace(
+                                tool=step.tool,
+                                args=dict(step.args),
+                                expect=step.expect,
+                                status="ok" if evidence.ok else "failed",
+                                ok=evidence.ok,
+                                output=evidence.output,
+                                world_summary=evidence.world_summary,
+                                attempts=evidence.attempts,
+                                duration_ms=evidence.duration_ms,
+                                after_image=after_image,
+                            ),
+                        ),
+                        task_state=TaskState.VERIFYING.value,
+                        latency_ms=evidence.duration_ms,
+                    )
+                )
                 if not evidence.ok:
                     failed = True
                     self._replans += 1
@@ -242,10 +397,10 @@ class TaskLoop:
                             TaskState.FAILED,
                             f"Gave up after {self._replans} re-plans: {evidence.output[:160]}",
                         )
-                    self._decision = self._planner.decide(self._goal, self._evidence, None)
+                    self._decision = self._decide(self._goal, self._evidence, None)
                     break
             if not failed:
-                self._decision = self._planner.decide(self._goal, self._evidence, None)
+                self._decision = self._decide(self._goal, self._evidence, None)
 
     def _repeats_successful_click(self, step: ActionStep) -> bool:
         """Block a repeated click after only read-only inspections intervened."""
@@ -328,7 +483,7 @@ class TaskLoop:
         question: str = "",
         options: tuple[str, ...] = (),
     ) -> TaskResult:
-        return TaskResult(
+        res = TaskResult(
             self._task_id,
             state,
             summary,
@@ -336,3 +491,16 @@ class TaskLoop:
             options,
             evidence=list(self._evidence),
         )
+        self._emit_trace(
+            PlannerTraceEvent(
+                task_id=self._task_id,
+                turn_index=self._turn_index,
+                phase="task_finished",
+                goal=self._goal,
+                decision_summary=summary,
+                question=question,
+                options=options,
+                task_state=state.value,
+            )
+        )
+        return res

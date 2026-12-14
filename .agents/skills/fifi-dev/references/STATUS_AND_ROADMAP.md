@@ -58,8 +58,10 @@ LLM/STT/TTS inference.
   prints the session-log path. Debug recordings also include redacted `grounding_debug` events
   for DOM/UIA/world-graph lookup, coordinate refinement, actual click coordinates, and visible
   post-click changes, correlated by a per-attempt trace ID.
-- **UI:** `PySide6-Essentials` overlay (`WS_EX_NOACTIVATE`, excluded from capture) plus tray, and
-  optional CPU-only MediaPipe gestures (off by default).
+- **UI:** `PySide6-Essentials` overlay (`WS_EX_NOACTIVATE`, excluded from capture) plus tray,
+  `Fifi Planner Debug` focusable overlay (`fifi planner-debug` / `--planner-debug`, excluded from
+  capture) with `Short | Long` output toggle, inline clickable screenshots, and local trace pipe
+  (`fifi-planner-debug-trace`), and optional CPU-only MediaPipe gestures (off by default).
 
 ### Verification
 - `ruff check src tests`
@@ -258,3 +260,10 @@ Required verification passes: Ruff, strict mypy, and 214 tests. A live task run 
 `DONE`, with `semantic_chat_active=True` and zero actions because Chat was already open. This
 confirms completion detection on the current Chat page, but does not yet verify a fresh
 Inbox-to-Chat click after the target-selection fix.
+
+### Fifi Planner Debug overlay integrated (2026-12-14)
+- Added `fifi.core.planner_trace`, `fifi.ui.planner_debug.PlannerDebugWindow`,
+  `FifiPlannerDebugApp` (`fifi planner-debug` / `launch_fifi_planner_debug.bat`), `fifi run
+  --planner-debug`, and tray toggle so typed prompts route directly into `TaskManager` -> planner
+  -> `FifiHarness` (bypassing Live voice/TTS), with `Short | Long` toggle, inline screenshot
+  thumbnails, and `QLocalServer` pipe streaming.

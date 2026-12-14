@@ -12,7 +12,7 @@ from typing import Literal
 
 from fifi.audio.capture import list_input_devices
 from fifi.config import FifiConfig
-from fifi.core.app import FifiDesktopApp
+from fifi.core.app import FifiDesktopApp, FifiPlannerDebugApp
 from fifi.core.improvement import ImprovementStore
 from fifi.core.recorder import default_recordings_root, load_latest_session_events
 from fifi.core.vault import DpapiCipher, PiiVault, VaultCipher, default_vault_paths
@@ -42,6 +42,26 @@ def _build_parser() -> argparse.ArgumentParser:
         "--headless",
         action="store_true",
         help="Run without the desktop overlay (testing only).",
+    )
+    run_p.add_argument(
+        "--planner-debug",
+        action="store_true",
+        help="Open the Fifi Planner Debug overlay alongside Fifi.",
+    )
+
+    pdbg_p = sub.add_parser(
+        "planner-debug",
+        help="Launch the standalone Fifi Planner Debug overlay (text directly to planner).",
+    )
+    pdbg_p.add_argument(
+        "--long",
+        action="store_true",
+        help="Start with Long-form output enabled instead of Short-form.",
+    )
+    pdbg_p.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without showing desktop windows (testing only).",
     )
 
     mon_p = sub.add_parser("monitor", help="Inspect the latest session event log.")
@@ -362,9 +382,14 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_redact([Path(p) for p in args.paths])
     if args.command == "eval":
         return _cmd_eval(Path(args.scenarios))
+    if args.command == "planner-debug":
+        return FifiPlannerDebugApp(config, verbose=bool(args.long)).run(
+            headless=bool(args.headless)
+        )
 
     headless = False
     debug_mode = bool(config.debug)
+    planner_debug = False
     if args.command == "run":
         if args.mode is not None:
             mode: Literal["wake_word", "continuous", "push_to_talk"] = args.mode
@@ -372,8 +397,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.debug:
             debug_mode = True
         headless = bool(args.headless)
+        planner_debug = bool(args.planner_debug)
 
-    return FifiDesktopApp(config, debug=debug_mode).run(headless=headless)
+    return FifiDesktopApp(
+        config,
+        debug=debug_mode,
+        planner_debug=planner_debug,
+    ).run(headless=headless)
 
 
 if __name__ == "__main__":

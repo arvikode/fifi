@@ -3697,6 +3697,7 @@ class HarnessStepExecutor:
 
     def execute(self, step: ActionStep) -> StepEvidence:
         """Execute one step and report whether the outcome looks verified."""
+        started = time.monotonic()
         required_foreground = step.required_foreground.strip()
         if required_foreground:
             foreground = self._harness.foreground_process_name().lower()
@@ -3718,6 +3719,10 @@ class HarnessStepExecutor:
                             "before the planned action; action not executed.]"
                         ),
                         world_summary=self._harness.world_summary(),
+                        screenshot_jpeg=focus_outcome.screenshot_jpeg,
+                        screenshot_width=focus_outcome.screenshot_width,
+                        screenshot_height=focus_outcome.screenshot_height,
+                        duration_ms=round((time.monotonic() - started) * 1000.0, 1),
                     )
         outcome = self._harness.execute_tool(step.tool, dict(step.args))
         return StepEvidence(
@@ -3725,4 +3730,8 @@ class HarnessStepExecutor:
             ok=not _looks_like_failure(outcome.text),
             output=outcome.text,
             world_summary=self._harness.world_summary(),
+            screenshot_jpeg=outcome.screenshot_jpeg,
+            screenshot_width=outcome.screenshot_width,
+            screenshot_height=outcome.screenshot_height,
+            duration_ms=round((time.monotonic() - started) * 1000.0, 1),
         )

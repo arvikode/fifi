@@ -29,6 +29,7 @@ class FifiTray(QSystemTrayIcon):
     toggle_mute_requested = Signal()
     toggle_gestures_requested = Signal()
     toggle_overlay_requested = Signal()
+    toggle_planner_debug_requested = Signal()
     quit_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -51,6 +52,10 @@ class FifiTray(QSystemTrayIcon):
         overlay_action = QAction("Show / Hide Overlay", menu)
         overlay_action.triggered.connect(self.toggle_overlay_requested.emit)
         menu.addAction(overlay_action)
+
+        planner_debug_action = QAction("Show / Hide Planner Debug", menu)
+        planner_debug_action.triggered.connect(self.toggle_planner_debug_requested.emit)
+        menu.addAction(planner_debug_action)
 
         menu.addSeparator()
         quit_action = QAction("Quit Fifi", menu)

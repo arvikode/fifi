@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
     from fifi.tools.mcp_bridge import MCPToolBridge
 from fifi.ui.overlay import OverlayWindow
+from fifi.ui.planner_debug import PlannerDebugWindow
 from fifi.ui.tray import FifiTray
 from fifi.vision import (
     GestureObservation,
@@ -74,184 +76,378 @@ _MODES: tuple[Literal["wake_word", "continuous", "push_to_talk"], ...] = (
 )
 
 
+def _build_planner_context(
+    *,
+    config: FifiConfig,
+    harness: FifiHarness,
+    mcp_bridge: MCPToolBridge | None,
+    memory: UserMemoryStore,
+    episodic: EpisodicMemoryStore,
+    skills: SkillKnowledgeStore,
+    log: SessionLogger,
+    goal: str,
+) -> str:
+    parts: list[str] = []
+    screen_context = harness.planner_screen_context()
+    if screen_context.strip():
+        parts.append(
+            "LIVE ACCESSIBILITY OBSERVATION (current foreground window):\n"
+            f"{screen_context}"
+        )
+    foreground = harness.foreground_process_name().lower()
+    target_browser = config.mcp.playwright_browser.lower()
+    if (
+        mcp_bridge is not None
+        and mcp_bridge.playwright_enabled
+        and target_browser in foreground
+        and mcp_bridge.playwright_active
+    ):
+        try:
+            browser_context = mcp_bridge.refresh_browser_context(force=False)
+        except Exception as exc:
+            log.log(f"[FIFI BROWSER] Planner context refresh failed: {exc}")
+            browser_context = {}
+        if browser_context:
+            parts.append(
+                "LIVE BROWSER STATE (Playwright observation): "
+                + json.dumps(browser_context, ensure_ascii=True)[:1100]
+            )
+        else:
+            log.log(
+                "[FIFI BROWSER] Playwright is active but no page context was "
+                "available to the task planner."
+            )
+            parts.append(
+                "BROWSER OBSERVATION: the active Playwright session has no page "
+                "context; do not assume the requested page or control is open."
+            )
+    elif target_browser in foreground:
+        parts.append(
+            "BROWSER OBSERVATION: Playwright is not attached to the visible "
+            "browser. Use the screenshot and live accessibility observation; do "
+            "not treat a separate managed browser page as the visible window."
+        )
+    with contextlib.suppress(Exception):
+        parts.append(memory.render_prompt_context())
+    with contextlib.suppress(Exception):
+        parts.append(episodic.render_prompt_context(goal))
+    with contextlib.suppress(Exception):
+        parts.append(skills.select_prompt_context(goal, max_chars=500))
+    return "\n".join(part for part in parts if part.strip())[:2200]
+
+
+def _build_task_manager(
+    *,
+    config: FifiConfig,
+    harness: FifiHarness,
+    mcp_bridge: MCPToolBridge | None,
+    computer_use: GeminiComputerUseProvider | None,
+    memory: UserMemoryStore,
+    episodic: EpisodicMemoryStore,
+    skills: SkillKnowledgeStore,
+    log: SessionLogger,
+) -> TaskManager | None:
+    """Create the background TaskManager from configured CU or chat planner."""
+    from collections.abc import Callable
+
+    from fifi.core.cu_planner import (
+        PLANNER_PROVIDERS,
+        CaptureLike,
+        ChatCompletionsPlanner,
+        ComputerUsePlanner,
+        build_complete_fn,
+    )
+    from fifi.core.task_loop import Planner
+    from fifi.tools.fifi_harness import HarnessStepExecutor
+
+    def _capture_for_planner() -> CaptureLike | None:
+        return harness.capture_screen()
+
+    def _planner_context(goal: str) -> str:
+        return _build_planner_context(
+            config=config,
+            harness=harness,
+            mcp_bridge=mcp_bridge,
+            memory=memory,
+            episodic=episodic,
+            skills=skills,
+            log=log,
+            goal=goal,
+        )
+
+    provider_name = config.computer_use.provider.strip().lower()
+    planner_factory: Callable[[], Planner] | None = None
+    if provider_name == "gemini" and computer_use is not None:
+        planner_provider = computer_use
+
+        def _make_gemini_planner() -> Planner:
+            return ComputerUsePlanner(
+                planner_provider,
+                _capture_for_planner,
+                context_fn=_planner_context,
+                foreground_fn=harness.foreground_process_name,
+                foreground_title_fn=harness.foreground_window_title,
+                gmail_chat_active_fn=harness.gmail_chat_active_state,
+                target_browser=config.mcp.playwright_browser,
+                intent_confidence_threshold=config.computer_use.intent_confidence_threshold,
+                model_name=config.computer_use.model,
+                provider_name="gemini",
+            )
+
+        planner_factory = _make_gemini_planner
+    elif provider_name in PLANNER_PROVIDERS and config.computer_use.api_key:
+        provider_spec = PLANNER_PROVIDERS[provider_name]
+        complete_fn = build_complete_fn(
+            provider_spec,
+            config.computer_use.api_key,
+            timeout=config.computer_use.timeout_seconds,
+        )
+
+        def _make_chat_planner() -> Planner:
+            return ChatCompletionsPlanner(
+                complete_fn,
+                _capture_for_planner,
+                context_fn=_planner_context,
+                intent_confidence_threshold=config.computer_use.intent_confidence_threshold,
+                model_name=provider_spec.model,
+                provider_name=provider_spec.name,
+            )
+
+        planner_factory = _make_chat_planner
+
+    if planner_factory is None:
+        return None
+
+    manager = TaskManager(
+        planner_factory,
+        HarnessStepExecutor(harness),
+        log=log.log,
+    )
+    harness.attach_task_manager(manager)
+    log.log(f"[FIFI TASK] Planner ready ({config.computer_use.model}).")
+    return manager
+
+
+def _wire_planner_debug_window(
+    window: PlannerDebugWindow,
+    task_manager: TaskManager | None,
+    harness: FifiHarness,
+) -> None:
+    """Connect direct text input, cancel, trace events, and HWND exclusion."""
+    if task_manager is not None:
+        task_manager.add_trace_listener(window.trace_signal.emit)
+
+    def _on_prompt(text: str) -> None:
+        if task_manager is None:
+            window.append_system_note(
+                "No planner is configured. Set VOICE_API_KEY or COMPUTER_USE_API_KEY in .env."
+            )
+            return
+        msg = task_manager.submit_input(text)
+        if (
+            msg.startswith(("I couldn't", "No task", "Tell me"))
+            or "is still running" in msg
+        ):
+            window.append_system_note(msg)
+
+    def _on_cancel() -> None:
+        if task_manager is not None:
+            msg = task_manager.cancel()
+            window.append_system_note(msg)
+
+    window.prompt_submitted.connect(_on_prompt)
+    window.cancel_requested.connect(_on_cancel)
+    with contextlib.suppress(Exception):
+        harness.register_own_hwnd(int(window.winId()))
+
+
+def _init_computer_use(
+    config: FifiConfig, log: SessionLogger
+) -> GeminiComputerUseProvider | None:
+    if not config.computer_use.enabled:
+        return None
+    cu_key = config.computer_use.api_key or config.live.api_key
+    if not cu_key:
+        return None
+    try:
+        from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
+
+        cu = GeminiComputerUseProvider(
+            api_key=cu_key,
+            model=config.computer_use.model,
+            environment=config.computer_use.environment,
+            safety_policy=config.computer_use.safety_policy,
+            log=log,
+            timeout_seconds=config.computer_use.timeout_seconds,
+        )
+        log.log(f"[FIFI COMPUTER USE] Initialized {config.computer_use.model}")
+        return cu
+    except Exception as exc:
+        log.log(f"[FIFI COMPUTER USE] Init failed: {exc}")
+        return None
+
+
+@dataclass(slots=True)
+class _CoreRuntime:
+    """Shared local stores, harness, world-state watcher, and task manager."""
+
+    memory: UserMemoryStore
+    skills: SkillKnowledgeStore
+    notes: NoteManager
+    improvements: ImprovementStore
+    episodic: EpisodicMemoryStore
+    vault: PiiVault
+    audio_meter: WindowsAudioMeter
+    mcp_bridge: MCPToolBridge | None
+    cua_bridge: CuaDriverBridge
+    world_state: WorldStateTracker
+    win_events: WinEventWatcher
+    harness: FifiHarness
+    computer_use: GeminiComputerUseProvider | None
+    task_manager: TaskManager | None
+
+    def close(self) -> None:
+        self.win_events.stop()
+        if self.task_manager is not None:
+            self.task_manager.cancel()
+        self.harness.close()
+        if self.mcp_bridge is not None:
+            self.mcp_bridge.close()
+        self.episodic.close()
+        self.vault.lock()
+
+
+def _build_core_runtime(
+    config: FifiConfig,
+    log: SessionLogger,
+    recorder: SessionRecorder | None = None,
+) -> _CoreRuntime:
+    memory = UserMemoryStore(path=config.memory_path)
+    local_app_data = Path(
+        os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+    )
+    fifi_dir = local_app_data / "fifi"
+    skills = SkillKnowledgeStore(user_dir=fifi_dir / "skills")
+    notes = NoteManager(notes_dir=fifi_dir / "notes")
+    improvements = ImprovementStore(path=fifi_dir / "improvement_queue.jsonl")
+    episodic = EpisodicMemoryStore(fifi_dir / "episodes.db")
+    vault = PiiVault(
+        fifi_dir / "vault.json",
+        DpapiCipher(),
+        audit_path=fifi_dir / "vault.audit.jsonl",
+        consent=SessionConsent(message_box_consent),
+    )
+    with contextlib.suppress(Exception):
+        vault.unlock()
+
+    audio_meter = WindowsAudioMeter()
+    from fifi.tools.mcp_bridge import MCPToolBridge
+
+    mcp_bridge: MCPToolBridge | None = (
+        MCPToolBridge(config.mcp) if config.mcp.enabled else None
+    )
+    cua_bridge = CuaDriverBridge(enabled=True)
+    world_state = WorldStateTracker()
+
+    def _on_win_event(_kind: str, hwnd: int) -> None:
+        world_state.mark_dirty()
+        if hwnd:
+            world_state.invalidate_window(hwnd)
+
+    win_events = WinEventWatcher(_on_win_event)
+    harness = FifiHarness(
+        mcp_bridge=mcp_bridge,
+        safety=config.safety,
+        memory=memory,
+        notes=notes,
+        skills=skills,
+        improvements=improvements,
+        audio_meter=audio_meter,
+        search_engine=config.mcp.search_engine,
+        live_api_key=config.live.api_key,
+        vision_model=config.live.vision_model,
+        cua_bridge=cua_bridge,
+        episodic=episodic,
+        vault=vault,
+        world_state=world_state,
+        recorder=recorder,
+    )
+    computer_use = _init_computer_use(config, log)
+    task_manager = _build_task_manager(
+        config=config,
+        harness=harness,
+        mcp_bridge=mcp_bridge,
+        computer_use=computer_use,
+        memory=memory,
+        episodic=episodic,
+        skills=skills,
+        log=log,
+    )
+    return _CoreRuntime(
+        memory=memory,
+        skills=skills,
+        notes=notes,
+        improvements=improvements,
+        episodic=episodic,
+        vault=vault,
+        audio_meter=audio_meter,
+        mcp_bridge=mcp_bridge,
+        cua_bridge=cua_bridge,
+        world_state=world_state,
+        win_events=win_events,
+        harness=harness,
+        computer_use=computer_use,
+        task_manager=task_manager,
+    )
+
+
 class FifiDesktopApp:
     """Runs the Fifi HUD and voice agent with 3-tier automation."""
 
-    def __init__(self, config: FifiConfig, *, debug: bool | None = None) -> None:
+    def __init__(
+        self,
+        config: FifiConfig,
+        *,
+        debug: bool | None = None,
+        planner_debug: bool = False,
+    ) -> None:
         self._config = config
         self._debug = bool(config.debug if debug is None else debug)
+        self._planner_debug = bool(planner_debug)
         self._bus = EventBus()
         self._log = SessionLogger()
         self._recorder = SessionRecorder(enabled=self._debug)
         self._overlay: OverlayWindow | None = None
+        self._planner_debug_win: PlannerDebugWindow | None = None
 
-        self._memory = UserMemoryStore(path=config.memory_path)
-
-        local_app_data = Path(
-            os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-        )
-        fifi_dir = local_app_data / "fifi"
-        self._skills = SkillKnowledgeStore(user_dir=fifi_dir / "skills")
-        self._notes = NoteManager(notes_dir=fifi_dir / "notes")
-        self._improvements = ImprovementStore(path=fifi_dir / "improvement_queue.jsonl")
-        self._episodic = EpisodicMemoryStore(fifi_dir / "episodes.db")
-        self._vault = PiiVault(
-            fifi_dir / "vault.json",
-            DpapiCipher(),
-            audit_path=fifi_dir / "vault.audit.jsonl",
-            consent=SessionConsent(message_box_consent),
-        )
-        with contextlib.suppress(Exception):
-            self._vault.unlock()
-
-        self._audio_meter = WindowsAudioMeter()
+        core = _build_core_runtime(config, self._log, self._recorder)
+        self._core = core
+        self._memory = core.memory
+        self._skills = core.skills
+        self._notes = core.notes
+        self._improvements = core.improvements
+        self._episodic = core.episodic
+        self._vault = core.vault
+        self._audio_meter = core.audio_meter
         self._speaker_verifier = SpeakerVerifier()
         self._mic = MicStream(
             sample_rate=config.audio.sample_rate,
             chunk_samples=config.audio.chunk_samples,
             device_index=config.audio.device_index,
         )
-        from fifi.tools.mcp_bridge import MCPToolBridge
-
-        self._mcp_bridge: MCPToolBridge | None = (
-            MCPToolBridge(config.mcp) if config.mcp.enabled else None
-        )
-        self._cua_bridge = CuaDriverBridge(enabled=True)
+        self._mcp_bridge = core.mcp_bridge
+        self._cua_bridge = core.cua_bridge
         self._screen = ScreenAwarenessEngine(
             browser_reader=(
                 self._mcp_bridge.capture_browser_context if self._mcp_bridge else None
             ),
             poll_interval_sec=0.9,
         )
-        self._world_state = WorldStateTracker()
-        self._win_events = WinEventWatcher(
-            lambda kind, hwnd: self._on_win_event(kind, hwnd)
-        )
-        self._fifi_harness = FifiHarness(
-            mcp_bridge=self._mcp_bridge,
-            safety=config.safety,
-            memory=self._memory,
-            notes=self._notes,
-            skills=self._skills,
-            improvements=self._improvements,
-            audio_meter=self._audio_meter,
-            search_engine=config.mcp.search_engine,
-            live_api_key=config.live.api_key,
-            vision_model=config.live.vision_model,
-            cua_bridge=self._cua_bridge,
-            episodic=self._episodic,
-            vault=self._vault,
-            world_state=self._world_state,
-            recorder=self._recorder,
-        )
-
-        # Initialize Computer Use provider (Phase 1 + 2)
-        self._computer_use: GeminiComputerUseProvider | None = None
-        if config.computer_use.enabled and config.live.api_key:
-            try:
-                from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
-
-                self._computer_use = GeminiComputerUseProvider(
-                    api_key=config.live.api_key,
-                    model=config.computer_use.model,
-                    environment=config.computer_use.environment,
-                    safety_policy=config.computer_use.safety_policy,
-                    log=self._log,
-                    timeout_seconds=config.computer_use.timeout_seconds,
-                )
-                self._log.log(f"[FIFI COMPUTER USE] Initialized {config.computer_use.model}")
-            except Exception as e:
-                self._log.log(f"[FIFI COMPUTER USE] Init failed: {e}")
-                self._computer_use = None
-
-        # Background task runner: Planner/Executor pair exposed as Live tools.
-        # The planner shares the Live model for now; a dedicated Computer Use
-        # model can be configured later without changing the architecture.
-        self._task_manager: TaskManager | None = None
-        if self._computer_use is not None:
-            from fifi.core.cu_planner import CaptureLike, ComputerUsePlanner
-            from fifi.tools.fifi_harness import HarnessStepExecutor
-
-            planner_provider = self._computer_use
-
-            def _capture_for_planner() -> CaptureLike | None:
-                return self._fifi_harness.capture_screen()
-
-            def _planner_context(goal: str) -> str:
-                parts: list[str] = []
-                screen_context = self._fifi_harness.planner_screen_context()
-                if screen_context.strip():
-                    parts.append(
-                        "LIVE ACCESSIBILITY OBSERVATION (current foreground window):\n"
-                        f"{screen_context}"
-                    )
-                foreground = self._fifi_harness.foreground_process_name().lower()
-                target_browser = config.mcp.playwright_browser.lower()
-                if (
-                    self._mcp_bridge is not None
-                    and self._mcp_bridge.playwright_enabled
-                    and target_browser in foreground
-                    and self._mcp_bridge.playwright_active
-                ):
-                    try:
-                        browser_context = self._mcp_bridge.refresh_browser_context(
-                            force=False
-                        )
-                    except Exception as exc:
-                        self._log.log(
-                            f"[FIFI BROWSER] Planner context refresh failed: {exc}"
-                        )
-                        browser_context = {}
-                    if browser_context:
-                        parts.append(
-                            "LIVE BROWSER STATE (Playwright observation): "
-                            + json.dumps(browser_context, ensure_ascii=True)[:1100]
-                        )
-                    else:
-                        self._log.log(
-                            "[FIFI BROWSER] Playwright is active but no page context was "
-                            "available to the task planner."
-                        )
-                        parts.append(
-                            "BROWSER OBSERVATION: the active Playwright session has no page "
-                            "context; do not assume the requested page or control is open."
-                        )
-                elif target_browser in foreground:
-                    parts.append(
-                        "BROWSER OBSERVATION: Playwright is not attached to the visible "
-                        "browser. Use the screenshot and live accessibility observation; do "
-                        "not treat a separate managed browser page as the visible window."
-                    )
-                with contextlib.suppress(Exception):
-                    parts.append(self._memory.render_prompt_context())
-                with contextlib.suppress(Exception):
-                    parts.append(self._episodic.render_prompt_context(goal))
-                with contextlib.suppress(Exception):
-                    parts.append(
-                        self._skills.select_prompt_context(goal, max_chars=500)
-                    )
-                return "\n".join(part for part in parts if part.strip())[:2200]
-
-            self._task_manager = TaskManager(
-                lambda: ComputerUsePlanner(
-                    planner_provider,
-                    _capture_for_planner,
-                    context_fn=_planner_context,
-                    foreground_fn=self._fifi_harness.foreground_process_name,
-                    foreground_title_fn=self._fifi_harness.foreground_window_title,
-                    gmail_chat_active_fn=self._fifi_harness.gmail_chat_active_state,
-                    target_browser=config.mcp.playwright_browser,
-                    intent_confidence_threshold=(
-                        config.computer_use.intent_confidence_threshold
-                    ),
-                ),
-                HarnessStepExecutor(self._fifi_harness),
-                log=self._log.log,
-            )
-            self._fifi_harness.attach_task_manager(self._task_manager)
-            self._log.log(
-                f"[FIFI TASK] Planner ready ({config.computer_use.model})."
-            )
+        self._world_state = core.world_state
+        self._win_events = core.win_events
+        self._fifi_harness = core.harness
+        self._computer_use = core.computer_use
+        self._task_manager = core.task_manager
 
         # Initialize Tier Orchestrator (Phase 1 + 2 + 3)
         from fifi.core.tier_orchestrator import TierOrchestrator
@@ -391,6 +587,21 @@ class FifiDesktopApp:
             lambda: overlay.hide() if overlay.isVisible() else overlay.show()
         )
 
+        planner_win = PlannerDebugWindow(model_name=self._config.computer_use.model)
+        _wire_planner_debug_window(planner_win, self._task_manager, self._fifi_harness)
+        self._planner_debug_win = planner_win
+
+        def _toggle_planner_debug() -> None:
+            if planner_win.isVisible():
+                planner_win.hide()
+            else:
+                planner_win.start_ipc_server()
+                planner_win.show()
+                with contextlib.suppress(Exception):
+                    self._fifi_harness.register_own_hwnd(int(planner_win.winId()))
+
+        tray.toggle_planner_debug_requested.connect(_toggle_planner_debug)
+
         def _on_quit() -> None:
             quit_during_init.set()
             app.quit()
@@ -499,6 +710,11 @@ class FifiDesktopApp:
                     with contextlib.suppress(Exception):
                         own_hwnd = int(overlay.winId())
                         self._fifi_harness.register_own_hwnd(own_hwnd)
+                    if self._planner_debug:
+                        planner_win.start_ipc_server()
+                        planner_win.show()
+                        with contextlib.suppress(Exception):
+                            self._fifi_harness.register_own_hwnd(int(planner_win.winId()))
                     self._log.log(f"[FIFI] Ready. Log: {self._log.path}")
                 else:
                     self._log.log("[FIFI] Headless voice mode ready.")
@@ -511,6 +727,9 @@ class FifiDesktopApp:
             return int(app.exec())
         finally:
             self._overlay = None
+            planner_win.stop_ipc_server()
+            planner_win.close()
+            self._planner_debug_win = None
             self._win_events.stop()
             if self._task_manager is not None:
                 self._task_manager.cancel()
@@ -762,3 +981,70 @@ class FifiDesktopApp:
             self._bus.publish(
                 ActionEvent("gesture_pause", ev.gesture, "Paused media.")
             )
+
+
+class FifiPlannerDebugApp:
+    """Standalone Fifi Planner Debug overlay: direct text -> planner -> harness (no mic/TTS)."""
+
+    def __init__(self, config: FifiConfig, *, verbose: bool = False) -> None:
+        self._config = config
+        self._verbose = bool(verbose)
+        self._log = SessionLogger()
+        self._recorder = SessionRecorder(enabled=bool(config.debug))
+        self._core = _build_core_runtime(config, self._log, self._recorder)
+        self._window: PlannerDebugWindow | None = None
+
+    def run(self, *, headless: bool = False) -> int:
+        """Launch the standalone Fifi Planner Debug overlay."""
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+        os.environ.setdefault("QT_LOGGING_RULES", "qt.gui.icc=false")
+        self._log.start_session()
+        self._recorder.start_session()
+
+        existing = QApplication.instance()
+        app = existing if isinstance(existing, QApplication) else QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(not headless)
+
+        window = PlannerDebugWindow(
+            model_name=self._config.computer_use.model,
+            verbose=self._verbose,
+        )
+        self._window = window
+        _wire_planner_debug_window(window, self._core.task_manager, self._core.harness)
+        window.start_ipc_server()
+
+        tray = FifiTray()
+        if not headless and QSystemTrayIcon.isSystemTrayAvailable():
+            tray.setToolTip(f"Fifi Planner Debug — {self._config.computer_use.model}")
+            tray.show()
+
+        def _toggle_window() -> None:
+            if window.isVisible():
+                window.hide()
+            else:
+                window.show()
+
+        tray.toggle_planner_debug_requested.connect(_toggle_window)
+        tray.quit_requested.connect(app.quit)
+        window.closed_by_user.connect(app.quit)
+
+        if self._core.win_events.start():
+            self._log.log("[FIFI PLANNER DEBUG] WinEvent world-state watcher running.")
+
+        if not headless:
+            window.show()
+            with contextlib.suppress(Exception):
+                self._core.harness.register_own_hwnd(int(window.winId()))
+            self._log.log(
+                f"[FIFI PLANNER DEBUG] Ready ({self._config.computer_use.model}). "
+                f"Log: {self._log.path}"
+            )
+
+        try:
+            return int(app.exec())
+        finally:
+            self._window = None
+            window.stop_ipc_server()
+            window.close()
+            self._core.close()
+            tray.hide()

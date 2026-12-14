@@ -120,6 +120,8 @@ def test_session_log_never_writes_a_key(tmp_path: Path) -> None:
 def test_planner_rejects_unsupported_actions() -> None:
     assert parse_planner_reply('{"action":"teleport"}').kind == "failed"
     assert parse_planner_reply("not json at all").kind == "failed"
-    assert parse_planner_reply('{"action":"click","x":"nan","y":{}}').steps[0].args[
-        "x"
-    ] == 500
+    decision = parse_planner_reply(
+        '{"action":"click","x":"nan","y":{},'
+        '"intent_confidence":95,"understood_intent":"Click the requested item"}'
+    )
+    assert decision.steps[0].args["x"] == 500

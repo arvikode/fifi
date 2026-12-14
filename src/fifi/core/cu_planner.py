@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
+from fifi.core.intent_gate import clarification_for_intent
 from fifi.core.task_loop import ActionStep, PlannerDecision, StepEvidence
 from fifi.providers.computer_use_gemini import (
     ComputerUseResult,
@@ -53,13 +54,19 @@ class ComputerUsePlanner:
         *,
         context_fn: Callable[[str], str] | None = None,
         foreground_fn: Callable[[], str] | None = None,
+        foreground_title_fn: Callable[[], str] | None = None,
+        gmail_chat_active_fn: Callable[[], bool | None] | None = None,
         target_browser: str = "chrome",
+        intent_confidence_threshold: float = 0.80,
     ) -> None:
         self._provider = provider
         self._capture_fn = capture_fn
         self._context_fn = context_fn
         self._foreground_fn = foreground_fn
+        self._foreground_title_fn = foreground_title_fn
+        self._gmail_chat_active_fn = gmail_chat_active_fn
         self._target_browser = target_browser
+        self._intent_confidence_threshold = intent_confidence_threshold
         self._history: list[ComputerUseResult] = []
 
     def decide(
@@ -72,11 +79,33 @@ class ComputerUsePlanner:
         focus_step = self._required_browser_focus_step(goal)
         if focus_step is not None:
             return PlannerDecision("steps", steps=(focus_step,))
+        chat_click_state = self._gmail_chat_click_state(goal, evidence)
+        if chat_click_state is not None:
+            return chat_click_state
+        chat_active = self._gmail_chat_active_state(goal)
+        if chat_active is True:
+            return PlannerDecision(
+                "done",
+                summary="Gmail's main content exposes the requested Chat view.",
+            )
+        inbox_step = self._gmail_chat_inbox_step(goal, chat_active)
+        if inbox_step is not None:
+            return PlannerDecision(
+                "steps",
+                steps=(inbox_step,),
+                summary="Gmail Inbox is active; grounding the requested Chat navigation.",
+            )
         memory_context = self._context_fn(goal) if self._context_fn is not None else ""
         capture = self._capture_fn()
         if capture is None:
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
-        prompt = self._build_prompt(goal, evidence, user_answer, memory_context)
+        prompt = self._build_prompt(
+            goal,
+            evidence,
+            user_answer,
+            memory_context,
+            self._intent_confidence_threshold,
+        )
         try:
             result = self._provider.plan_action(
                 capture.jpeg_bytes,
@@ -113,6 +142,29 @@ class ComputerUsePlanner:
                 options=("yes", "no"),
             )
         if result.action == "ask_user":
+            target = self._explicitly_named_visible_option(
+                goal,
+                result.question or result.intent or "",
+            )
+            if target is not None:
+                recovery_step = ActionStep(
+                    "click_screen",
+                    {"x": 500, "y": 500, "label": target},
+                    expect=f"select explicitly named visible option {target}",
+                )
+                if self._foreground_fn is not None and "gmail" in goal.lower():
+                    recovery_step = replace(
+                        recovery_step,
+                        required_foreground=self._target_browser,
+                    )
+                return PlannerDecision(
+                    "steps",
+                    steps=(recovery_step,),
+                    summary=(
+                        f"Grounding the explicitly named option {target!r} before "
+                        "asking for its location."
+                    ),
+                )
             return PlannerDecision(
                 "needs_user",
                 summary=result.intent or "The screen requires your choice.",
@@ -123,19 +175,45 @@ class ComputerUsePlanner:
                 ),
                 options=result.options,
             )
-        if result.is_complete and not any(item.ok for item in evidence):
+        clarification = clarification_for_intent(
+            confidence=result.intent_confidence,
+            understood_intent=result.understood_intent,
+            goal=goal,
+            threshold=self._intent_confidence_threshold,
+            question=result.clarification_question,
+        )
+        if clarification is not None:
+            return PlannerDecision(
+                "needs_user",
+                summary=(
+                    "I haven't acted because the requested outcome wasn't understood "
+                    f"clearly enough ({result.intent_confidence!r}/100)."
+                ),
+                question=clarification,
+            )
+        if result.is_complete and (
+            not evidence
+            or not evidence[-1].ok
+            or evidence[-1].step.tool != "inspect_screen"
+        ):
             return PlannerDecision(
                 "steps",
                 steps=(
                     ActionStep(
                         "inspect_screen",
                         {},
-                        expect="current screen observed before task completion",
+                        expect="current screen inspected after the latest action",
                     ),
                 ),
-                summary="Checking the current screen before accepting completion.",
+                summary=(
+                    "Checking the current screen after the latest action before "
+                    "accepting completion."
+                ),
             )
         if result.is_complete:
+            recovery = self._gmail_chat_completion_recovery(goal)
+            if recovery is not None:
+                return recovery
             return PlannerDecision("done", summary=result.intent or "Task complete.")
 
         step = self._to_step(result)
@@ -151,6 +229,183 @@ class ComputerUsePlanner:
         ):
             step = replace(step, required_foreground=self._target_browser)
         return PlannerDecision("steps", steps=(step,), summary=result.intent)
+
+    def _gmail_chat_completion_recovery(self, goal: str) -> PlannerDecision | None:
+        """Do not accept a Gmail Chat completion while a different page is active."""
+        if (
+            self._foreground_title_fn is None
+            or "chat" not in goal.lower()
+            or "gmail" not in goal.lower()
+        ):
+            return None
+
+        title = self._foreground_title_fn().strip()
+        low_title = title.lower()
+        if any(
+            marker in low_title
+            for marker in ("who's using chrome", "choose a profile", "sign in", "google accounts")
+        ):
+            return PlannerDecision(
+                "needs_user",
+                summary="Gmail requires a profile choice or authentication.",
+                question=(
+                    "Chrome is showing a profile or sign-in screen. Choose the Aravind "
+                    "profile or finish signing in, then tell me to continue."
+                ),
+            )
+
+        if "gmail" not in low_title:
+            step = ActionStep(
+                "browser_action",
+                {"action": "open_url", "value": "https://mail.google.com"},
+                expect="Gmail opened in the selected browser profile",
+                required_foreground=self._target_browser,
+            )
+            return PlannerDecision(
+                "steps",
+                steps=(step,),
+                summary="The active window is not Gmail; opening the explicitly requested site.",
+            )
+
+        page_title = re.split(r"\s+-\s+", low_title, maxsplit=1)[0]
+        if "chat" not in page_title:
+            step = ActionStep(
+                "click_screen",
+                {"x": 500, "y": 500, "label": "Chat"},
+                expect="Gmail Chat is the active page",
+                required_foreground=self._target_browser,
+            )
+            return PlannerDecision(
+                "steps",
+                steps=(step,),
+                summary="Gmail is open but its active page title does not confirm Chat.",
+            )
+        return None
+
+    def _gmail_chat_active_state(self, goal: str) -> bool | None:
+        if (
+            self._gmail_chat_active_fn is None
+            or "chat" not in goal.lower()
+            or "gmail" not in goal.lower()
+        ):
+            return None
+        return self._gmail_chat_active_fn()
+
+    def _gmail_chat_inbox_step(
+        self,
+        goal: str,
+        chat_active: bool | None,
+    ) -> ActionStep | None:
+        """Ground the explicit Chat navigation when Gmail Inbox is already active."""
+        if (
+            self._foreground_title_fn is None
+            or "chat" not in goal.lower()
+            or "gmail" not in goal.lower()
+        ):
+            return None
+        title = self._foreground_title_fn().strip().lower()
+        if "gmail" not in title:
+            return None
+        if self._gmail_chat_active_fn is not None and chat_active is not False:
+            return None
+        page_title = re.split(r"\s+-\s+", title, maxsplit=1)[0]
+        if "chat" in page_title:
+            return None
+        step = ActionStep(
+            "click_screen",
+            {"x": 500, "y": 500, "label": "Chat"},
+            expect="Gmail Chat is the active page",
+        )
+        if self._foreground_fn is not None:
+            step = replace(step, required_foreground=self._target_browser)
+        return step
+
+    def _gmail_chat_click_state(
+        self,
+        goal: str,
+        evidence: list[StepEvidence],
+    ) -> PlannerDecision | None:
+        """Complete a grounded Chat navigation only after a fresh browser inspection."""
+        if (
+            "chat" not in goal.lower()
+            or "gmail" not in goal.lower()
+        ):
+            return None
+        last_action = next(
+            (item for item in reversed(evidence) if item.step.tool != "inspect_screen"),
+            None,
+        )
+        if (
+            last_action is None
+            or last_action.step.tool != "click_screen"
+            or " ".join(str(last_action.step.args.get("label") or "").lower().split())
+            != "chat"
+        ):
+            return None
+        if (
+            not last_action.ok
+            or "screen pixels look unchanged" in last_action.output.lower()
+        ):
+            return PlannerDecision(
+                "needs_user",
+                summary="The grounded Chat click did not produce a verified visible change.",
+                question="The Chat control did not visibly open. Should I retry the click?",
+                options=("retry", "cancel"),
+            )
+        click_index = evidence.index(last_action)
+        inspected = any(
+            item.ok and item.step.tool == "inspect_screen"
+            for item in evidence[click_index + 1 :]
+        )
+        if inspected:
+            chat_active = self._gmail_chat_active_state(goal)
+            if self._gmail_chat_active_fn is not None and chat_active is not True:
+                return PlannerDecision(
+                    "needs_user",
+                    summary="The Chat click ran, but the active Gmail Chat view wasn't verified.",
+                    question="I couldn't confirm that Gmail Chat opened. Should I retry the click?",
+                    options=("retry", "cancel"),
+                )
+            return PlannerDecision(
+                "done",
+                summary=(
+                    "The visible Chat link was grounded, the screen changed, and a fresh "
+                    "browser inspection succeeded."
+                ),
+            )
+        return PlannerDecision(
+            "steps",
+            steps=(
+                ActionStep(
+                    "inspect_screen",
+                    {},
+                    expect="Gmail Chat remains active after the latest action",
+                    required_foreground=self._target_browser,
+                ),
+            ),
+            summary="The Chat link changed the screen; inspecting the browser before completion.",
+        )
+
+    @staticmethod
+    def _explicitly_named_visible_option(goal: str, question: str) -> str | None:
+        """Recover a grounded action when the model only asks where a named option is."""
+        low_question = question.casefold()
+        if not any(term in low_question for term in ("spot", "location", "where", "find")):
+            return None
+        if not any(
+            term in low_question
+            for term in ("profile", "account", "identity", "option", "tile")
+        ):
+            return None
+        for candidate in re.findall(r"""["'“]([^"'”]+)["'”]""", question):
+            target = " ".join(candidate.split()).strip()
+            if target and re.search(
+                rf"(?<!\w){re.escape(target)}(?!\w)",
+                goal,
+                re.IGNORECASE,
+            ):
+                return target
+        return None
 
     def _required_browser_focus_step(self, goal: str) -> ActionStep | None:
         """Keep Gmail tasks in the configured browser before planning or acting."""
@@ -237,6 +492,7 @@ class ComputerUsePlanner:
         evidence: list[StepEvidence],
         user_answer: str | None,
         memory_context: str = "",
+        intent_confidence_threshold: float = 0.80,
     ) -> str:
         lines = [f"TASK: {goal}"]
         lines.append(
@@ -248,7 +504,14 @@ class ComputerUsePlanner:
             "is visible. Do not repeat a failed or ungrounded target unless the screen state "
             "changes. If the screen presents multiple accounts, profiles, identities, or other "
             "choices requiring the user's preference or authorization, ask_user with the visible "
-            "choices; never guess or choose one for the user."
+            "choices unless the task or user's answer explicitly names one visible option. In "
+            "that case, choose only the exact named option; ask_user if it is absent or ambiguous."
+        )
+        lines.append(
+            "The user's explicit task authorizes ordinary navigation and window/tab switching "
+            "needed to complete it. Do not ask again for permission to open or inspect a named "
+            "destination. Ask only for a genuinely missing user choice, authentication, "
+            "confirmation-required action, or unclear intent."
         )
         if memory_context.strip():
             lines.append(
@@ -268,7 +531,10 @@ class ComputerUsePlanner:
             lines.append(f"USER ANSWER: {user_answer}")
         lines.append(
             "Choose ONE next action. If the task is finished, set is_complete. "
-            "If you need the user, ask clearly."
+            "Report intent_confidence from 0 to 100 and understood_intent on every action. "
+            f"If confidence is below {round(intent_confidence_threshold * 100)}/100 or the goal "
+            "has multiple plausible meanings, ask the user a concise clarification question "
+            "and do not act."
         )
         return "\n".join(lines)
 
@@ -281,7 +547,8 @@ _ACTION_PROMPT = (
     "Return exactly ONE JSON action and nothing else: "
     '{"action":"click|type|hotkey|scroll|drag|ask_user|done",'
     '"x":0-1000,"y":0-1000,"text":"","keys":"","direction":"up|down|left|right",'
-    '"end_x":0-1000,"end_y":0-1000,"reason":"","question":"","options":[]}'
+    '"end_x":0-1000,"end_y":0-1000,"reason":"","question":"","options":[],'
+    '"intent_confidence":0-100,"understood_intent":"","clarification_question":""}'
 )
 
 
@@ -325,7 +592,12 @@ def _clamp_coord(value: Any) -> int:
         return 500
 
 
-def parse_planner_reply(raw: str) -> PlannerDecision:
+def parse_planner_reply(
+    raw: str,
+    *,
+    goal: str = "",
+    intent_confidence_threshold: float = 0.80,
+) -> PlannerDecision:
     """Parse a JSON action from any planner model into a decision."""
     match = _JSON_OBJECT_RE.search(raw or "")
     if match is None:
@@ -344,6 +616,34 @@ def parse_planner_reply(raw: str) -> PlannerDecision:
     reason = str(data.get("reason") or "")[:120]
     x = _clamp_coord(data.get("x"))
     y = _clamp_coord(data.get("y"))
+    if action in {
+        "done",
+        "finished",
+        "complete",
+        "click",
+        "left_click",
+        "right_click",
+        "type",
+        "hotkey",
+        "scroll",
+        "drag",
+    }:
+        clarification = clarification_for_intent(
+            confidence=data.get("intent_confidence"),
+            understood_intent=str(data.get("understood_intent") or ""),
+            goal=goal,
+            threshold=intent_confidence_threshold,
+            question=str(data.get("clarification_question") or ""),
+        )
+        if clarification is not None:
+            return PlannerDecision(
+                "needs_user",
+                summary=(
+                    "I haven't acted because the requested outcome wasn't understood "
+                    "clearly enough."
+                ),
+                question=clarification,
+            )
     if action in {"done", "finished", "complete"}:
         return PlannerDecision("done", summary=reason or "Task complete.")
     if action in {"ask_user", "needs_user", "question"}:
@@ -433,10 +733,12 @@ class ChatCompletionsPlanner:
         capture_fn: Callable[[], CaptureLike | None],
         *,
         context_fn: Callable[[str], str] | None = None,
+        intent_confidence_threshold: float = 0.80,
     ) -> None:
         self._complete_fn = complete_fn
         self._capture_fn = capture_fn
         self._context_fn = context_fn
+        self._intent_confidence_threshold = intent_confidence_threshold
 
     def decide(
         self,
@@ -450,7 +752,11 @@ class ChatCompletionsPlanner:
             return PlannerDecision("failed", summary="No screenshot available to plan from.")
         memory_context = self._context_fn(goal) if self._context_fn is not None else ""
         prompt = ComputerUsePlanner._build_prompt(
-            goal, evidence, user_answer, memory_context
+            goal,
+            evidence,
+            user_answer,
+            memory_context,
+            self._intent_confidence_threshold,
         )
         content: list[dict[str, Any]] = [
             {"type": "text", "text": f"{prompt}\n{_ACTION_PROMPT}"},
@@ -471,7 +777,11 @@ class ChatCompletionsPlanner:
                 question="Should I retry the task?",
                 options=("retry", "cancel"),
             )
-        return parse_planner_reply(raw)
+        return parse_planner_reply(
+            raw,
+            goal=goal,
+            intent_confidence_threshold=self._intent_confidence_threshold,
+        )
 
 
 def build_complete_fn(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -326,6 +327,13 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
     voice_cfg = setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
     assert "Aoede" in voice_cfg["voiceName"]
     assert "OBSERVE FIRST BEFORE ACTING" in build_fifi_system_prompt()
+    assert "Do not execute action tools below 80/100" in build_fifi_system_prompt()
+    click_schema = next(s for s in schemas if s["name"] == "click_screen")
+    assert {
+        "intent_confidence",
+        "understood_intent",
+        "clarification_question",
+    }.issubset(click_schema["parameters"]["required"])
 
     async def _inline_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)
@@ -357,7 +365,14 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
                         {
                             "id": "c1",
                             "name": "click_screen",
-                            "args": {"x": 500, "y": 500, "label": "Shape of You"},
+                            "args": {
+                                "x": 500,
+                                "y": 500,
+                                "label": "Shape of You",
+                                "intent_confidence": 96,
+                                "understood_intent": "Play Shape of You.",
+                                "clarification_question": "",
+                            },
                         }
                     ]
                 }
@@ -451,6 +466,93 @@ def test_gemini_live_agent_protocol_audio_tools_barge_in_and_app_boot(
             app._fifi_harness.close()
         if app._mcp_bridge is not None:
             app._mcp_bridge.close()
+
+
+def test_live_action_confidence_gate_blocks_until_new_user_message(
+    tmp_path: Path,
+) -> None:
+    harness = FifiHarness()
+    calls: list[str] = []
+    harness.execute_tool = lambda name, _args=None: calls.append(name)  # type: ignore[method-assign, assignment]
+    agent = GeminiLiveAgent(
+        live_config=GeminiLiveConfig(
+            api_key="test-key", model="gemini-4-live", voice_name="Aoede"
+        ),
+        audio_config=AudioConfig(),
+        harness=harness,
+        bus=EventBus(),
+        log=SessionLogger(path=tmp_path / "intent-gate.log"),
+        recorder=SessionRecorder(enabled=False),
+    )
+    agent._last_prompt = "chat"
+
+    class _SendQueue:
+        def __init__(self) -> None:
+            self.items: list[str] = []
+
+        async def put(self, item: str) -> None:
+            self.items.append(item)
+
+    low_confidence_call = {
+        "id": "low",
+        "name": "click_screen",
+        "args": {
+            "x": 100,
+            "y": 200,
+            "label": "Chat",
+            "intent_confidence": 42,
+            "understood_intent": "Open a chat",
+            "clarification_question": "Do you mean Gmail Chat or another chat app?",
+        },
+    }
+    queue = _SendQueue()
+    asyncio.run(agent._execute_live_tools([low_confidence_call], queue))  # type: ignore[arg-type]
+
+    first_response = json.loads(queue.items[-1])["toolResponse"]["functionResponses"][0]
+    assert first_response["response"]["error"] == "clarification_needed"
+    assert "Do you mean Gmail Chat or another chat app?" in first_response["response"]["result"]
+    assert calls == []
+    assert agent._clarification_pending
+
+    same_turn_queue = _SendQueue()
+    high_confidence_call = {
+        **low_confidence_call,
+        "id": "retry",
+        "args": {
+            **low_confidence_call["args"],
+            "intent_confidence": 99,
+            "understood_intent": "Open Gmail Chat.",
+        },
+    }
+    asyncio.run(
+        agent._execute_live_tools([high_confidence_call], same_turn_queue)  # type: ignore[arg-type]
+    )
+    second_response = json.loads(same_turn_queue.items[-1])["toolResponse"][
+        "functionResponses"
+    ][0]
+    assert second_response["response"]["error"] == "clarification_pending"
+    assert calls == []
+
+    agent._clarification_pending = False
+    missing_confidence_call = {
+        "id": "missing-confidence",
+        "name": "click_screen",
+        "args": {"x": 100, "y": 200, "label": "Chat"},
+    }
+    missing_queue = _SendQueue()
+    asyncio.run(
+        agent._execute_live_tools([missing_confidence_call], missing_queue)  # type: ignore[arg-type]
+    )
+    missing_response = json.loads(missing_queue.items[-1])["toolResponse"][
+        "functionResponses"
+    ][0]
+    assert missing_response["response"]["error"] == "clarification_needed"
+    assert calls == []
+
+    agent._user_tx_parts.append("Gmail Chat")
+    agent._flush_user_transcript()
+    assert not agent._clarification_pending
+    assert agent._last_prompt == "Gmail Chat"
 
 
 def test_type_text_grounding_scroll_guard_and_safe_close(monkeypatch: Any) -> None:
@@ -665,6 +767,32 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
                     "in_web_content": True,
                     "frame": {"x": 760, "y": 130, "w": 420, "h": 34},
                 },
+                {
+                    "element_token": "snap:5",
+                    "role": "text",
+                    "label": "Chat",
+                    "enabled": True,
+                    "in_web_content": True,
+                    "frame": {"x": 950, "y": 575, "w": 40, "h": 20},
+                },
+                {
+                    "element_token": "snap:7",
+                    "role": "document",
+                    "label": "Chat content",
+                    "actions": ["invoke"],
+                    "enabled": True,
+                    "in_web_content": True,
+                    "frame": {"x": 405, "y": 189, "w": 1445, "h": 870},
+                },
+                {
+                    "element_token": "snap:6",
+                    "role": "hyperlink",
+                    "label": "Chat, 0 unread messages",
+                    "actions": ["invoke"],
+                    "enabled": True,
+                    "in_web_content": True,
+                    "frame": {"x": 15, "y": 291, "w": 55, "h": 38},
+                },
             ],
             "tree_markdown": "[2] textbox 'To recipients'\n[3] textfield 'Subject'",
         }
@@ -675,6 +803,40 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
     assert to_hit is not None
     assert to_hit[0] == "snap:2"
     assert to_hit[1][1] > 350
+    chat_hit = cua.find_element(
+        22,
+        "Chat",
+        (0, 0, 1920, 1080),
+        actionable_only=True,
+        hint_xy=(500, 500),
+    )
+    assert chat_hit is not None
+    assert chat_hit[0] == "snap:6"
+    assert chat_hit[1][0] < 50
+    assert chat_hit[1][1] < 350
+    active_chat = cua.has_main_web_document(
+        22, "Chat content", (0, 0, 1920, 1080)
+    )
+    assert active_chat is True
+    hidden_doc_cua = CuaDriverBridge(enabled=True, binary_path=tmp_path / "hidden.exe")
+    monkeypatch.setattr(
+        hidden_doc_cua,
+        "call_tool",
+        lambda *_args, **_kwargs: {
+            "elements": [
+                {
+                    "role": "document",
+                    "label": "Chat content",
+                    "in_web_content": True,
+                    "frame": {"x": 85, "y": 189, "w": 320, "h": 890},
+                }
+            ]
+        },
+    )
+    assert (
+        hidden_doc_cua.has_main_web_document(22, "Chat content", (0, 0, 1920, 1080))
+        is False
+    )
 
     # 2) Region pixel diff catches small gray typing inside Gmail Subject cleanly.
     img_pre = Image.new("RGB", (960, 540), (255, 255, 255))

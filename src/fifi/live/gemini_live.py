@@ -21,6 +21,7 @@ from fifi.audio.noise import FirstOrderHighPass
 from fifi.audio.speaker import WindowsAudioMeter
 from fifi.audio.voice_gate import VoiceOwnerGate
 from fifi.config import AudioConfig, GeminiLiveConfig
+from fifi.core.intent_gate import clarification_for_intent
 
 if TYPE_CHECKING:
     from fifi.audio.speaker import SpeakerVerifier
@@ -195,6 +196,27 @@ def to_gemini_tool_schema(tool: ToolDefinition) -> dict[str, Any]:
         if pspec.get("description"):
             item["description"] = str(pspec["description"])
         props[str(pname)] = item
+    props.update(
+        {
+            "intent_confidence": {
+                "type": "INTEGER",
+                "description": (
+                    "Confidence from 0 to 100 that you understood the user's intended "
+                    "outcome, not confidence in executing this tool."
+                ),
+            },
+            "understood_intent": {
+                "type": "STRING",
+                "description": "Brief restatement of the user's intended outcome.",
+            },
+            "clarification_question": {
+                "type": "STRING",
+                "description": (
+                    "Question for the user when intent is ambiguous or confidence is low."
+                ),
+            },
+        }
+    )
 
     decl: dict[str, Any] = {
         "name": tool.name,
@@ -205,14 +227,20 @@ def to_gemini_tool_schema(tool: ToolDefinition) -> dict[str, Any]:
         },
     }
     req = (tool.parameters or {}).get("required")
-    if isinstance(req, list) and req:
-        decl["parameters"]["required"] = [str(r) for r in req]
+    required = [str(r) for r in req if isinstance(r, str)] if isinstance(req, list) else []
+    decl["parameters"]["required"] = [
+        *required,
+        "intent_confidence",
+        "understood_intent",
+        "clarification_question",
+    ]
     return decl
 
 
 def build_fifi_system_prompt(
     memory: UserMemoryStore | None = None,
     skills: SkillKnowledgeStore | None = None,
+    intent_confidence_threshold: float = 0.80,
 ) -> str:
     """Build crisp visual + voice-first system instruction for Gemini Live."""
     mem_ctx = memory.render_prompt_context() if memory is not None else ""
@@ -233,30 +261,36 @@ def build_fifi_system_prompt(
         "1. CALM HUMAN VOICE & SINGLE SUMMARY: Execute multi-step actions silently first, then "
         "give ONE calm, concise 1-2 sentence summary once finished. Never repeat or rephrase a "
         "completion summary you already delivered for the same action.\n"
-        "2. OBSERVE FIRST BEFORE ACTING: You already see the latest desktop screenshot in "
+        f"2. INTENT GATE: Before every tool call, restate the user's intended outcome and report "
+        f"intent_confidence from 0 to 100. Do not execute action tools below "
+        f"{round(intent_confidence_threshold * 100)}/100. If the request has multiple plausible "
+        "meanings, a target is unclear, or required information is missing, call no action tool; "
+        "ask one concise clarifying question and wait for the user's answer. Confidence in "
+        "coordinates is not confidence in intent.\n"
+        "3. OBSERVE FIRST BEFORE ACTING: You already see the latest desktop screenshot in "
         "[0..1000] coordinates. Before opening new URLs/apps or guessing locations, check what is "
         "currently open (`inspect_screen(query=...)`, `browser_action(action='list_tabs')`, or "
         "`window_control(action='list_open')`). If the user questions what is open or closed, "
         "re-check with those tools before answering; never guess. On 'scroll down'/'scroll up', "
         "call `scroll_screen` ONCE and stop.\n"
-        "3. APPS, CHROME TABS & YOUTUBE DIRECTLY: Always use "
+        "4. APPS, CHROME TABS & YOUTUBE DIRECTLY: Always use "
         "`window_control(action='open'|'switch', app_name=...)` for desktop apps — NEVER click "
         "Windows Search/taskbar via `type_text`. "
         "Use `browser_action(action='list_tabs'|'switch_tab'|'open_url'|'search_youtube', "
         "value=...)` to reuse existing Chrome tabs (`gmail`, `youtube`) without creating "
         "duplicate tabs; if multiple tabs match, ask the user which one they want. Click "
         "visible YouTube thumbnails directly with `click_screen(x, y, label=...)`.\n"
-        "4. GMAIL, FORMS & PAINT: When calling `type_text`, ALWAYS pass the exact field `label` "
+        "5. GMAIL, FORMS & PAINT: When calling `type_text`, ALWAYS pass the exact field `label` "
         "('To', 'Subject', 'Message body', 'Search') so `cua-driver`/UIA hits editable fields "
         "inside the page (never Chrome toolbar/extension buttons). Use `press_enter=False` for "
         "Subject and Message body; use `press_enter=True` after an email address in `To`. Draw "
         "multi-stroke Paint shapes in ONE `drag_screen(..., path=...)` call.\n"
-        "5. WARM GREETINGS & REAL RULE PERSISTENCE: When the user greets you ('Hey Fifi', "
+        "6. WARM GREETINGS & REAL RULE PERSISTENCE: When the user greets you ('Hey Fifi', "
         "'Fifi'), reply warmly in a short phrase (e.g., 'Hey, how can I help?') — NEVER say "
         "'Mm?' or 'Hm?'. Whenever the user corrects you or teaches a preference/workflow, "
         "IMMEDIATELY call `memory_or_notes(action='skill_save'|'rule'|'remember'|'feedback', "
         "key=..., value=...)` BEFORE saying you saved it.\n"
-        "6. VISUAL VERIFICATION, UNSAVED CLOSE SAFETY & LANGUAGE: Check screenshots/warnings "
+        "7. VISUAL VERIFICATION, UNSAVED CLOSE SAFETY & LANGUAGE: Check screenshots/warnings "
         "after actions. If text landed in the wrong box, undo (`press_hotkey('ctrl+z')` or click "
         "with `clear_first=True`) FIRST before retrying; NEVER claim success when `[WARN:` or "
         "`Could not` appears. NEVER pass `force=True` on `window_control(close)` unless the user "
@@ -286,11 +320,13 @@ class GeminiLiveAgent:
         orchestrator: TierOrchestrator | None = None,
         tools: Sequence[ToolDefinition] | None = None,
         playback_factory: Callable[[int, threading.Event], CallbackAudioPlayer] | None = None,
+        intent_confidence_threshold: float = 0.80,
     ) -> None:
         self._live_cfg = live_config
         self._audio_cfg = audio_config
         self._harness = harness
         self._orchestrator = orchestrator
+        self._intent_confidence_threshold = intent_confidence_threshold
         self._bus = bus
         self._log = log
         self._recorder = recorder
@@ -348,6 +384,8 @@ class GeminiLiveAgent:
         self._tool_running = False
         self._resumption_handle: str | None = None
         self._turn_failure_text = ""
+        self._clarification_pending = False
+        self._clarification_question = ""
 
     def _owner_gate_enabled(self) -> bool:
         """Whether the voice-owner gate should run for this chunk."""
@@ -498,7 +536,15 @@ class GeminiLiveAgent:
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
             "systemInstruction": {
-                "parts": [{"text": build_fifi_system_prompt(self._memory, self._skills)}]
+                "parts": [
+                    {
+                        "text": build_fifi_system_prompt(
+                            self._memory,
+                            self._skills,
+                            self._intent_confidence_threshold,
+                        )
+                    }
+                ]
             },
             "tools": [
                 {"functionDeclarations": [to_gemini_tool_schema(t) for t in self._tools]}
@@ -797,6 +843,8 @@ class GeminiLiveAgent:
             return
         self._user_tx_parts.clear()
         self._last_prompt = full_user
+        self._clarification_pending = False
+        self._clarification_question = ""
         self._last_reply_prompt_key = ""
         self._actions_since_reply = 0
         self._turn_failure_text = ""
@@ -1009,6 +1057,81 @@ class GeminiLiveAgent:
                 cid = str(call.get("id") or "")
                 cname = str(call.get("name") or "")
                 cargs = dict(call.get("args") or {})
+                if self._clarification_pending:
+                    question = self._clarification_question or (
+                        "Please clarify what action you want."
+                    )
+                    responses.append(
+                        {
+                            "id": cid,
+                            "name": cname,
+                            "response": {
+                                "result": (
+                                    "No tool was executed. Ask the user this clarification "
+                                    f"question and wait for a new user message: {question}"
+                                ),
+                                "error": "clarification_pending",
+                            },
+                        }
+                    )
+                    continue
+                raw_confidence = cargs.get("intent_confidence")
+                intent_confidence = (
+                    raw_confidence
+                    if isinstance(raw_confidence, int)
+                    and not isinstance(raw_confidence, bool)
+                    and 0 <= raw_confidence <= 100
+                    else None
+                )
+                understood_intent = str(cargs.get("understood_intent") or "").strip()
+                clarification_question = str(
+                    cargs.get("clarification_question") or ""
+                ).strip()
+                clarification = (
+                    None
+                    if cname in {"inspect_screen", "task_status"}
+                    else clarification_for_intent(
+                        confidence=intent_confidence,
+                        understood_intent=understood_intent,
+                        goal=self._last_prompt,
+                        threshold=self._intent_confidence_threshold,
+                        question=clarification_question,
+                    )
+                )
+                if clarification is not None:
+                    self._clarification_pending = True
+                    self._clarification_question = clarification
+                    self._log.log(
+                        f"[INTENT GATE] blocked tool={cname} "
+                        f"confidence={intent_confidence!r} "
+                        f"threshold={self._intent_confidence_threshold:.2f}"
+                    )
+                    responses.append(
+                        {
+                            "id": cid,
+                            "name": cname,
+                            "response": {
+                                "result": (
+                                    "No tool was executed because user intent was unclear. "
+                                    "Ask the user this clarification question verbatim, wait "
+                                    "for a new user message, and do not retry an action in this "
+                                    f"turn: {self._clarification_question}"
+                                ),
+                                "error": "clarification_needed",
+                            },
+                        }
+                    )
+                    continue
+                action_args = {
+                    key: value
+                    for key, value in cargs.items()
+                    if key
+                    not in {
+                        "intent_confidence",
+                        "understood_intent",
+                        "clarification_question",
+                    }
+                }
                 self._last_action_at = time.monotonic()
                 self._bus.publish(StateChangedEvent(AgentState.THINKING, f"Running {cname}..."))
 
@@ -1028,7 +1151,7 @@ class GeminiLiveAgent:
                 # harness directly; tier routing stays available for the
                 # planning layer once its tiers actually execute tools.
                 outcome: HarnessToolOutcome = await asyncio.to_thread(
-                    self._harness.execute_tool, cname, cargs
+                    self._harness.execute_tool, cname, action_args
                 )
                 self._last_action_at = time.monotonic()
                 if outcome.screenshot_jpeg is not None:
@@ -1043,7 +1166,7 @@ class GeminiLiveAgent:
                                     shot_path,
                                     width=outcome.screenshot_width,
                                     height=outcome.screenshot_height,
-                                    meta={"args": cargs},
+                                    meta={"args": action_args},
                                 )
 
                 # ── Verify: did the screen actually change? ────────────────
@@ -1062,15 +1185,17 @@ class GeminiLiveAgent:
                         verified = True  # Can't verify; assume OK
 
                 short_out = outcome.text.splitlines()[0] if outcome.text else "Done."
-                self._log.log(f"[FIFI ACTION | fifi:{cname}] {cargs} -> {short_out[:140]}")
+                self._log.log(
+                    f"[FIFI ACTION | fifi:{cname}] {action_args} -> {short_out[:140]}"
+                )
                 self._recorder.record_event(
                     "action",
                     action=f"fifi:{cname}",
-                    detail=str(cargs),
+                    detail=str(action_args),
                     outcome=outcome.text[:240],
                 )
                 self._bus.publish(
-                    ActionEvent(kind=cname, detail=str(cargs), outcome=short_out)
+                    ActionEvent(kind=cname, detail=str(action_args), outcome=short_out)
                 )
                 response_payload: dict[str, Any] = {
                     "result": outcome.text + _verification_directive(outcome.text)

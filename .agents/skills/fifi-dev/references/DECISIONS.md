@@ -267,3 +267,90 @@ history.
   Chat from Inbox. The final screenshot showed Chat Home at `/mail/u/0/chat/home`; the artifact is
   `%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\aravind-gmail-chat-final.jpg`.
 
+## 19. Fail closed on unclear user intent
+- **Decision (2026-12-14):** Every mutating Live tool call and task-planner action must include an
+  understood-intent restatement and an integer confidence score from 0 to 100. A shared gate uses
+  `computer_use.intent_confidence_threshold` (default 0.80); missing/invalid confidence or a score
+  below threshold returns a clarification instead of executing. The Live path blocks subsequent
+  tool calls until a new user utterance arrives. Read-only screen inspection and task-status calls
+  remain available without this threshold.
+- **Why:** Voice tool calls execute directly through `FifiHarness`; the existing tier-router
+  confidence threshold does not protect that path. The task planner also previously accepted its
+  first action without an explicit intent-confidence check. Enforce the gate at both actual action
+  boundaries, rather than relying only on prompt instructions.
+- **Limitation:** Model confidence is self-reported and not calibrated. The restatement and
+  threshold create a fail-closed signal for declared uncertainty, not a guarantee of
+  understanding. Existing screenshot/UIA grounding and post-action verification remain necessary.
+- **Validation:** Added coverage for low/missing confidence, clarification lockout, and new-turn
+  unlock in Live, Gemini planner, and chat-completions planner paths; `verify.py` passes.
+
+## 20. Treat requested navigation as authorized
+- **Decision (2026-12-14):** A clearly named, ordinary destination and the navigation needed to
+  reach it are already authorized by the task. The planner must not ask again before opening or
+  inspecting that destination. It still asks for missing account/profile choices, authentication,
+  confirmation-required actions, or unclear intent.
+- **Why:** A live Gmail Chat task paused to ask whether it should navigate to Gmail, although the
+  task explicitly requested Gmail Chat. This added a redundant approval barrier after the user had
+  already specified the destination.
+- **Validation:** Planner prompt coverage verifies the authorization rule; the live Gmail Chat
+  retry remains pending a fresh run against the user's selected profile.
+
+## 21. Inspect after the final action before accepting completion
+- **Decision (2026-12-14):** A planner completion is accepted only after the latest executor step
+  is a successful `inspect_screen`. If the planner claims completion after any other step, the
+  task loop performs a fresh inspection and replans before it can return `done`. Gmail Chat tasks
+  also use the active Gmail window title as a semantic postcondition: an Inbox title triggers a
+  grounded click on the visible Chat label, while another application triggers navigation to Gmail.
+- **Why:** A live Gmail Chat retry reported `done` after browser actions while an independent
+  screenshot still showed Gmail Inbox. The existing check required an inspection only before any
+  successful step, so an earlier inspection could incorrectly authorize later completion. A later
+  retry also reported `done` after one inspection while Gmail Inbox remained active, showing that
+  model-only visual interpretation was insufficient for this explicit page transition.
+- **Validation:** Regression tests cover post-action inspection, Gmail Inbox vs. Chat page titles,
+  opening Gmail from another foreground window, and pauses for profile/auth screens.
+
+## 22. Honor explicitly named account/profile choices
+- **Decision (2026-12-14):** If the task or a user's answer names one of the visible account,
+  profile, or identity options, the planner may select only that exact option. Ask for clarification
+  only when the named option is absent or ambiguous; never infer a different choice. If the model
+  asks only where that explicitly named option is, the planner attempts a normal grounded click;
+  the harness still refuses the action when UIA/visual grounding cannot verify a target.
+- **Why:** A live task explicitly named the previously user-selected Aravind Chrome profile, but
+  Gemini still asked the user to select or confirm its location while the profile tile was visibly
+  labeled, even after the prompt was clarified. The prompt's blanket rule to ask whenever multiple
+  profiles appeared contradicted the user's already explicit selection, and model-only text
+  recognition was not reliable enough to resume.
+- **Validation:** Regression tests cover the exact named-option recovery and the unmatched-option
+  fail-closed case. The live profile selection then opened Gmail Inbox, but the model next asked
+  about opening a new tab with self-reported intent confidence 30/100. When an explicitly requested
+  Gmail Chat task is already on Gmail Inbox, Fifi now grounds the visible Chat navigation directly
+  through the existing harness before asking the model for another plan.
+
+## 23. Use the visible Gmail Inbox state to route a direct Chat request
+- **Decision (2026-12-14):** For an explicit Gmail Chat request, if the active window title confirms
+  Gmail but not Chat, create a labeled `click_screen` step for `Chat` before invoking the planner.
+  The existing harness must still ground the label through UIA or visual refinement and refuse the
+  click if it cannot verify the target.
+- **Why:** After the user-authorized profile was selected, Gmail Inbox opened successfully, but
+  Gemini proposed opening a new tab and returned 30/100 intent confidence for the clear
+  "Open Chat in Gmail" request. The planner's uncertainty gate correctly stopped that model
+  action, but it should not prevent a deterministic, state-grounded route already explicit in the
+  task and visible page.
+- **Validation:** Added a regression test proving the Inbox state produces the grounded Chat step
+  without accepting or executing the low-confidence model action. Live Chat navigation remains
+  unconfirmed.
+
+## 24. Distinguish Gmail Chat content from a generic Gmail window title
+- **Decision (2026-12-14):** Do not infer Gmail Inbox from a generic Gmail browser title. Use the
+  main accessible web document as a semantic Chat postcondition, and exclude whole `Document`
+  controls from actionable CUA click matches. If the Chat page state is unknown, let the planner
+  inspect the screen rather than forcing a sidebar click.
+- **Why:** A live task was already on Gmail Chat Home, but the window title remained `Gmail -
+  Google Chrome`. The planner treated that title as Inbox. CUA matched the actionable `Chat
+  content` document before the sidebar hyperlink and clicked its center; the recorded screenshot
+  diff was 0.0, so Fifi paused for a retry even though Chat was already open.
+- **Validation:** Regression tests distinguish the sidebar hyperlink from an invokable whole-page
+  document and require a main-viewport `Chat content` document to confirm the active view. A live
+  retry returned `DONE` with `semantic_chat_active=True` and no actions, confirming the existing
+  Chat page without clicking again. A new live Inbox-to-Chat click has not been exercised.
+

@@ -137,10 +137,10 @@ _GEMINI_PLANNER_PROVIDERS = frozenset(
 _PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
     "claude": ("ANTHROPIC_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
-    "opencode": ("OPENCODE_API_KEY",),
+    "opencode": ("OPENCODE_API_KEY", "OPEN_CODE"),
     "openai": ("OPENAI_API_KEY",),
-    "nvidia": ("NVIDIA_API_KEY",),
-    "openrouter": ("OPENROUTER_API_KEY",),
+    "nvidia": ("NVIDIA_API_KEY", "NVIDIA"),
+    "openrouter": ("OPENROUTER_API_KEY", "OPEN_ROUTER"),
 }
 
 

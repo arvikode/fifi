@@ -26,20 +26,101 @@ _ELEMENT_QUERY_STOPWORDS = frozenset(
         "an",
         "and",
         "at",
+        "box",
+        "button",
         "click",
+        "field",
+        "for",
         "from",
+        "icon",
         "in",
         "into",
+        "of",
         "on",
         "open",
+        "option",
         "please",
         "press",
         "select",
+        "swatch",
+        "tab",
         "the",
         "to",
+        "tool",
         "with",
     }
 )
+_ELEMENT_SPELLING_SYNONYMS: dict[str, str] = {
+    "color": "colour",
+    "colour": "color",
+    "colors": "colours",
+    "colours": "colors",
+    "gray": "grey",
+    "grey": "gray",
+    "minimize": "minimise",
+    "minimise": "minimize",
+    "maximize": "maximise",
+    "maximise": "maximize",
+    "center": "centre",
+    "centre": "center",
+}
+_FRAME_NOISE_NAMES = frozenset(
+    {
+        "minimise",
+        "minimize",
+        "maximise",
+        "maximize",
+        "restore",
+        "close",
+        "system",
+        "what's new",
+        "sign in",
+        "open settings",
+    }
+)
+_SECONDARY_CHROME_NAMES = frozenset(
+    {
+        "share",
+        "fit to window",
+        "zoom",
+        "zoom in",
+        "zoom out",
+        "toolbar options",
+        "more options",
+        "copilot",
+        "crop",
+        "remove background",
+        "rotate",
+        "flip",
+        "resize and skew",
+        "right triangle",
+        "diamond",
+        "pentagon",
+        "hexagon",
+        "right arrow",
+        "left arrow",
+        "up arrow",
+        "down arrow",
+        "four-point star",
+        "five-point star",
+        "six-point star",
+        "rounded rectangular callout",
+        "oval callout",
+        "cloud callout",
+        "heart",
+        "lightning",
+    }
+)
+
+
+def _expand_element_words(words: set[str]) -> set[str]:
+    """Include common US/UK spelling equivalents when matching control names."""
+    expanded = set(words)
+    for word in words:
+        syn = _ELEMENT_SPELLING_SYNONYMS.get(word)
+        if syn:
+            expanded.add(syn)
+    return expanded
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,20 +322,22 @@ class WorldStateTracker:
                 return len(self._elements.get(int(window_hwnd), []))
             return sum(len(items) for items in self._elements.values())
 
-    def resolve_element(
-        self, query: str, *, role: str | None = None
-    ) -> ElementNode | None:
-        """Find the best matching indexed element, preferring the foreground window."""
+    def rank_elements(
+        self,
+        query: str,
+        *,
+        role: str | None = None,
+        require_bounds: bool = False,
+    ) -> list[tuple[int, ElementNode]]:
+        """Score and rank matching indexed elements, preferring concise foreground hits."""
         needle = query.strip().lower()
         if not needle:
-            return None
-        words = {
-            word
-            for word in re.findall(r"[a-z0-9]+", needle)
-            if len(word) >= 2 and word not in _ELEMENT_QUERY_STOPWORDS
-        }
+            return []
+        raw_words = [word for word in re.findall(r"[a-z0-9]+", needle) if len(word) >= 2]
+        words = {word for word in raw_words if word not in _ELEMENT_QUERY_STOPWORDS}
         if not words:
-            return None
+            return []
+        expanded_words = _expand_element_words(words)
         with self._lock:
             fg_hwnd = self._foreground.hwnd if self._foreground else 0
             if fg_hwnd:
@@ -269,38 +352,67 @@ class WorldStateTracker:
                     for element in items
                 ]
         scored: list[tuple[int, ElementNode]] = []
+        normalized_query = " ".join(re.findall(r"[a-z0-9]+", needle))
         for hwnd, element in pool:
             if role and role.lower() not in element.role.lower():
                 continue
-            text = element.search_text.lower()
-            element_words = set(re.findall(r"[a-z0-9]+", text))
-            overlap = words & element_words
+            if element.role == "canvas" and role != "canvas":
+                continue
+            if require_bounds and element.bounds == (0, 0, 0, 0):
+                continue
+            text = f"{element.name} {element.automation_id}".lower()
+            name_words = set(re.findall(r"[a-z0-9]+", element.name.lower()))
+            element_words = set(re.findall(r"[a-z0-9]+", text)) | {
+                w
+                for w in re.findall(r"[a-z0-9]+", element.role.lower())
+                if w not in _ELEMENT_QUERY_STOPWORDS
+            }
+            overlap = expanded_words & _expand_element_words(element_words)
             if not overlap:
                 continue
             score = len(overlap) * 4
             normalized_name = " ".join(re.findall(r"[a-z0-9]+", element.name.lower()))
-            normalized_query = " ".join(re.findall(r"[a-z0-9]+", needle))
             if normalized_query == normalized_name:
                 score += 10
-            elif normalized_query and normalized_query in text:
+            elif normalized_query and normalized_query in element.search_text.lower():
                 score += 4
+            if name_words and name_words <= expanded_words:
+                score += 6
+            else:
+                extra_name_words = len(_expand_element_words(name_words) - overlap)
+                score -= min(3, extra_name_words)
             if hwnd == fg_hwnd:
                 score += 1
             if element.source == "browser":
                 # DOM refs are more reliable than anonymous UIA nodes on web pages.
                 score += 1
             scored.append((score, element))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored
+
+    def resolve_element(
+        self, query: str, *, role: str | None = None
+    ) -> ElementNode | None:
+        """Find the best matching indexed element, preferring the foreground window."""
+        scored = self.rank_elements(query, role=role)
         if not scored:
             return None
-        scored.sort(key=lambda item: item[0], reverse=True)
         if len(scored) > 1 and scored[0][0] == scored[1][0]:
             return None
         return scored[0][1]
 
-    def planner_context(self, max_chars: int = 1600) -> str:
+    def planner_context(
+        self,
+        max_chars: int = 1800,
+        *,
+        viewport_bounds: tuple[int, int, int, int] | None = None,
+    ) -> str:
         """Render the graph for the Computer Use planner, including indexed elements."""
         with self._lock:
-            text = self._render_locked(include_elements=True)
+            text = self._render_locked(
+                include_elements=True,
+                viewport_bounds=viewport_bounds,
+            )
         if len(text) <= max_chars:
             return text
         return text[: max(0, max_chars - 3)].rstrip() + "..."
@@ -405,7 +517,12 @@ class WorldStateTracker:
         return text[: max(0, max_chars - 3)].rstrip() + "..."
 
     # -- internals -------------------------------------------------------
-    def _render_locked(self, include_elements: bool = False) -> str:
+    def _render_locked(
+        self,
+        include_elements: bool = False,
+        *,
+        viewport_bounds: tuple[int, int, int, int] | None = None,
+    ) -> str:
         lines: list[str] = []
         fg = self._foreground
         if fg is not None:
@@ -427,13 +544,49 @@ class WorldStateTracker:
             lines.append(f"FOCUSED CONTROL: {self._focused_label}")
         if include_elements:
             hwnd = fg.hwnd if fg is not None else 0
-            elements = self._elements.get(hwnd, [])
+            elements = [
+                el
+                for el in self._elements.get(hwnd, [])
+                if el.role != "canvas"
+            ]
             if elements:
+                # Prioritize primary workspace tools/swatches over secondary shapes & frame chrome.
+                bounded = [el for el in elements if el.bounds != (0, 0, 0, 0)]
+                pool = bounded if bounded else elements
+                primary_items: list[ElementNode] = []
+                secondary_items: list[ElementNode] = []
+                frame_items: list[ElementNode] = []
+                seen_names: set[tuple[str, tuple[int, int, int, int]]] = set()
+                for el in pool:
+                    low_name = el.name.strip().lower()
+                    # Drop duplicate ButtonControl copies of Shapes listitems when adjacent.
+                    dedup_key = (low_name, el.bounds)
+                    if dedup_key in seen_names:
+                        continue
+                    seen_names.add(dedup_key)
+                    if low_name in _FRAME_NOISE_NAMES:
+                        frame_items.append(el)
+                    elif low_name in _SECONDARY_CHROME_NAMES:
+                        secondary_items.append(el)
+                    else:
+                        primary_items.append(el)
+                ordered = (primary_items + secondary_items + frame_items)[:36]
+                vb_ox, vb_oy, vb_w, vb_h = viewport_bounds or (0, 0, 0, 0)
+
+                def _fmt_loc(el: ElementNode) -> str:
+                    if el.bounds == (0, 0, 0, 0):
+                        return ""
+                    cx, cy = el.center
+                    if vb_w > 1 and vb_h > 1:
+                        nx = max(0, min(1000, round(((cx - vb_ox) / (vb_w - 1)) * 1000)))
+                        ny = max(0, min(1000, round(((cy - vb_oy) / (vb_h - 1)) * 1000)))
+                        return f" @norm({nx}, {ny})"
+                    return f" @({cx}, {cy})"
+
                 shown = "; ".join(
                     f"[{i + 1}] {element.role.replace('Control', '')} "
-                    f"{element.name[:36]!r}"
-                    + (f" @{element.center}" if element.bounds != (0, 0, 0, 0) else "")
-                    for i, element in enumerate(elements[:16])
+                    f"{element.name[:36]!r}{_fmt_loc(element)}"
+                    for i, element in enumerate(ordered)
                 )
                 lines.append(f"ELEMENTS ({len(elements)}): {shown}")
         return "\n".join(lines)

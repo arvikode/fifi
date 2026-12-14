@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -87,8 +87,9 @@ def _build_planner_context(
     log: SessionLogger,
     goal: str,
 ) -> str:
+    del memory  # Spoken voice persona context belongs to Live chat, not action planning.
     parts: list[str] = []
-    screen_context = harness.planner_screen_context()
+    screen_context = harness.planner_screen_context(max_chars=1800)
     if screen_context.strip():
         parts.append(
             "LIVE ACCESSIBILITY OBSERVATION (current foreground window):\n"
@@ -127,13 +128,33 @@ def _build_planner_context(
             "browser. Use the screenshot and live accessibility observation; do "
             "not treat a separate managed browser page as the visible window."
         )
+    win_titles = [
+        line.split(": ", 1)[-1]
+        for line in screen_context.splitlines()
+        if line.startswith("OPEN WINDOWS:")
+    ]
     with contextlib.suppress(Exception):
-        parts.append(memory.render_prompt_context())
+        skill_ctx = skills.select_prompt_context(
+            goal,
+            active_app=foreground,
+            open_windows=win_titles,
+            max_chars=700,
+        )
+        if "**Edit this file to describe your own environment.**" not in skill_ctx:
+            parts.append(skill_ctx)
+        else:
+            # Drop unedited starter template block if other specific skills sit after it.
+            kept_blocks = [
+                blk
+                for blk in skill_ctx.split("\n[")
+                if "**Edit this file to describe your own environment.**" not in blk
+            ]
+            cleaned_skill_ctx = "\n[".join(kept_blocks).strip()
+            if cleaned_skill_ctx and cleaned_skill_ctx != "Workflow skills & context:":
+                parts.append(cleaned_skill_ctx)
     with contextlib.suppress(Exception):
-        parts.append(episodic.render_prompt_context(goal))
-    with contextlib.suppress(Exception):
-        parts.append(skills.select_prompt_context(goal, max_chars=500))
-    return "\n".join(part for part in parts if part.strip())[:2200]
+        parts.append(episodic.render_prompt_context(goal, max_chars=450))
+    return "\n".join(part for part in parts if part.strip())[:2800]
 
 
 def _build_task_manager(
@@ -157,6 +178,8 @@ def _build_task_manager(
         ComputerUsePlanner,
         PlannerProvider,
         build_complete_fn,
+        build_opencode_complete_fn,
+        find_opencode_cli,
     )
     from fifi.core.task_loop import Planner
     from fifi.tools.fifi_harness import HarnessStepExecutor
@@ -213,7 +236,21 @@ def _build_task_manager(
         requires_key = preset.requires_api_key if preset is not None else False
         default_key = preset.default_api_key if preset is not None else ""
         api_key = config.computer_use.api_key.strip()
-        if resolved_url and resolved_model and (not requires_key or api_key):
+        opencode_cli = (
+            find_opencode_cli()
+            if provider_name == "opencode" and not config.computer_use.base_url.strip()
+            else None
+        )
+        complete_fn: Callable[[list[dict[str, Any]]], str] | None = None
+        effective_provider = provider_name or "custom"
+        if opencode_cli is not None and resolved_model:
+            complete_fn = build_opencode_complete_fn(
+                resolved_model,
+                cli_path=opencode_cli,
+                timeout=max(90.0, config.computer_use.timeout_seconds),
+            )
+            effective_provider = "opencode"
+        elif resolved_url and resolved_model and (not requires_key or api_key):
             effective_spec = PlannerProvider(
                 name=provider_name or "custom",
                 base_url=resolved_url,
@@ -226,10 +263,14 @@ def _build_task_manager(
                 api_key,
                 timeout=config.computer_use.timeout_seconds,
             )
+            effective_provider = effective_spec.name
+
+        if complete_fn is not None:
+            bound_complete_fn = complete_fn
 
             def _make_chat_planner() -> Planner:
                 return ChatCompletionsPlanner(
-                    complete_fn,
+                    bound_complete_fn,
                     _capture_for_planner,
                     context_fn=_planner_context,
                     foreground_fn=harness.foreground_process_name,
@@ -238,7 +279,7 @@ def _build_task_manager(
                     target_browser=config.mcp.playwright_browser,
                     intent_confidence_threshold=config.computer_use.intent_confidence_threshold,
                     model_name=resolved_model,
-                    provider_name=effective_spec.name,
+                    provider_name=effective_provider,
                 )
 
             planner_factory = _make_chat_planner
@@ -249,6 +290,7 @@ def _build_task_manager(
     manager = TaskManager(
         planner_factory,
         HarnessStepExecutor(harness),
+        max_steps=max(24, int(config.computer_use.max_turns)),
         log=log.log,
     )
     harness.attach_task_manager(manager)

@@ -2,19 +2,32 @@
 
 import sys
 from pathlib import Path
+from typing import Any
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 
-def test_config_loads():
-    """Test that config loads with Computer Use settings."""
+def test_config_loads(tmp_path: Path, monkeypatch: Any) -> None:
+    """Test that config loads with Computer Use settings (both user .env and clean defaults)."""
     from fifi.config import FifiConfig
 
-    config = FifiConfig.load()
-    assert hasattr(config, "computer_use")
-    assert config.computer_use.enabled is not None
-    assert config.computer_use.model in [
+    active = FifiConfig.load()
+    assert hasattr(active, "computer_use")
+    assert active.computer_use.enabled is not None
+    assert active.computer_use.provider.strip()
+    assert active.computer_use.model.strip()
+
+    for var in (
+        "PLANNER_PROVIDER",
+        "PLANNER_MODEL",
+        "COMPUTER_USE_PROVIDER",
+        "COMPUTER_USE_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)
+    default_cfg = FifiConfig.load(tmp_path / "missing.yaml")
+    assert default_cfg.computer_use.model in [
         "gemini-4-live",
         "gemini-4-hydrogen",
         "gemini-4-neon",

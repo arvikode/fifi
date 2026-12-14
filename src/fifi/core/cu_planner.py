@@ -10,11 +10,16 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import os
 import re
+import shutil
+import subprocess
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, is_dataclass, replace
-from typing import Any, Protocol
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 from fifi.core.intent_gate import clarification_for_intent
 from fifi.core.planner_trace import (
@@ -88,28 +93,36 @@ def _normalize_confidence(value: Any) -> int | None:
 
 
 def _sanitize_drag_path(raw_path: str) -> tuple[str, tuple[int, int, int, int] | None]:
-    """Validate/clamp a multi-stroke Paint path and return (clean_path, endpoints)."""
+    """Validate/clamp multi-stroke segments and polylines and return (clean_path, endpoints)."""
     cleaned_segments: list[str] = []
     first_pt: tuple[int, int] | None = None
     last_pt: tuple[int, int] | None = None
-    for part in raw_path.replace("|", ";").split(";"):
-        chunk = part.strip()
-        if "->" not in chunk:
+    for chain in raw_path.replace("|", ";").split(";"):
+        if "->" not in chain:
             continue
-        left, right = chunk.split("->", 1)
-        try:
-            sx_s, sy_s = left.split(",", 1)
-            ex_s, ey_s = right.split(",", 1)
-            sx = _clamp_coord(sx_s)
-            sy = _clamp_coord(sy_s)
-            ex = _clamp_coord(ex_s)
-            ey = _clamp_coord(ey_s)
-        except ValueError:
+        pts: list[tuple[int, int]] = []
+        valid_chain = True
+        for raw_pt in chain.split("->"):
+            cleaned_pt = raw_pt.strip().strip("()[]")
+            if "," not in cleaned_pt:
+                valid_chain = False
+                break
+            xs, ys = cleaned_pt.split(",", 1)
+            px = _opt_coord(xs)
+            py = _opt_coord(ys)
+            if px is None or py is None:
+                valid_chain = False
+                break
+            pts.append((px, py))
+        if not valid_chain or len(pts) < 2:
             continue
         if first_pt is None:
-            first_pt = (sx, sy)
-        last_pt = (ex, ey)
-        cleaned_segments.append(f"{sx},{sy}->{ex},{ey}")
+            first_pt = pts[0]
+        last_pt = pts[-1]
+        for idx in range(len(pts) - 1):
+            sx, sy = pts[idx]
+            ex, ey = pts[idx + 1]
+            cleaned_segments.append(f"{sx},{sy}->{ex},{ey}")
     if not cleaned_segments or first_pt is None or last_pt is None:
         return "", None
     return "; ".join(cleaned_segments), (*first_pt, *last_pt)
@@ -1013,6 +1026,8 @@ class ComputerUsePlanner(_VisualPlannerBase):
         user_answer: str | None,
         memory_context: str = "",
         intent_confidence_threshold: float = 0.80,
+        *,
+        plan_note: str = "",
     ) -> str:
         lines = [f"TASK: {goal}"]
         lines.append(
@@ -1040,13 +1055,50 @@ class ComputerUsePlanner(_VisualPlannerBase):
             )
         if evidence:
             lines.append("PREVIOUS STEPS:")
-            for item in evidence[-5:]:
-                status = "ok" if item.ok else "FAILED"
-                lines.append(
-                    f"- [{status}] {item.step.tool} {item.step.args} -> {item.output[:360]}"
+            split_idx = max(0, len(evidence) - 4)
+            earlier = evidence[:split_idx]
+            if len(earlier) > 28:
+                shown_earlier: list[tuple[int, StepEvidence | None]] = [
+                    (idx + 1, item) for idx, item in enumerate(earlier[:4])
+                ]
+                shown_earlier.append((-1, None))
+                tail_start = len(earlier) - 24
+                shown_earlier.extend(
+                    (tail_start + off + 1, item) for off, item in enumerate(earlier[-24:])
                 )
-                if item.world_summary:
-                    lines.append(f"  state: {item.world_summary[:200]}")
+            else:
+                shown_earlier = [(idx + 1, item) for idx, item in enumerate(earlier)]
+            for idx, item in shown_earlier:
+                if item is None:
+                    lines.append(f"- ... ({len(earlier) - 28} earlier steps omitted) ...")
+                    continue
+                status = "ok" if item.ok else "FAILED"
+                first_out = item.output.splitlines()[0] if item.output else ""
+                brief_args = _compact_step_args(item.step.args)
+                lines.append(
+                    f"- #{idx} [{status}] {item.step.tool}({brief_args}) -> "
+                    f"{compact_text(first_out, 85)}"
+                )
+            recent = evidence[split_idx:]
+            prev_world = ""
+            for offset, item in enumerate(recent):
+                idx = split_idx + offset + 1
+                status = "ok" if item.ok else "FAILED"
+                out_limit = 650 if offset >= len(recent) - 2 else 320
+                lines.append(
+                    f"- #{idx} [{status}] {item.step.tool} {item.step.args} -> "
+                    f"{item.output[:out_limit]}"
+                )
+                world = item.world_summary.strip()
+                if world and (offset == len(recent) - 1 or world != prev_world):
+                    lines.append(f"  state: {world[:200]}")
+                if world:
+                    prev_world = world
+        tracked = _summarize_tracked_state(evidence)
+        if tracked:
+            lines.append(f"TRACKED STATE:\n{tracked}")
+        if plan_note.strip():
+            lines.append(f"PLANNER SCRATCHPAD (your prior plan): {plan_note.strip()}")
         if user_answer:
             lines.append(f"USER ANSWER: {user_answer}")
         lines.append(
@@ -1062,6 +1114,51 @@ class ComputerUsePlanner(_VisualPlannerBase):
 # ── OpenAI-compatible planner providers (NVIDIA / OpenRouter / OpenCode) ──────
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+_UIA_MATCH_RE = re.compile(
+    r"\[world graph:\s*(?:button|listitem|menuitem|radiobutton|checkbox|combobox)\s+'([^']+)'\]",
+    re.IGNORECASE,
+)
+_PAINT_TOOLS = frozenset(
+    {
+        "pencil",
+        "fill",
+        "text",
+        "eraser",
+        "colour picker",
+        "color picker",
+        "magnifier",
+        "brushes",
+        "brush",
+    }
+)
+_PAINT_COLORS = frozenset(
+    {
+        "black",
+        "grey",
+        "gray",
+        "dark red",
+        "red",
+        "orange",
+        "yellow",
+        "green",
+        "turquoise",
+        "indigo",
+        "purple",
+        "white",
+        "light grey",
+        "light gray",
+        "brown",
+        "rose",
+        "gold",
+        "light yellow",
+        "lime",
+        "light turquoise",
+        "blue-grey",
+        "blue-gray",
+        "lavender",
+    }
+)
+_MAX_HTTP_HISTORY_TURNS = 10
 
 _ACTION_PROMPT = (
     "Return exactly ONE JSON action and nothing else: "
@@ -1072,8 +1169,152 @@ _ACTION_PROMPT = (
     '"direction":"up|down|left|right","end_x":0-1000,"end_y":0-1000,"path":"",'
     '"app_name":"","window_action":"open|switch|maximize|minimize|restore|close|list_open",'
     '"url":"","reason":"","question":"","options":[],'
-    '"intent_confidence":0-100,"understood_intent":"","clarification_question":""}'
+    '"intent_confidence":0-100,"understood_intent":"","clarification_question":"","plan":""}'
 )
+
+
+def _compact_step_args(args: dict[str, Any]) -> str:
+    """Format step arguments compactly for long chronological history lines."""
+    parts: list[str] = []
+    path_val = str(args.get("path") or "").strip()
+    for key, val in args.items():
+        if val in ("", None, False):
+            continue
+        if key == "path" and path_val:
+            pts = [p.strip() for p in re.split(r"\s*(?:->|;)\s*", path_val) if p.strip()]
+            if len(pts) > 2:
+                parts.append(f"path={pts[0]}..{pts[-1]}({len(pts)}pts)")
+            else:
+                parts.append(f"path={path_val}")
+            continue
+        parts.append(f"{key}={compact_text(str(val), 48)}")
+    return ", ".join(parts)
+
+
+def _summarize_tracked_state(evidence: list[StepEvidence]) -> str:
+    """Derive deterministic UI/Paint state across all steps so planners never lose track."""
+    if not evidence:
+        return ""
+    paint_seen = False
+    active_tool = ""
+    active_color = ""
+    drag_count = 0
+    stroke_segments = 0
+    drawn_labels: list[str] = []
+    fill_clicks: list[str] = []
+    coord_clicks: list[str] = []
+
+    for item in evidence:
+        out_low = item.output.lower()
+        world_low = item.world_summary.lower()
+        app_arg = str(item.step.args.get("app_name") or "").strip().lower()
+        if "mspaint" in out_low or "mspaint" in world_low or app_arg in {"paint", "mspaint"}:
+            paint_seen = True
+        if not item.ok:
+            continue
+        tool = item.step.tool
+        args = item.step.args
+        if tool == "click_screen":
+            coord_only = bool(args.get("coordinate_only", False))
+            if not coord_only:
+                matched = _UIA_MATCH_RE.search(item.output)
+                candidate = (
+                    matched.group(1).strip() if matched else str(args.get("label") or "").strip()
+                )
+                low_cand = candidate.lower()
+                if low_cand in _PAINT_TOOLS or "brush" in low_cand:
+                    active_tool = candidate
+                elif low_cand in _PAINT_COLORS:
+                    active_color = candidate
+            else:
+                pt = f"({args.get('x')},{args.get('y')})"
+                lbl = compact_text(str(args.get("label") or "").strip(), 32)
+                if active_tool.lower() == "fill":
+                    fill_clicks.append(f"{active_color or 'current'}@{pt}")
+                else:
+                    coord_clicks.append(f"{lbl or 'pt'}@{pt}")
+        elif tool == "drag_screen":
+            drag_count += 1
+            path_str = str(args.get("path") or "").strip()
+            stroke_segments += (path_str.count(";") + 1) if path_str else 1
+            lbl = compact_text(str(args.get("label") or "").strip(), 36)
+            sx = args.get("start_x", "")
+            sy = args.get("start_y", "")
+            ex = args.get("end_x", "")
+            ey = args.get("end_y", "")
+            desc = lbl or "stroke"
+            drawn_labels.append(f"{desc}[{sx},{sy}..{ex},{ey}]")
+
+    lines: list[str] = []
+    if paint_seen or active_tool or active_color:
+        lines.append(
+            f"- Paint active tool: {active_tool or 'unknown'} | "
+            f"active color: {active_color or 'unknown'}"
+        )
+    if drag_count:
+        recent_drags = "; ".join(drawn_labels[-6:])
+        lines.append(
+            f"- Completed drags: {drag_count} ({stroke_segments} segment(s)) — {recent_drags}"
+        )
+    if fill_clicks:
+        lines.append(f"- Completed fills: {', '.join(fill_clicks[-8:])}")
+    elif coord_clicks:
+        lines.append(f"- Recent coordinate clicks: {', '.join(coord_clicks[-6:])}")
+    if active_tool.lower() == "fill":
+        lines.append(
+            "- WARNING: Fill (bucket) tool is currently active — click inside closed outlined "
+            "regions to fill them, OR click Pencil/Brush BEFORE issuing any drag_screen!"
+        )
+    return "\n".join(lines)
+
+
+def _extract_plan_note(raw: str) -> str:
+    """Read optional `"plan"` scratchpad text from planner JSON output."""
+    data = _extract_first_json_object(raw or "")
+    if not isinstance(data, dict):
+        return ""
+    plan_val = data.get("plan")
+    if not isinstance(plan_val, str):
+        return ""
+    return compact_text(plan_val, 480)
+
+
+def _build_opencode_delta_prompt(
+    *,
+    goal: str,
+    evidence: list[StepEvidence],
+    user_answer: str | None,
+    memory_context: str,
+    plan_note: str,
+    turn_number: int,
+) -> str:
+    """Build a crisp delta observation for OpenCode `--session` turns after turn 1."""
+    lines = [f"TURN {turn_number} OBSERVATION (task: {goal})"]
+    if evidence:
+        lines.append("LATEST STEP RESULT(S):")
+        recent = evidence[-2:]
+        start_idx = len(evidence) - len(recent) + 1
+        for offset, item in enumerate(recent):
+            status = "ok" if item.ok else "FAILED"
+            lines.append(
+                f"- #{start_idx + offset} [{status}] {item.step.tool} {item.step.args} -> "
+                f"{item.output[:650]}"
+            )
+    tracked = _summarize_tracked_state(evidence)
+    if tracked:
+        lines.append(f"TRACKED STATE:\n{tracked}")
+    if plan_note.strip():
+        lines.append(f"YOUR PREVIOUS PLAN NOTE: {plan_note.strip()}")
+    if memory_context.strip():
+        lines.append(f"CURRENT CONTEXT:\n{memory_context.strip()}")
+    if user_answer:
+        lines.append(f"USER ANSWER: {user_answer}")
+    lines.append(
+        "Inspect the attached current screenshot, continue from your previous session progress, "
+        "do NOT invoke workspace tools, and return ONLY ONE JSON action object:\n"
+        f"{_ACTION_PROMPT}"
+    )
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1115,8 +1356,8 @@ PLANNER_PROVIDERS: dict[str, PlannerProvider] = {
     ),
     "opencode": PlannerProvider(
         "opencode",
-        "https://opencode.ai/inference/openai/v1/chat/completions",
-        "muse-ember-1.1-free",
+        "https://opencode.ai/zen/v1/chat/completions",
+        "opencode/muse-ember-1.1-free#max",
         requires_api_key=False,
         default_api_key="public",
     ),
@@ -1404,8 +1645,28 @@ def parse_planner_reply(
     )
 
 
+@runtime_checkable
+class _SessionCompleter(Protocol):
+    """Protocol for persistent CLI/session completers such as OpenCode CLI."""
+
+    @property
+    def session_id(self) -> str | None: ...
+
+    @property
+    def last_reasoning(self) -> str: ...
+
+    def complete_turn(
+        self,
+        *,
+        prompt: str,
+        delta_prompt: str,
+        jpeg_bytes: bytes | None,
+        reset_session: bool = False,
+    ) -> str: ...
+
+
 class ChatCompletionsPlanner(_VisualPlannerBase):
-    """Planner for OpenAI-compatible vision models (Gemini chat, OpenCode, NVIDIA, Ollama)."""
+    """Planner for OpenAI-compatible & OpenCode session vision models."""
 
     def __init__(
         self,
@@ -1435,6 +1696,8 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
         )
         self._complete_fn = complete_fn
         self._capture_fn = capture_fn
+        self._plan_note = ""
+        self._conversation_turns: list[tuple[str, str]] = []
 
     def decide(
         self,
@@ -1446,6 +1709,10 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
         pre_decision = self._pre_decide_policy(goal, evidence, user_answer)
         if pre_decision is not None:
             return pre_decision
+        reset_session = not evidence and user_answer is None
+        if reset_session:
+            self._plan_note = ""
+            self._conversation_turns.clear()
         capture = self._capture_fn()
         if capture is None:
             self._emit(
@@ -1469,8 +1736,28 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
             user_answer,
             memory_context,
             self._intent_confidence_threshold,
+            plan_note=self._plan_note,
         )
         full_text = f"{PLANNER_HARNESS_INSTRUCTIONS}\n\n{prompt}\n{_ACTION_PROMPT}"
+        session_completer = (
+            self._complete_fn if isinstance(self._complete_fn, _SessionCompleter) else None
+        )
+        prior_sid = str(session_completer.session_id or "") if session_completer else ""
+        delta_prompt = ""
+        if session_completer is not None:
+            delta_prompt = _build_opencode_delta_prompt(
+                goal=goal,
+                evidence=evidence,
+                user_answer=user_answer,
+                memory_context=memory_context,
+                plan_note=self._plan_note,
+                turn_number=max(self._turn_index + 1, len(evidence) + 1),
+            )
+        shown_sent_text = (
+            delta_prompt
+            if (session_completer is not None and prior_sid and not reset_session)
+            else full_text
+        )
         content: list[dict[str, Any]] = [
             {"type": "text", "text": full_text},
             {
@@ -1487,20 +1774,30 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
             width=capture.width,
             height=capture.height,
         )
+        session_tag = (
+            f" | session={prior_sid or 'new'}"
+            if session_completer is not None
+            else f" | history_turns={len(self._conversation_turns)}"
+            if self._conversation_turns
+            else ""
+        )
         sent_summary = (
             f"Goal: {compact_text(goal, 90)} | "
             f"evidence={len(evidence)} step(s) | "
             f"viewport={capture.width}x{capture.height}"
+            f"{session_tag}"
         )
         preview_payload = json.dumps(
             {
                 "provider": self._provider_name,
                 "model": self._model_name,
+                "history_turns": len(self._conversation_turns),
+                "session_id": prior_sid,
                 "messages": [
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": full_text},
+                            {"type": "text", "text": shown_sent_text},
                             {
                                 "type": "image_url",
                                 "image_url": {
@@ -1527,7 +1824,7 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
                 model=self._model_name,
                 provider=self._provider_name,
                 sent_summary=sent_summary,
-                sent_text=full_text,
+                sent_text=shown_sent_text,
                 sent_payload_json=preview_payload,
                 sent_images=(sent_img,),
                 task_state=TaskState.PLANNING.value,
@@ -1535,7 +1832,27 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
         )
         t0 = time.monotonic()
         try:
-            raw = self._complete_fn([{"role": "user", "content": content}])
+            if session_completer is not None:
+                full_cli_prompt = (
+                    f"{full_text}\n"
+                    "IMPORTANT: Workspace tool execution is disabled for visual planning. "
+                    "Do NOT attempt to call tools; inspect the attached screenshot and reply "
+                    "ONLY with the single JSON action object."
+                )
+                raw = session_completer.complete_turn(
+                    prompt=full_cli_prompt,
+                    delta_prompt=delta_prompt,
+                    jpeg_bytes=capture.jpeg_bytes,
+                    reset_session=reset_session,
+                )
+            else:
+                messages: list[dict[str, Any]] = []
+                recent_turns = self._conversation_turns[-_MAX_HTTP_HISTORY_TURNS:]
+                for prev_user, prev_assistant in recent_turns:
+                    messages.append({"role": "user", "content": prev_user})
+                    messages.append({"role": "assistant", "content": prev_assistant})
+                messages.append({"role": "user", "content": content})
+                raw = self._complete_fn(messages)
         except Exception as exc:
             latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
             self._emit(
@@ -1548,7 +1865,7 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
                     model=self._model_name,
                     provider=self._provider_name,
                     sent_summary=sent_summary,
-                    sent_text=full_text,
+                    sent_text=shown_sent_text,
                     sent_payload_json=preview_payload,
                     sent_images=(sent_img,),
                     received_short=compact_text(str(exc), 160),
@@ -1569,6 +1886,17 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
                 options=("retry", "cancel"),
             )
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        new_plan = _extract_plan_note(raw)
+        if new_plan:
+            self._plan_note = new_plan
+        last_step_note = (
+            f"Last step [{('ok' if evidence[-1].ok else 'FAILED')}]: "
+            f"{evidence[-1].step.tool} -> {compact_text(evidence[-1].output, 220)}"
+            if evidence
+            else f"Initial observation for task: {compact_text(goal, 180)}"
+        )
+        turn_digest = f"[Turn {self._turn_index + 1}] {last_step_note}"
+        self._conversation_turns.append((turn_digest, raw))
         parsed = parse_planner_reply(
             raw,
             goal=goal,
@@ -1585,6 +1913,15 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
             for s in decision.steps
         )
         step_summary = ", ".join(f"{s.tool}({s.args})" for s in decision.steps)
+        cli_reasoning = (
+            session_completer.last_reasoning.strip() if session_completer is not None else ""
+        )
+        thinking_full = (
+            f"{cli_reasoning}\n\nDecision: {decision.summary}"
+            if cli_reasoning and decision.summary
+            else cli_reasoning or decision.summary or raw
+        )
+        thinking_short = compact_text(decision.summary or cli_reasoning or raw, 160)
         self._emit(
             PlannerTraceEvent(
                 task_id=self._task_id,
@@ -1595,11 +1932,11 @@ class ChatCompletionsPlanner(_VisualPlannerBase):
                 model=self._model_name,
                 provider=self._provider_name,
                 sent_summary=sent_summary,
-                sent_text=full_text,
+                sent_text=shown_sent_text,
                 sent_payload_json=preview_payload,
                 sent_images=(sent_img,),
-                thinking_short=compact_text(decision.summary or raw, 160),
-                thinking_full=decision.summary or raw,
+                thinking_short=thinking_short,
+                thinking_full=thinking_full,
                 received_short=(
                     f"{decision.kind.upper()}: "
                     f"{step_summary or compact_text(decision.summary, 140)}"
@@ -1634,6 +1971,267 @@ def _extract_message_text(message: dict[str, Any]) -> str:
     return str(content or "")
 
 
+def find_opencode_cli() -> Path | None:
+    """Locate `opencode-cli.exe` / `opencode` portably across standard Windows install paths."""
+    env_cli = os.environ.get("OPENCODE_CLI", "").strip()
+    if env_cli and Path(env_cli).is_file():
+        return Path(env_cli)
+    for name in ("opencode", "opencode-cli"):
+        hit = shutil.which(name)
+        if hit:
+            return Path(hit)
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    app_data = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    candidates: list[Path] = [
+        local_app / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe",
+        Path.home() / ".opencode" / "bin" / "opencode.exe",
+        Path.home() / ".bun" / "bin" / "opencode.exe",
+        app_data / "npm" / "opencode.cmd",
+        Path.home() / "scoop" / "shims" / "opencode.exe",
+    ]
+    nvm_dir = local_app / "nvm"
+    if nvm_dir.is_dir():
+        candidates.extend(nvm_dir.glob("*/node_modules/@opencode/cli/bin/opencode.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _opencode_planner_cache_dir() -> Path:
+    """Return isolated scratch workspace/frame dir under `%LOCALAPPDATA%\\fifi\\`."""
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    cache_dir = local_app / "fifi" / "cache" / "opencode_planner"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def _format_opencode_cli_model(model: str) -> str:
+    """Normalize an OpenCode planner model identifier for `opencode-cli -m`."""
+    cleaned = model.strip()
+    if not cleaned:
+        return "opencode/muse-ember-1.1-free#max"
+    base, sep, variant = cleaned.partition("#")
+    base = base.strip()
+    if "/" not in base:
+        base = f"opencode/{base}"
+    return f"{base}{sep}{variant.strip()}" if sep else base
+
+
+def _decode_data_url_jpeg(messages: list[dict[str, Any]]) -> tuple[str, bytes | None]:
+    """Extract plain prompt text and optional base64 JPEG from the latest user message."""
+    if not messages:
+        return "", None
+    last = messages[-1].get("content")
+    if isinstance(last, str):
+        return last, None
+    if not isinstance(last, list):
+        return str(last or ""), None
+    text_parts: list[str] = []
+    jpeg_bytes: bytes | None = None
+    for part in last:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") in {"text", "output_text", None}:
+            txt = str(part.get("text") or "")
+            if txt:
+                text_parts.append(txt)
+        elif part.get("type") == "image_url":
+            img_obj = part.get("image_url")
+            url = str(img_obj.get("url") or "") if isinstance(img_obj, dict) else ""
+            if url.startswith("data:image/") and ";base64," in url:
+                b64 = url.split(";base64,", 1)[1]
+                with contextlib.suppress(Exception):
+                    jpeg_bytes = base64.b64decode(b64)
+    return "\n".join(text_parts), jpeg_bytes
+
+
+class OpenCodeSessionCompleter:
+    """Persistent multi-turn OpenCode CLI completer (`--session` + `-f` vision frames)."""
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        cli_path: Path | None = None,
+        timeout: float = 90.0,
+    ) -> None:
+        self._cli_path = cli_path or find_opencode_cli()
+        self._model = _format_opencode_cli_model(model)
+        self._timeout = max(30.0, float(timeout))
+        self._session_id: str | None = None
+        self._last_reasoning: str = ""
+
+    @property
+    def session_id(self) -> str | None:
+        """Current OpenCode CLI conversation session ID across turns."""
+        return self._session_id
+
+    @property
+    def last_reasoning(self) -> str:
+        """Full `--thinking` reasoning trace from the latest OpenCode CLI turn."""
+        return self._last_reasoning
+
+    def _run_once(
+        self,
+        *,
+        prompt_text: str,
+        jpeg_bytes: bytes | None,
+        session_id: str | None,
+    ) -> tuple[int, str | None, str, str, str]:
+        if self._cli_path is None:
+            raise RuntimeError("OpenCode CLI executable was not found on this machine.")
+        cache_dir = _opencode_planner_cache_dir()
+        shot_path: Path | None = None
+        if jpeg_bytes:
+            shot_path = cache_dir / f"frame_{uuid.uuid4().hex[:10]}.jpg"
+            shot_path.write_bytes(jpeg_bytes)
+        cmd: list[str] = [
+            str(self._cli_path),
+            "run",
+            "--standalone",
+            "--archived",
+            "-m",
+            self._model,
+            "--format",
+            "json",
+            "--thinking",
+        ]
+        if session_id:
+            cmd.extend(["--session", session_id])
+        if shot_path is not None:
+            cmd.extend(["-f", str(shot_path)])
+        cmd.extend(["--", prompt_text])
+        env = os.environ.copy()
+        # Disable MCP servers inside planner subprocess; do NOT pass tools:*:false.
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+            {
+                "mcp": {
+                    "fifi-harness": {"enabled": False},
+                    "browse": {"enabled": False},
+                }
+            }
+        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cache_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self._timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"opencode planner timed out after {int(self._timeout)}s"
+            ) from exc
+        finally:
+            if shot_path is not None:
+                with contextlib.suppress(OSError):
+                    shot_path.unlink()
+
+        new_sid: str | None = session_id
+        reasoning_parts: list[str] = []
+        text_parts: list[str] = []
+        error_parts: list[str] = []
+        for raw_line in (proc.stdout or "").splitlines():
+            line = raw_line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            sid = ev.get("sessionID")
+            if isinstance(sid, str) and sid.strip():
+                new_sid = sid.strip()
+            ev_type = ev.get("type")
+            raw_part = ev.get("part")
+            part: dict[str, Any] = raw_part if isinstance(raw_part, dict) else {}
+            if ev_type == "reasoning":
+                txt = part.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    reasoning_parts.append(txt.strip())
+            elif ev_type == "text":
+                txt = part.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    text_parts.append(txt.strip())
+            elif ev_type == "error":
+                err_obj = ev.get("error") or part
+                error_parts.append(str(err_obj))
+
+        reasoning = "\n".join(reasoning_parts).strip()
+        reply = "\n".join(text_parts).strip()
+        err_msg = "; ".join(error_parts).strip() or (proc.stderr or "").strip()
+        return proc.returncode, new_sid, reasoning, reply, err_msg
+
+    def complete_turn(
+        self,
+        *,
+        prompt: str,
+        delta_prompt: str,
+        jpeg_bytes: bytes | None,
+        reset_session: bool = False,
+    ) -> str:
+        """Execute one stateful OpenCode CLI planner turn and retain `session_id`."""
+        if reset_session:
+            self._session_id = None
+            self._last_reasoning = ""
+        use_sid = self._session_id
+        send_prompt = delta_prompt if (use_sid and delta_prompt.strip()) else prompt
+        rc, new_sid, reasoning, reply, err_msg = self._run_once(
+            prompt_text=send_prompt,
+            jpeg_bytes=jpeg_bytes,
+            session_id=use_sid,
+        )
+        # If resuming a session failed before emitting text, fall back cleanly once to a fresh one.
+        if use_sid and (rc != 0 or not reply):
+            self._session_id = None
+            rc, new_sid, reasoning, reply, err_msg = self._run_once(
+                prompt_text=prompt,
+                jpeg_bytes=jpeg_bytes,
+                session_id=None,
+            )
+        self._last_reasoning = reasoning
+        if new_sid:
+            self._session_id = new_sid
+        if not reply and reasoning and "{" in reasoning and "}" in reasoning:
+            reply = reasoning
+        if rc != 0 and not reply:
+            raise RuntimeError(f"opencode planner failed (rc={rc}): {err_msg or 'unknown error'}")
+        if not reply:
+            raise RuntimeError(
+                f"opencode planner returned empty output: {err_msg or 'no text event'}"
+            )
+        return reply
+
+    def __call__(self, messages: list[dict[str, Any]]) -> str:
+        prompt_text, jpeg_bytes = _decode_data_url_jpeg(messages)
+        return self.complete_turn(
+            prompt=prompt_text,
+            delta_prompt=prompt_text,
+            jpeg_bytes=jpeg_bytes,
+            reset_session=len(messages) <= 1 and self._session_id is None,
+        )
+
+
+def build_opencode_complete_fn(
+    model: str,
+    *,
+    cli_path: Path | None = None,
+    timeout: float = 90.0,
+) -> OpenCodeSessionCompleter:
+    """Create a stateful OpenCode CLI session completer for `ChatCompletionsPlanner`."""
+    return OpenCodeSessionCompleter(model, cli_path=cli_path, timeout=timeout)
+
+
 def build_complete_fn(
     provider: PlannerProvider, api_key: str, *, timeout: float = 90.0
 ) -> Callable[[list[dict[str, Any]]], str]:
@@ -1651,7 +2249,7 @@ def build_complete_fn(
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
-            "max_tokens": 2048,
+            "max_tokens": 8192,
             "temperature": 0,
         }
         if variant is not None:
@@ -1667,7 +2265,7 @@ def build_complete_fn(
                 adapted = dict(payload)
                 retry = False
                 if "max_tokens" in err_low and "max_completion_tokens" in err_low:
-                    adapted["max_completion_tokens"] = adapted.pop("max_tokens", 2048)
+                    adapted["max_completion_tokens"] = adapted.pop("max_tokens", 8192)
                     retry = True
                 if "reasoning_effort" in err_low and "reasoning_effort" in adapted:
                     adapted.pop("reasoning_effort", None)

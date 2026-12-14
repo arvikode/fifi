@@ -302,8 +302,25 @@ Inbox-to-Chat click after the target-selection fix.
 
 ### Unified planner capabilities & `.env` model selection (2026-12-14)
 - Added `VOICE_MODEL` / `PLANNER_PROVIDER` / `PLANNER_MODEL` / `PLANNER_BASE_URL` / `PLANNER_API_KEY`
-  `.env` overrides with strict key isolation, dynamic `app.py` task-manager wiring (supporting
-  `gemini`, `gemini-chat`, `opencode`, `ollama`, `openai`, `nvidia`, `openrouter`, and `custom`),
-  shared `_VisualPlannerBase` / `PLANNER_HARNESS_INSTRUCTIONS`, and full `path` / `coordinate_only` /
-  `app_name` / `inspect` / `window_control` support across both `GeminiComputerUseProvider` and
-  `ChatCompletionsPlanner` (`tests/test_unified_planner.py`).
+  (plus `OPEN_CODE` / `NVIDIA` / `OPEN_ROUTER` aliases) `.env` overrides with strict key isolation,
+  dynamic `app.py` task-manager wiring (supporting `gemini`, `gemini-chat`, `opencode`, `ollama`,
+  `openai`, `nvidia`, `openrouter`, and `custom`), shared `_VisualPlannerBase` /
+  `PLANNER_HARNESS_INSTRUCTIONS`, and full `path` / `coordinate_only` / `app_name` / `inspect` /
+  `window_control` support across both `GeminiComputerUseProvider` and `ChatCompletionsPlanner`
+  (`tests/test_unified_planner.py`).
+
+### Stateful planner memory, Paint Win32 precision, & OpenCode `--session` planner (2026-12-14)
+- Fixed remaining Paint harness bugs: unified `@norm(nx, ny)` coordinates in `WorldStateTracker`,
+  `color`/`colour` synonyms, Paint `image` UIA canvas bounds + `src/fifi/skills/paint.md`,
+  Win32 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` mouse drags/clicks (eliminating pointer
+  acceleration overshoot), `ActionLedger` `_visual_epoch` across repeated tool switches, active
+  Ribbon toggle detection (`_uia_control_is_active`), and Paint HWND refocus before canvas clicks
+  (clearing `Pop-upHost` Ribbon focus).
+- Eliminated stateless planner amnesia in `cu_planner.py` + `app.py` via full chronological
+  `PREVIOUS STEPS`, deterministic `TRACKED STATE` (Paint active tool/color + drag/fill counts),
+  model `"plan"` scratchpad persistence, multi-turn HTTP `messages` history (`max_tokens=8192`),
+  and persistent `OpenCodeSessionCompleter` (`--session`, `--thinking`, `-f` frames under
+  `%LOCALAPPDATA%\fifi\cache\opencode_planner\`).
+- Configured default `.env` to split voice (`VOICE_MODEL=gemini-4-live`) and free high-reasoning
+  vision planning (`PLANNER_PROVIDER=opencode`, `PLANNER_MODEL=opencode/muse-ember-1.1-free#max`);
+  verified live MS Paint colored dog completion (`25` turns, `23/24` verified steps).

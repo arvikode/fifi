@@ -78,6 +78,8 @@ _MOUSEEVENTF_RIGHTDOWN = 0x0008
 _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_HWHEEL = 0x1000
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
 
 _VK_MEDIA_NEXT_TRACK = 0xB0
 _VK_MEDIA_PREV_TRACK = 0xB1
@@ -293,6 +295,12 @@ def _perform_win32_mouse_click(px: int, py: int, *, button: str = "left", clicks
             user32 = ctypes.windll.user32
             if not user32.SetCursorPos(int(px), int(py)):
                 return False
+            ox, oy, vw, vh = get_virtual_screen_bounds()
+            abs_flags = _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
+            ax = max(0, min(65535, int(((int(px) - ox) + 0.5) * 65536 / max(1, vw))))
+            ay = max(0, min(65535, int(((int(py) - oy) + 0.5) * 65536 / max(1, vh))))
+            mv_abs = _INP(type=0, u=_U(mi=_MI(ax, ay, 0, abs_flags, 0, 0)))
+            user32.SendInput(1, ctypes.byref(mv_abs), ctypes.sizeof(_INP))
             # Relative move nudge wakes auto-hidden hover controls (e.g., YouTube player bar).
             nudge_a = _INP(type=0, u=_U(mi=_MI(1, 0, 0, _MOUSEEVENTF_MOVE, 0, 0)))
             nudge_b = _INP(type=0, u=_U(mi=_MI(-1, 0, 0, _MOUSEEVENTF_MOVE, 0, 0)))
@@ -318,7 +326,7 @@ def _perform_win32_mouse_click(px: int, py: int, *, button: str = "left", clicks
 
 
 def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
-    """Press, smoothly drag across screen coordinates, and release left button."""
+    """Press, smoothly drag across screen coordinates without pointer acceleration, and release."""
     if sys.platform != "win32":
         return False
 
@@ -343,26 +351,28 @@ def _perform_win32_mouse_drag(sx: int, sy: int, ex: int, ey: int) -> bool:
             user32 = ctypes.windll.user32
             if not user32.SetCursorPos(int(sx), int(sy)):
                 return False
+            ox, oy, vw, vh = get_virtual_screen_bounds()
+            abs_flags = _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
+
+            def _to_abs(px: int, py: int) -> tuple[int, int]:
+                ax = max(0, min(65535, int(((px - ox) + 0.5) * 65536 / max(1, vw))))
+                ay = max(0, min(65535, int(((py - oy) + 0.5) * 65536 / max(1, vh))))
+                return ax, ay
+
             time.sleep(0.025)
             down = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, 0)))
             if int(user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_INP))) != 1:
                 return False
             time.sleep(0.025)
             dist = math.hypot(ex - sx, ey - sy)
-            steps = max(4, min(14, round(dist / 24.0) + 2))
-            prev_x, prev_y = int(sx), int(sy)
+            steps = max(6, min(20, round(dist / 16.0) + 2))
             for step in range(1, steps + 1):
                 cur_x = round(sx + (ex - sx) * (step / steps))
                 cur_y = round(sy + (ey - sy) * (step / steps))
-                dx = cur_x - prev_x
-                dy = cur_y - prev_y
-                if dx or dy:
-                    mv = _INP(type=0, u=_U(mi=_MI(dx, dy, 0, _MOUSEEVENTF_MOVE, 0, 0)))
-                    user32.SendInput(1, ctypes.byref(mv), ctypes.sizeof(_INP))
-                    if not user32.SetCursorPos(cur_x, cur_y):
-                        break
-                prev_x, prev_y = cur_x, cur_y
-                time.sleep(0.008)
+                ax, ay = _to_abs(cur_x, cur_y)
+                mv = _INP(type=0, u=_U(mi=_MI(ax, ay, 0, abs_flags, 0, 0)))
+                user32.SendInput(1, ctypes.byref(mv), ctypes.sizeof(_INP))
+                time.sleep(0.004)
             time.sleep(0.025)
             up = _INP(type=0, u=_U(mi=_MI(0, 0, 0, _MOUSEEVENTF_LEFTUP, 0, 0)))
             if int(user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_INP))) != 1:
@@ -613,6 +623,66 @@ _CANVAS_LABEL_TOKENS = (
     "region",
     "area",
     "point",
+)
+_PAINT_UI_CONTROL_TOKENS = (
+    "fill",
+    "pencil",
+    "brush",
+    "eraser",
+    "picker",
+    "magnifier",
+    "size",
+    "color",
+    "colour",
+    "edit",
+    "save",
+    "file",
+    "view",
+    "shape",
+    "oval",
+    "line",
+    "curve",
+    "rect",
+    "triangle",
+    "polygon",
+    "diamond",
+    "star",
+    "select",
+    "crop",
+    "rotate",
+    "flip",
+    "resize",
+    "zoom",
+    "undo",
+    "redo",
+    "copilot",
+    "layers",
+    "close",
+    "minim",
+    "maxim",
+    "restore",
+    "don't",
+    "dont",
+    "cancel",
+    "menu",
+    "button",
+    "tab",
+    "black",
+    "grey",
+    "gray",
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "turquoise",
+    "indigo",
+    "purple",
+    "white",
+    "brown",
+    "rose",
+    "gold",
+    "lime",
+    "lavender",
 )
 
 
@@ -986,6 +1056,7 @@ def _collect_uia_elements(
                 visited += 1
                 ctype = str(getattr(node, "ControlTypeName", "") or "")
                 spec = _ACTIONABLE_UIA_TYPES.get(ctype)
+                auto_id = str(getattr(node, "AutomationId", "") or "")
                 if spec is not None:
                     role, invokable = spec
                     name = str(getattr(node, "Name", "") or "").strip()
@@ -1001,14 +1072,35 @@ def _collect_uia_elements(
                                 window_hwnd=hwnd,
                                 role=role,
                                 name=name[:80],
-                                automation_id=str(
-                                    getattr(node, "AutomationId", "") or ""
-                                )[:60],
+                                automation_id=auto_id[:60],
                                 bounds=bounds,
                                 enabled=bool(getattr(node, "IsEnabled", True)),
                                 invokable=invokable,
                             )
                         )
+                elif ctype == "GroupControl" and auto_id == "image":
+                    name = str(getattr(node, "Name", "") or "").strip()
+                    if "canvas" in name.lower():
+                        rc = node.BoundingRectangle
+                        if rc:
+                            bounds = (
+                                int(rc.left),
+                                int(rc.top),
+                                int(rc.right),
+                                int(rc.bottom),
+                            )
+                            if bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                                found.append(
+                                    ElementNode(
+                                        window_hwnd=hwnd,
+                                        role="canvas",
+                                        name="Paint Canvas",
+                                        automation_id="image",
+                                        bounds=bounds,
+                                        enabled=True,
+                                        invokable=False,
+                                    )
+                                )
                 if depth < 12 and ctype not in {
                     "DocumentControl",
                     "ScrollBarControl",
@@ -1528,6 +1620,54 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
     ]
 
 
+def _uia_control_is_active(hwnd: int, label: str) -> bool | None:
+    """Return True if a Windows UIA toggle/radio control matching `label` is selected."""
+    if sys.platform != "win32" or not hwnd or not label.strip():
+        return None
+    needle = " ".join(label.strip().lower().split())
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return None
+            queue: list[tuple[Any, int]] = [(root, 0)]
+            visited = 0
+            while queue and visited < 500:
+                node, depth = queue.pop(0)
+                visited += 1
+                name = " ".join(str(getattr(node, "Name", "") or "").lower().split())
+                if name == needle:
+                    with contextlib.suppress(Exception):
+                        tog = node.GetTogglePattern()
+                        if tog is not None:
+                            return bool(int(tog.ToggleState) == 1)
+                    with contextlib.suppress(Exception):
+                        sel = node.GetSelectionItemPattern()
+                        if sel is not None:
+                            return bool(sel.IsSelected)
+                if depth < 10:
+                    with contextlib.suppress(Exception):
+                        for child in node.GetChildren():
+                            queue.append((child, depth + 1))
+    except Exception:
+        return None
+    return None
+
+
+def _norm_center(
+    bounds: tuple[int, int, int, int], cap: ViewportCapture | None
+) -> tuple[float, float] | None:
+    if bounds == (0, 0, 0, 0) or cap is None or cap.width <= 1 or cap.height <= 1:
+        return None
+    cx = (bounds[0] + bounds[2]) // 2
+    cy = (bounds[1] + bounds[3]) // 2
+    nx = max(0.0, min(1000.0, ((cx - cap.origin_x) / max(1, cap.width - 1)) * 1000.0))
+    ny = max(0.0, min(1000.0, ((cy - cap.origin_y) / max(1, cap.height - 1)) * 1000.0))
+    return nx, ny
+
+
 class FifiHarness:
     """Executes clean vision-grounded Windows desktop, browser, media, and memory tools."""
 
@@ -1664,6 +1804,8 @@ class FifiHarness:
         self._elements_at = 0.0
         self._last_live_jpeg: bytes | None = None
         self._last_skill_context_key = ""
+        self._visual_epoch = 0
+        self._last_guarded_action_key = ""
 
     def attach_task_manager(self, task_manager: TaskManager | None) -> None:
         """Attach the background task runner once the harness and planner both exist."""
@@ -1686,6 +1828,8 @@ class FifiHarness:
             self._turn_family_counts.clear()
             self._turn_family_state.clear()
             self._action_ledger.reset()
+            self._visual_epoch = 0
+            self._last_guarded_action_key = ""
         if prompt.strip():
             self._last_user_prompt = prompt.strip()
 
@@ -1719,11 +1863,48 @@ class FifiHarness:
         )
         return state
 
-    def planner_screen_context(self, *, max_chars: int = 1200) -> str:
+    def _paint_canvas_bounds_hint(self, cap: ViewportCapture | None = None) -> str:
+        """Return normalized Paint canvas bounds derived from UIA when Paint is foreground."""
+        snap = self._world.snapshot()
+        if snap.foreground is None or snap.foreground.app != "mspaint":
+            return ""
+        canvas_el = next(
+            (el for el in snap.elements if el.role == "canvas" and el.bounds != (0, 0, 0, 0)),
+            None,
+        )
+        if canvas_el is None:
+            return ""
+        view = cap or self._last_capture or self._capture_fn()
+        if view is None or view.width <= 1 or view.height <= 1:
+            return ""
+        left, top, right, bottom = canvas_el.bounds
+        nx1 = max(0, min(1000, round(((left - view.origin_x) / (view.width - 1)) * 1000)))
+        ny1 = max(0, min(1000, round(((top - view.origin_y) / (view.height - 1)) * 1000)))
+        nx2 = max(0, min(1000, round(((right - view.origin_x) / (view.width - 1)) * 1000)))
+        ny2 = max(0, min(1000, round(((bottom - view.origin_y) / (view.height - 1)) * 1000)))
+        if nx2 <= nx1 or ny2 <= ny1:
+            return ""
+        return (
+            f"PAINT CANVAS BOUNDS (norm [0..1000]): x={nx1}..{nx2}, y={ny1}..{ny2} "
+            "(keep every Paint stroke and fill strictly inside this white canvas)"
+        )
+
+    def planner_screen_context(self, *, max_chars: int = 1800) -> str:
         """Refresh accessible foreground controls for the vision planner."""
         self._refresh_world_state()
         self._ensure_world_elements(force=True)
-        return self._world.planner_context(max_chars=max_chars)
+        view = self._last_capture or self._capture_fn()
+        vb = (
+            (view.origin_x, view.origin_y, view.width, view.height)
+            if view is not None and view.width > 1 and view.height > 1
+            else None
+        )
+        canvas_hint = self._paint_canvas_bounds_hint(view)
+        if canvas_hint:
+            budget = max(400, max_chars - len(canvas_hint) - 1)
+            body = self._world.planner_context(max_chars=budget, viewport_bounds=vb)
+            return f"{canvas_hint}\n{body}"
+        return self._world.planner_context(max_chars=max_chars, viewport_bounds=vb)
 
     def _refresh_world_state(self) -> tuple[int, str, str, tuple[int, int, int, int]]:
         """Cheaply reconcile foreground + open windows into the state graph."""
@@ -2267,7 +2448,8 @@ class FifiHarness:
         params = dict(args or {})
         self._refresh_world_state()
         action_key = f"{name}:{json.dumps(params, sort_keys=True, default=str)}"
-        state_fp = self._world.fingerprint()
+        state_fp = f"{self._world.fingerprint()}:ve{self._visual_epoch}"
+        is_repeated_call = action_key == self._last_guarded_action_key
         if name in self._GUARDED_TOOLS:
             prior = self._action_ledger.should_block(action_key, state_fp)
             if prior is not None:
@@ -2310,6 +2492,20 @@ class FifiHarness:
         outcome = self._execute_tool_inner(name, params)
         outcome = self._apply_postcondition(name, params, outcome, before_jpeg)
         outcome = self._apply_guardrail(outcome)
+        if name in self._GUARDED_TOOLS:
+            if (
+                not is_repeated_call
+                and (bool(self._last_guarded_action_key) or name in {"drag_screen", "type_text"})
+                and not _looks_like_failure(outcome.text)
+                and before_jpeg is not None
+                and outcome.screenshot_jpeg is not None
+                and before_jpeg != outcome.screenshot_jpeg
+            ):
+                diff_now = jpegs_mean_diff(before_jpeg, outcome.screenshot_jpeg)
+                if diff_now >= 0.01 and diff_now < 90.0:
+                    # Only genuine pixel-bearing frame changes advance visual state epoch.
+                    self._visual_epoch += 1
+            self._last_guarded_action_key = action_key
         self._remember_episode(name, params, outcome)
         return outcome
 
@@ -2430,7 +2626,32 @@ class FifiHarness:
             skill_hint = self._maybe_skill_hint(f"{fg_title} {query}")
             self._ensure_world_elements(trace_id=trace_id)
             world_snapshot = self._world.snapshot()
+            is_canvas_inspect = query.lower() in {
+                "canvas",
+                "paint canvas",
+                "screen",
+                "screenshot",
+            }
+            ranked_matches = (
+                [
+                    el
+                    for _score, el in self._world.rank_elements(
+                        query, require_bounds=True
+                    )
+                ]
+                if query and not is_canvas_inspect
+                else []
+            )
             query_tokens = [token.lower() for token in query.split() if len(token) >= 2]
+            if not ranked_matches and query_tokens and not is_canvas_inspect:
+                ranked_matches = [
+                    el
+                    for el in world_snapshot.elements
+                    if el.role != "canvas"
+                    and any(token in el.search_text for token in query_tokens)
+                    and el.bounds != (0, 0, 0, 0)
+                ]
+            query_match_items = ranked_matches[:8]
             world_candidates = [
                 {
                     "role": element.role,
@@ -2438,23 +2659,14 @@ class FifiHarness:
                     "source": element.source,
                     "bounds": element.bounds,
                 }
-                for element in world_snapshot.elements
-                if query_tokens
-                and any(token in element.search_text for token in query_tokens)
-            ][:8]
+                for element in query_match_items
+            ]
             cua_matches = [
                 line.strip()[:160]
                 for line in cua_tree.splitlines()
                 if query and query.casefold() in line.casefold()
             ][:8]
             resolved = self._world.resolve_element(query) if query else None
-            query_match_items = [
-                el
-                for el in world_snapshot.elements
-                if query_tokens
-                and any(token in el.search_text for token in query_tokens)
-                and el.bounds != (0, 0, 0, 0)
-            ][:8]
             query_matches_line = ""
             if query_match_items:
                 formatted_matches: list[str] = []
@@ -2476,6 +2688,18 @@ class FifiHarness:
                         f"{el.role.replace('Control', '')} {el.name[:32]!r} {loc}"
                     )
                 query_matches_line = "\nQUERY MATCHES: " + "; ".join(formatted_matches)
+            elif query:
+                if query.lower() in {"canvas", "paint canvas", "screen", "screenshot"}:
+                    canvas_hint = self._paint_canvas_bounds_hint(cap)
+                    query_matches_line = (
+                        "\nQUERY MATCHES: Visual screenshot is attached directly — "
+                        "inspect the image (no UIA lookup needed)."
+                        + (f"\n{canvas_hint}" if canvas_hint else "")
+                    )
+                else:
+                    query_matches_line = (
+                        f"\nQUERY MATCHES: (no matching UIA controls for {query!r})"
+                    )
             self._record_grounding_debug(
                 trace_id,
                 "inspect_screen",
@@ -2497,7 +2721,12 @@ class FifiHarness:
                     else None
                 ),
             )
-            world_ctx = self._world.planner_context()
+            vb = (
+                (cap.origin_x, cap.origin_y, cap.width, cap.height)
+                if cap is not None and cap.width > 1 and cap.height > 1
+                else None
+            )
+            world_ctx = self._world.planner_context(viewport_bounds=vb)
             episodic_ctx = (
                 self._episodic.render_prompt_context(self._last_user_prompt)
                 if self._episodic is not None
@@ -2518,8 +2747,9 @@ class FifiHarness:
                 if block
             ]
             extra_ctx = "".join(f"\n{block}" for block in blocks)
+            head, sep, tail = summary.partition("\n")
             return HarnessToolOutcome(
-                text=f"{summary}{cua_tree}{query_matches_line}{skill_hint}{extra_ctx}",
+                text=f"{head}{query_matches_line}{sep}{tail}{cua_tree}{skill_hint}{extra_ctx}",
                 screenshot_jpeg=cap.jpeg_bytes if cap else None,
                 viewport_summary=summary,
                 screenshot_width=cap.width if cap else 0,
@@ -2575,6 +2805,14 @@ class FifiHarness:
                 fg_proc.lower() == "mspaint.exe"
                 and any(tok in low_lbl for tok in _CANVAS_LABEL_TOKENS)
             )
+            if (
+                coordinate_only
+                and fg_proc.lower() == "mspaint.exe"
+                and y_val < 230.0
+                and any(tok in low_lbl for tok in _PAINT_UI_CONTROL_TOKENS)
+            ):
+                # Ribbon/palette buttons live in the top band; never bypass UIA for them.
+                coordinate_only = False
             # Browser DOM refs first: when Playwright owns Chrome, click the
             # accessibility ref instead of guessing pixels.
             if not coordinate_only and label and btn == "left" and clicks == 1 and pre is not None:
@@ -2589,6 +2827,15 @@ class FifiHarness:
             if not coordinate_only and label and btn == "left" and clicks == 1 and pre is not None:
                 self._ensure_world_elements(trace_id=trace_id)
                 element = self._world.resolve_element(label)
+                if (
+                    element is None
+                    and fg_proc.lower() == "mspaint.exe"
+                    and "paint" in fg_title.lower()
+                    and 190.0 <= y_val <= 945.0
+                    and not any(tok in low_lbl for tok in _PAINT_UI_CONTROL_TOKENS)
+                ):
+                    coordinate_only = True
+            if not coordinate_only and label and btn == "left" and clicks == 1 and pre is not None:
                 snapshot = self._world.snapshot()
                 self._record_grounding_debug(
                     trace_id,
@@ -2742,25 +2989,28 @@ class FifiHarness:
                             and pre.width > 0
                             and pre.height > 0
                         ):
-                            ecx, ecy = element.center
-                            enx = max(
-                                0.0,
-                                min(1000.0, ((ecx - pre.origin_x) / max(1, pre.width - 1)) * 1000),
-                            )
-                            eny = max(
-                                0.0,
-                                min(
-                                    950.0,
-                                    ((ecy - pre.origin_y) / max(1, pre.height - 1)) * 1000 + 70.0,
+                            nc = _norm_center(element.bounds, pre)
+                            assert nc is not None
+                            enx, raw_eny = nc
+                            eny = min(950.0, raw_eny + 70.0)
+                            post_jpg = post_invoke.jpeg_bytes if post_invoke else None
+                            invoke_diff = max(
+                                jpegs_region_diff(
+                                    pre.jpeg_bytes,
+                                    post_jpg,
+                                    enx,
+                                    eny,
+                                    rx_norm=320.0,
+                                    ry_norm=320.0,
                                 ),
-                            )
-                            invoke_diff = jpegs_region_diff(
-                                pre.jpeg_bytes,
-                                post_invoke.jpeg_bytes if post_invoke else None,
-                                enx,
-                                eny,
-                                rx_norm=320.0,
-                                ry_norm=320.0,
+                                jpegs_region_diff(
+                                    pre.jpeg_bytes,
+                                    post_jpg,
+                                    enx,
+                                    raw_eny,
+                                    rx_norm=50.0,
+                                    ry_norm=50.0,
+                                ),
                             )
                         else:
                             invoke_diff = jpegs_mean_diff(
@@ -2797,6 +3047,21 @@ class FifiHarness:
                                 screenshot_width=post_invoke.width if post_invoke else 0,
                                 screenshot_height=post_invoke.height if post_invoke else 0,
                             )
+                        if _uia_control_is_active(fg_hwnd, target_name) is True:
+                            self._invoke_failures.pop(invoke_key, None)
+                            summary = self.describe_viewport_and_apps()
+                            return HarnessToolOutcome(
+                                text=(
+                                    f"{target_name} is already active/selected; proceed to your "
+                                    f"next action step.\n{summary}"
+                                ),
+                                screenshot_jpeg=(
+                                    post_invoke.jpeg_bytes if post_invoke else None
+                                ),
+                                viewport_summary=summary,
+                                screenshot_width=post_invoke.width if post_invoke else 0,
+                                screenshot_height=post_invoke.height if post_invoke else 0,
+                            )
                     else:
                         self._record_grounding_debug(
                             trace_id,
@@ -2817,6 +3082,19 @@ class FifiHarness:
                         result="skipped_after_repeated_failures",
                         failure_count=self._invoke_failures.get(invoke_key, 0),
                     )
+
+            if (
+                coordinate_only
+                and fg_proc.lower() == "mspaint.exe"
+                and fg_hwnd
+                and btn == "left"
+                and pre is not None
+            ):
+                # UIA invocation of Paint Ribbon controls can leave a Pop-upHost overlay
+                # or Ribbon focus active; pull focus back to Paint's window before clicking.
+                with contextlib.suppress(Exception):
+                    _focus_hwnd(fg_hwnd)
+                time.sleep(0.05)
 
             ok = self._click_fn(px, py, btn, clicks)
             time.sleep(0.22)
@@ -2918,9 +3196,32 @@ class FifiHarness:
                         ry_norm=80.0,
                     ),
                 )
+            elif element is not None and pre is not None and post is not None:
+                nc_btn = _norm_center(element.bounds, pre)
+                if nc_btn is not None:
+                    local_btn_diff = jpegs_region_diff(
+                        pre.jpeg_bytes,
+                        post.jpeg_bytes,
+                        nc_btn[0],
+                        nc_btn[1],
+                        rx_norm=45.0,
+                        ry_norm=45.0,
+                    )
+                    if local_btn_diff >= 0.08:
+                        effective_diff = max(effective_diff, 1.2)
+            already_active = False
+            if (
+                ok
+                and fg_before == fg_after
+                and effective_diff < 1.1
+                and not coordinate_only
+                and element is not None
+                and _uia_control_is_active(fg_hwnd, element.name) is True
+            ):
+                already_active = True
             summary = self.describe_viewport_and_apps()
             warn_note = ""
-            if ok and fg_before == fg_after and effective_diff < 1.1:
+            if ok and fg_before == fg_after and effective_diff < 1.1 and not already_active:
                 warn_note = (
                     "\n[WARN: Screen pixels look unchanged after click — target likely missed. "
                     "Do NOT claim it succeeded; check screenshot or use a shortcut.]"
@@ -2950,9 +3251,14 @@ class FifiHarness:
                 else ""
             )
             msg = (
-                f"Clicked {label or f'({int(x_val)}, {int(y_val)})'}{at_lbl}."
-                if ok
-                else f"Failed to click {label or 'screen coordinates'}."
+                f"{element.name if element is not None else label} is already active/selected; "
+                "proceed to your next action step."
+                if already_active
+                else (
+                    f"Clicked {label or f'({int(x_val)}, {int(y_val)})'}{at_lbl}."
+                    if ok
+                    else f"Failed to click {label or 'screen coordinates'}."
+                )
             )
             return HarnessToolOutcome(
                 text=f"{msg}{warn_note}{skill_hint}\n{summary}",

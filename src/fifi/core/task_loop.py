@@ -423,6 +423,12 @@ class TaskLoop:
                 == previous.step.args.get("button", "left")
                 and step.args.get("clicks", 1) == previous.step.args.get("clicks", 1)
             )
+            # Canvas/pixel clicks with distinct coordinates are separate targets even if
+            # they reuse a generic label like "canvas point" or "fill area".
+            if bool(step.args.get("coordinate_only")) and bool(
+                previous.step.args.get("coordinate_only")
+            ):
+                return same_position
             return same_label or same_position
         return False
 
@@ -463,6 +469,12 @@ class TaskLoop:
                 == previous.step.args.get("button", "left")
                 and step.args.get("clicks", 1) == previous.step.args.get("clicks", 1)
             )
+            # Canvas/pixel clicks with distinct coordinates are separate targets even if
+            # they reuse a generic label like "canvas point" or "fill area".
+            if bool(step.args.get("coordinate_only")) and bool(
+                previous.step.args.get("coordinate_only")
+            ):
+                return same_position
             return same_label or same_position
         return False
 

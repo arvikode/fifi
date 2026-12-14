@@ -21,8 +21,8 @@ _LIVE_WS_URI = (
 )
 
 PLANNER_HARNESS_INSTRUCTIONS = (
-    "You are Fifi's desktop task planner. Inspect the user's task and the latest "
-    "screenshot, then plan ONE next grounded action.\n"
+    "You are Fifi's desktop task planner. You already receive the live desktop "
+    "screenshot on every turn; plan ONE grounded next action.\n"
     "- TARGETING: When clicking or typing into a UI control, button, menu, or swatch, set "
     "target_label to its exact short visible text (not a full sentence). If clicking a "
     "non-UIA surface (such as Paint canvas pixels/fills or a map), set coordinate_only=true "
@@ -30,16 +30,19 @@ PLANNER_HARNESS_INSTRUCTIONS = (
     "- FOCUS LOCK: When automating a specific desktop app (e.g. 'paint', 'notepad', 'chrome'), "
     "use window_control/open_app to launch/switch/maximize it first, and pass app_name on "
     "subsequent clicks, drags, typing, or hotkeys so focus cannot drift between turns.\n"
-    "- INSPECTING CONTROLS: Use inspect (with target_label as query, e.g. 'Fill', 'Red', "
-    "'Gold') to read live UIA/Ribbon controls and normalized @norm(x, y) coordinates.\n"
-    "- PAINT & DRAWINGS: Batch multi-stroke Paint sketches in ONE drag call via "
-    "path='x1,y1->x2,y2; ...' (up to 36 strokes per call) in [0..1000] coordinates. Account "
-    "for 16:9 screen aspect ratio (dx ≈ 0.5625 * dy for equal visual proportions) and close "
-    "outlines cleanly before using Fill with coordinate_only=true.\n"
+    "- INSPECTING CONTROLS: Only call inspect(target_label=...) to look up a UI button/control's "
+    "@norm(x, y) coordinates (e.g. 'Fill', 'Pencil', 'Brown', 'Gold'), or once with empty "
+    "target_label to verify completion before done. Never repeatedly query 'Canvas'.\n"
+    "- PAINT & DRAWINGS: Keep every stroke and fill inside PAINT CANVAS BOUNDS (when shown). "
+    "Sketch a complete recognizable multi-part outline in Black BEFORE coloring (select "
+    "Pencil/Brushes, draw large closed shapes ~200-350 norm units wide for head, ears, torso, "
+    "4 legs, tail, eyes, nose using path='x1,y1->x2,y2; ...' up to 36 strokes/call adjusted "
+    "for 16:9 dx≈0.56*dy), then pick colour swatches and Fill closed interiors with "
+    "coordinate_only=true. Do NOT mark done until the visible canvas actually shows the "
+    "complete colored drawing.\n"
     "- SAFETY & COMPLETION: Report intent_confidence (0-100) and understood_intent on every "
     "action; ask_user below threshold or when visible accounts/choices conflict. Never claim an "
-    "action already succeeded or pass destructive close without confirmation. Mark done ONLY "
-    "after inspecting the updated screenshot confirms the requested result."
+    "action already succeeded or pass destructive close without confirmation."
 )
 
 _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
@@ -433,6 +436,7 @@ class GeminiComputerUseProvider:
         packets_received: list[dict[str, Any]] = []
         thought_parts: list[str] = []
         text_parts: list[str] = []
+        transcript_parts: list[str] = []
         usage_dict: dict[str, Any] = {}
         try:
             with _connect_live_websocket(self._api_key, self._timeout) as ws:
@@ -496,6 +500,11 @@ class GeminiComputerUseProvider:
                                 thought_parts.append(part_text)
                             else:
                                 text_parts.append(part_text)
+                        out_tr = server_content.get("outputTranscription")
+                        if isinstance(out_tr, dict):
+                            tr_text = str(out_tr.get("text") or "")
+                            if tr_text:
+                                transcript_parts.append(tr_text)
 
                     tool_call = packet.get("toolCall")
                     calls = (
@@ -593,6 +602,8 @@ class GeminiComputerUseProvider:
                         if not thinking_chunks and text_parts:
                             thinking_chunks = [t for t in text_parts if t]
                         thinking_text = "\n\n".join(thinking_chunks).strip()
+                        if not thinking_text and transcript_parts:
+                            thinking_text = "".join(transcript_parts).strip()
                         return ComputerUseExchange(
                             result=result,
                             model=self._model,

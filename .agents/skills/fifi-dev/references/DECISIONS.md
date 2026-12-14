@@ -476,3 +476,53 @@ history.
   and skipped `ComputerUsePlanner` policy guards in `ChatCompletionsPlanner`.
 - **Validation:** Covered by `tests/test_unified_planner.py` and `verify.py`.
 
+## 31. Paint canvas grounding, Win32 absolute mouse precision, and focus cleanup
+- **Decision (2026-12-14):** Harden MS Paint canvas and Ribbon interactions in `fifi_harness.py`,
+  `world_state.py`, `cu_planner.py`, `task_loop.py`, `computer_use_gemini.py`, and
+  `src/fifi/skills/paint.md`:
+  1. Index Paint's UIA `GroupControl` (`AutomationId=="image"`) as `role="canvas"`, expose
+     `PAINT CANVAS BOUNDS (norm [0..1000])`, prioritize non-chrome tools/swatches (`<= 36`
+     elements with `@norm(nx, ny)` viewport coordinates and `color`/`colour` spelling synonyms),
+     and surface `QUERY MATCHES:` immediately after `VIEWPORT RIGHT NOW:`.
+  2. Parse chained `->`/`;` polylines safely via `_opt_coord`, track `_visual_epoch` across
+     `ActionLedger` to permit repeated tool/color switches (`Fill -> Pencil -> Fill`), allow
+     distinct `coordinate_only` canvas clicks in `TaskLoop._repeats_successful_click()`, auto-promote
+     canvas clicks (`190 <= y <= 945`) while protecting Paint's top Ribbon band (`y < 230`),
+     detect active Paint toggles/swatches cleanly via `_uia_control_is_active()` + `45`-norm diff,
+     use `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` in Win32 mouse drag
+     and click helpers, and re-focus Paint's HWND before canvas clicks to clear Ribbon
+     `Pop-upHost` focus.
+- **Why:** Live MS Paint runs with `gemini-4-live` uncovered coordinate overshoot from Windows
+  pointer acceleration, canvas clicks blocked as UIA/duplicate misses, raw pixel leaks instead of
+  `@norm`, UIA swatch invokes leaving `Pop-upHost` focused so the next Fill click missed, and
+  stateless prompt clipping.
+- **Validation:** Verified Fill-click isolation (`probe_paint_fill.py`: solid Red fill on click #1
+  with zero `[WARN]`), `tests/test_unified_planner.py`, `tests/test_harness_fixes.py`, and
+  `verify.py`.
+
+## 32. Stateful task planner memory and OpenCode CLI `--session` bridge (over LangGraph)
+- **Decision (2026-12-14):** Keep `TaskLoop` / `TaskManager` as Fifi's deterministic state machine
+  rather than adding `langgraph`/`langchain-core`, and solve stateless planner amnesia directly
+  inside `cu_planner.py` and `app.py`:
+  1. Add deterministic `TRACKED STATE` extraction (`_summarize_tracked_state` tracking active Paint
+     tool/color, drag segments, fills, and a Fill-before-drag warning), full chronological
+     `PREVIOUS STEPS` summaries beyond 5 turns, and a model-maintained `"plan"` scratchpad
+     (`PLANNER SCRATCHPAD`).
+  2. Add rolling multi-turn `messages` history (`_conversation_turns`, text digests + prior raw
+     assistant JSON, keeping only the live screenshot as base64 image) and raise OpenAI-compatible
+     `max_tokens` from `2048` to `8192` so high-reasoning endpoints do not truncate thinking.
+  3. Add `find_opencode_cli()`, `OpenCodeSessionCompleter`, and `build_opencode_complete_fn()`
+     (wired in `app.py` when `provider == "opencode"` without custom `base_url`), driving
+     `opencode-cli.exe run --standalone --archived -m <model> --format json --thinking --session`
+     with `-f <frame>` stored temporarily under `%LOCALAPPDATA%\fifi\cache\opencode_planner\`
+     and external MCP servers disabled via `OPENCODE_CONFIG_CONTENT`. Set `.env` default planner
+     to `PLANNER_PROVIDER=opencode`, `PLANNER_MODEL=opencode/muse-ember-1.1-free#max` (keeping
+     `VOICE_MODEL=gemini-4-live`).
+- **Why:** Probing OpenCode Zen raw `httpx` endpoints hit `429 FreeUsageLimitError` on free
+  models, while `opencode-cli.exe` executes free high-reasoning vision models with persistent
+  `--session` memory and zero token cost. `TaskLoop` already provides verification, budgets, and
+  human-in-the-loop state transitions without external graph framework overhead.
+- **Validation:** Covered by `tests/test_unified_planner.py` (stateful history, `OpenCodeSessionCompleter`,
+  and `OPEN_CODE`/`NVIDIA`/`OPEN_ROUTER` key aliases), live MS Paint E2E (`opencode/muse-ember-1.1-free#max`
+  completing a full colored dog in `25` turns / `23/24` verified steps), `fifi doctor`, and `verify.py`.
+

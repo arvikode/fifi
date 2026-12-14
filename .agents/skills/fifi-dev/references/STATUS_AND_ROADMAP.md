@@ -324,3 +324,10 @@ Inbox-to-Chat click after the target-selection fix.
 - Configured default `.env` to split voice (`VOICE_MODEL=gemini-4-live`) and free high-reasoning
   vision planning (`PLANNER_PROVIDER=opencode`, `PLANNER_MODEL=opencode/muse-ember-1.1-free#max`);
   verified live MS Paint colored dog completion (`25` turns, `23/24` verified steps).
+
+### MS Paint dog drawing E2E suite (2026-12-14)
+- Added `tests/test_paint_dog_e2e.py` with both an offline regression workflow
+  (`test_paint_dog_e2e_workflow_offline`) included in `verify.py` and a live desktop + planner
+  integration test (`@pytest.mark.integration test_live_paint_dog_drawing_e2e`) verifying `23/23`
+  verified Paint steps (`dark_outline=4332`, `chromatic=8995`) and saving visual artifacts under
+  `%LOCALAPPDATA%\fifi\cache\paint_dog_e2e\`.

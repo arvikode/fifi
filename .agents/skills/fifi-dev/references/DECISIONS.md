@@ -526,3 +526,22 @@ history.
   and `OPEN_CODE`/`NVIDIA`/`OPEN_ROUTER` key aliases), live MS Paint E2E (`opencode/muse-ember-1.1-free#max`
   completing a full colored dog in `25` turns / `23/24` verified steps), `fifi doctor`, and `verify.py`.
 
+## 33. MS Paint dog drawing E2E test (offline smoke + live integration)
+- **Decision (2026-12-14):** Add `tests/test_paint_dog_e2e.py` containing two complementary E2E
+  checks using shared Pillow `_canvas_pixel_stats()` outline and chromatic pixel verification:
+  1. `test_paint_dog_e2e_workflow_offline` (default suite): drives `TaskManager` ->
+     `ChatCompletionsPlanner` (`OpenCodeSessionCompleter`) -> `HarnessStepExecutor` ->
+     `FifiHarness` -> Paint UIA/canvas mocks through a complete multi-step dog draw-and-fill run
+     on every `verify.py` execution.
+  2. `test_live_paint_dog_drawing_e2e` (`@pytest.mark.integration`, Windows-only): launches
+     `_build_core_runtime(init_planner=True)` with the configured `.env` planner (overridable via
+     `FIFI_E2E_PLANNER_PROVIDER` / `FIFI_E2E_PLANNER_MODEL`), clears any stale `mspaint.exe`, runs
+     `"Open Paint and draw a cute colored dog"` end-to-end, saves turn screenshots under
+     `%LOCALAPPDATA%\fifi\cache\paint_dog_e2e\`, and asserts `TaskState.DONE`, verified `drag_screen`
+     + `>= 2` verified `coordinate_only` Fill steps, dark outlines (`>= 150`), and chromatic fills
+     (`>= 1500`).
+- **Why:** Keeps `verify.py` (`pytest -m "not integration"`) fast and desktop-safe while giving a
+  repeatable one-command live E2E acceptance test (`pytest -m integration tests/test_paint_dog_e2e.py -s`).
+- **Validation:** Offline smoke + `pytest -m integration tests/test_paint_dog_e2e.py -s` (`state=done`,
+  `steps=23/23`, `dark_outline=4332`, `chromatic=8995`) and `verify.py`.
+

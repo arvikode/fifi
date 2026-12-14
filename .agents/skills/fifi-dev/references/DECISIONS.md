@@ -413,7 +413,10 @@ history.
   named pipe even without Qt in headless server mode) without duplicating tool schemas or touching
   voice I/O. Also fixed `SetCursorPos()` unchecked return values on Win32 mouse click/drag helpers
   and added `"mspaint"` -> `"paint"` Store query mapping in `apps.py`.
+  Also added `.agents/plugins/fifi-harness/scripts/launch_mcp.cmd` invoked via `cmd.exe /d /c`
+  in `mcp_config.json` because Antigravity spawns plugin MCP servers with `cwd = pluginRoot`,
+  where relative `.venv\Scripts\python.exe` would otherwise fail to resolve.
 - **Validation:** Covered by `tests/test_fifi_mcp.py` (including real `mcp.client.stdio` subprocess
   roundtrip returning `TextContent` + `ImageContent`, `streamable_http_app()`, CLI config output,
-  and `verify.py`).
+  plugin `cwd = pluginRoot` launcher verification, and `verify.py`).
 

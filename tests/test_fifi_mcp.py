@@ -163,6 +163,24 @@ def test_mcp_cli_config_and_win32_fixes(capsys: Any, monkeypatch: Any) -> None:
     cmd_args = printed["mcpServers"]["fifi-harness"]["args"]
     assert cmd_args == ["-m", "fifi.cli", "mcp", "--no-playwright"]
 
+    # Workspace plugin launcher resolves repo .venv from pluginRoot cwd (cmd.exe /d /c ...).
+    plugin_root = Path(__file__).resolve().parent.parent / ".agents" / "plugins" / "fifi-harness"
+    plugin_cfg = json.loads((plugin_root / "mcp_config.json").read_text(encoding="utf-8"))
+    srv_cfg = plugin_cfg["mcpServers"]["fifi-harness"]
+    assert (plugin_root / "scripts" / "launch_mcp.cmd").exists()
+    import subprocess
+
+    proc = subprocess.run(
+        [srv_cfg["command"], *srv_cfg["args"], "--print-config"],
+        cwd=plugin_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "fifi-harness" in json.loads(proc.stdout)["mcpServers"]
+
     # SetCursorPos denial returns False cleanly instead of claiming click/drag succeeded.
     monkeypatch.setattr(harness_mod.sys, "platform", "win32")
     monkeypatch.setattr(screen_mod.sys, "platform", "win32")

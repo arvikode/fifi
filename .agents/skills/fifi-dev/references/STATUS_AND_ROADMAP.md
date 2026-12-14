@@ -281,6 +281,7 @@ Inbox-to-Chat click after the target-selection fix.
 ### Standalone MCP Harness server (`fifi mcp`, 2026-12-14)
 - Added `fifi.mcp_server.FifiHarnessMCPServer` and `fifi mcp` (`stdio` + `streamable-http` on
   `/mcp`, returning `[VERIFIED]`/`[VERIFY]` text plus base64 JPEG `ImageContent` frames, with
-  `--print-config` and `.agents/plugins/fifi-harness/` Antigravity workspace plugin) so any
-  external planner or AI agent can invoke `FifiHarness` directly as MCP tools; also fixed unchecked
-  `SetCursorPos()` return checks and `"mspaint"` -> `"paint"` Store query mapping.
+  `--print-config` and `.agents/plugins/fifi-harness/` Antigravity workspace plugin via
+  `scripts/launch_mcp.cmd` resolving repo `.venv` from `pluginRoot`) so any external planner or
+  AI agent can invoke `FifiHarness` directly as MCP tools; also fixed unchecked `SetCursorPos()`
+  return checks and `"mspaint"` -> `"paint"` Store query mapping.

@@ -659,6 +659,7 @@ def _find_uia_target_norm_xy(
     bounds: tuple[int, int, int, int],
     *,
     editable_only: bool = False,
+    actionable_only: bool = False,
     hint_xy: tuple[int, int] | None = None,
     on_error: Callable[[str], None] | None = None,
 ) -> tuple[int, int] | None:
@@ -688,6 +689,8 @@ def _find_uia_target_norm_xy(
             "DocumentControl",
         }
     )
+    if actionable_only:
+        allowed_types.discard("DocumentControl")
     errors: list[str] = []
     try:
         import uiautomation as auto
@@ -709,8 +712,20 @@ def _find_uia_target_norm_xy(
                     rank: int | None = None
                     if any(cname == n for n in needles):
                         rank = 0
-                    elif not short_exact_only and any(
-                        re.search(rf"\b{re.escape(n)}\b", cname) for n in needles if len(n) >= 4
+                    elif (
+                        actionable_only
+                        and short_exact_only
+                        and any(
+                            re.match(rf"^{re.escape(n)}(?:\b[\s,:-])", cname)
+                            for n in needles
+                        )
+                    ) or (
+                        not short_exact_only
+                        and any(
+                            re.search(rf"\b{re.escape(n)}\b", cname)
+                            for n in needles
+                            if len(n) >= 4
+                        )
                     ):
                         rank = 1
                     elif not short_exact_only and any(
@@ -1604,6 +1619,25 @@ class FifiHarness:
         """Return the process owning the current foreground window."""
         return self._fg_fn()[2]
 
+    def foreground_window_title(self) -> str:
+        """Return the title of the current foreground window."""
+        return self._fg_fn()[1]
+
+    def gmail_chat_active_state(self) -> bool | None:
+        """Return whether Gmail's main web viewport exposes its Chat content."""
+        if self._cua is None:
+            return None
+        hwnd, _title, process, rect = self._fg_fn()
+        if not hwnd or process.lower() not in _BROWSER_PROCESS_HINTS:
+            return None
+        state = self._cua.has_main_web_document(hwnd, "Chat content", rect)
+        self._record_grounding_debug(
+            uuid.uuid4().hex[:12],
+            "gmail_chat_postcondition",
+            result="active" if state is True else "inactive" if state is False else "unknown",
+        )
+        return state
+
     def planner_screen_context(self, *, max_chars: int = 1200) -> str:
         """Refresh accessible foreground controls for the vision planner."""
         self._refresh_world_state()
@@ -1956,6 +1990,7 @@ class FifiHarness:
         flash_label: str | None = None,
         allow_flash: bool = True,
         editable_only: bool = False,
+        actionable_only: bool = False,
     ) -> tuple[tuple[int, int] | None, str]:
         """Resolve normalized [0..1000] target via CUA-Driver, Windows UIA, then Flash."""
         trace_id = trace_id or uuid.uuid4().hex[:12]
@@ -1973,6 +2008,7 @@ class FifiHarness:
                     label,
                     bounds,
                     editable_only=editable_only,
+                    actionable_only=actionable_only,
                     hint_xy=hint_xy,
                 )
             except Exception as exc:
@@ -2013,6 +2049,7 @@ class FifiHarness:
                     label,
                     bounds,
                     editable_only=editable_only,
+                    actionable_only=actionable_only,
                     hint_xy=hint_xy,
                     on_error=record_uia_target_error,
                 )
@@ -2417,6 +2454,7 @@ class FifiHarness:
                         label,
                         (round(x_val), round(y_val)),
                         trace_id=trace_id,
+                        actionable_only=True,
                     )
                     if browser_target_xy is not None:
                         px, py, _ = self._safe_click_bounds(
@@ -2603,6 +2641,7 @@ class FifiHarness:
                     label,
                     (round(x_val), round(y_val)),
                     trace_id=trace_id,
+                    actionable_only=True,
                 )
                 refinement_applied = refined_xy is not None and (
                     abs(refined_xy[0] - x_val) >= 12 or abs(refined_xy[1] - y_val) >= 12

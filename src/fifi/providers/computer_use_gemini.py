@@ -7,7 +7,7 @@ import io
 import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from PIL import Image
@@ -47,6 +47,23 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
                 ],
             },
             "intent": {"type": "STRING"},
+            "intent_confidence": {
+                "type": "INTEGER",
+                "description": (
+                    "Your confidence from 0 to 100 that you correctly understood the "
+                    "user's intended outcome, not confidence in clicking the coordinates."
+                ),
+            },
+            "understood_intent": {
+                "type": "STRING",
+                "description": "Brief restatement of the user's intended outcome.",
+            },
+            "clarification_question": {
+                "type": "STRING",
+                "description": (
+                    "Question to ask if intent confidence is below the required threshold."
+                ),
+            },
             "x": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
             "y": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
             "end_x": {"type": "INTEGER", "description": "Normalized coordinate from 0 to 1000."},
@@ -63,7 +80,13 @@ _PLANNER_FUNCTION_DECLARATION: dict[str, Any] = {
             "question": {"type": "STRING"},
             "options": {"type": "ARRAY", "items": {"type": "STRING"}},
         },
-        "required": ["action", "intent"],
+        "required": [
+            "action",
+            "intent",
+            "intent_confidence",
+            "understood_intent",
+            "clarification_question",
+        ],
     },
 }
 
@@ -118,6 +141,9 @@ class ComputerUseResult:
     is_complete: bool = False  # True if task is done
     question: str = ""
     options: tuple[str, ...] = ()
+    intent_confidence: int | None = None
+    understood_intent: str = ""
+    clarification_question: str = ""
 
 
 class GeminiComputerUseProvider:
@@ -229,8 +255,21 @@ class GeminiComputerUseProvider:
                                                 "You are Fifi's desktop task planner. Inspect the "
                                                 "user's task and the latest screenshot, then call "
                                                 "plan_action exactly once with one next action. "
+                                                "Every call must include intent_confidence "
+                                                "(0-100) for how clearly you understood the "
+                                                "user's requested outcome, understood_intent as a "
+                                                "short restatement, and clarification_question "
+                                                "when intent is uncertain. Confidence in "
+                                                "coordinates is not intent confidence. When "
+                                                "intent_confidence is below the configured "
+                                                "threshold, ask for clarification instead of "
+                                                "acting. "
                                                 "Never claim an action has already been executed. "
                                                 "Coordinates must be normalized from 0 to 1000. "
+                                                "Treat ordinary navigation and window/tab "
+                                                "switching that are necessary for the user's "
+                                                "explicit task as authorized; do not ask for "
+                                                "permission again to open a named destination. "
                                                 "Use ask_user when the screenshot or observed "
                                                 "controls show multiple accounts, profiles, "
                                                 "identities, or another choice that requires the "
@@ -308,8 +347,27 @@ class GeminiComputerUseProvider:
                         result = self._result_from_function_call(
                             action_name, args, intent
                         )
+                        raw_confidence = args.get("intent_confidence")
+                        confidence = (
+                            raw_confidence
+                            if isinstance(raw_confidence, int)
+                            and not isinstance(raw_confidence, bool)
+                            and 0 <= raw_confidence <= 100
+                            else None
+                        )
+                        result = replace(
+                            result,
+                            intent_confidence=confidence,
+                            understood_intent=str(
+                                args.get("understood_intent") or ""
+                            ).strip(),
+                            clarification_question=str(
+                                args.get("clarification_question") or ""
+                            ).strip(),
+                        )
                         if action_name == "done":
-                            result = ComputerUseResult(
+                            result = replace(
+                                result,
                                 action="wait",
                                 intent=intent or "Task complete.",
                                 is_complete=True,

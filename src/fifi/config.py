@@ -143,6 +143,7 @@ class ComputerUseConfig(BaseModel):
     safety_policy: str = "default"
     fallback_enabled: bool = True
     confidence_threshold: float = 0.75
+    intent_confidence_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
     max_turns: int = 50
     timeout_seconds: float = 30.0
 

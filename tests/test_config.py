@@ -26,6 +26,7 @@ def test_default_config_is_thermal_and_safety_conservative() -> None:
     assert cfg.mcp.playwright_cdp_url == "http://127.0.0.1:9222"
     assert cfg.mcp.playwright_window_mode == "fullscreen"
     assert cfg.mcp.snapshot_max_chars == 1800
+    assert cfg.computer_use.intent_confidence_threshold == 0.80
     assert "Snapshot" in cfg.mcp.windows_tools
     assert "PowerShell" not in cfg.mcp.windows_tools
 

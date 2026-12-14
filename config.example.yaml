@@ -48,6 +48,7 @@ computer_use:
   safety_policy: default        # default, restricted, or permissive
   fallback_enabled: true        # Fallback to Computer Use if CUA/Playwright fails
   confidence_threshold: 0.75    # 0.0-1.0, higher = use Computer Use less often
+  intent_confidence_threshold: 0.80 # Ask before acting below this intent confidence
   max_turns: 50                 # Maximum turns for multi-turn conversations
   timeout_seconds: 30.0         # HTTP timeout for API calls
 

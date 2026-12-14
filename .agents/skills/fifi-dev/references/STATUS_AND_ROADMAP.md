@@ -1,6 +1,6 @@
 # Project Status & Roadmap
 
-**Last updated:** 2026-12-12
+**Last updated:** 2026-12-14
 
 ## Current Status: Cloud-First Gemini Live Runtime with Tiered Action Reliability
 
@@ -39,6 +39,10 @@ LLM/STT/TTS inference.
   failure-aware `[VERIFY]` tool responses, duplicate-reply suppression.
 - **Completion check:** a planner completion received before any successful step triggers a
   fresh screen inspection before the task can be marked done.
+- **Intent gate:** mutating Live tool calls and task-planner actions require an explicit
+  understood-intent restatement and model confidence at or above the configurable threshold
+  (`computer_use.intent_confidence_threshold`, default 0.80). Missing/low confidence pauses for
+  clarification; Live blocks further tool calls until a new user utterance arrives.
 - **Memory:** tier 1 preferences/rules (`UserMemoryStore`), tier 2 episodes (SQLite), tier 3
   self-curated `memory_or_notes` with approval gates.
 - **PII vault:** DPAPI-encrypted at rest, capability tokens resolved locally, consent for sensitive
@@ -168,6 +172,40 @@ profile. The final screenshot showed Gmail Chat Home and the address `/mail/u/0/
 The screenshot is saved at
 `%LOCALAPPDATA%\fifi\logs\recordings\planner-validation\aravind-gmail-chat-final.jpg`.
 
+## Gmail Chat follow-up (2026-12-14)
+A direct live retry initially ran without a verified Gmail window and paused at Chrome's profile
+chooser. The user had already specified the Aravind profile; local Chrome metadata maps it to the
+existing `Default` profile. After opening that profile, the planner still asked permission to
+navigate to Gmail despite the task explicitly requesting Gmail Chat. The task prompt now treats
+ordinary navigation to an explicitly named destination as authorized, while retaining pauses for
+authentication and unspecified profile choices. A fresh live navigation attempt is still needed to
+confirm the change end to end.
+
+A subsequent live retry reported completion after two browser actions, but a separate screenshot
+showed Gmail Inbox rather than Chat. The completion guard only required an inspection before any
+successful step; it now requires a successful screen inspection after the latest action before
+accepting completion. A further retry still reported completion with Gmail Inbox active after an
+inspection. Gmail Chat completion now also checks the active browser title and, when needed,
+replans by opening the requested site or grounding a click on the visible Chat label. Profile and
+sign-in screens still pause for the user. Regression tests cover these states; a fresh live
+confirmation remains pending.
+
+The next live run exposed a conflicting planner instruction: even when the goal explicitly named
+the user-authorized Aravind profile, Gemini asked the user to select or confirm the profile tile.
+A local screenshot confirmed the Chrome profile chooser was open and displayed the named tile.
+The planner prompt now permits selecting only an explicitly named visible option and still asks if
+that option is absent or ambiguous. Gemini still asked where the tile was on a second run despite
+the fresh screenshot clearly showing it. A fail-closed fallback now sends that exact named target
+through the existing UIA/visual grounding path when the model asks only for its location. The
+fallback is regression-tested; live navigation has not yet been reconfirmed.
+
+On the next live attempt, the exact Aravind profile selection opened Gmail Inbox (independently
+confirmed by a Chrome window title). Gemini then proposed opening a new tab and self-reported only
+30/100 intent confidence, so Fifi correctly paused instead of executing that unrelated action.
+For a Gmail Chat request already on an Inbox page, the planner now sends the visible Chat label
+through the harness's normal UIA/vision-grounded click path before asking Gemini to replan. This
+specific route has unit coverage but still needs a successful live confirmation.
+
 ## Active handoff / next steps
 1. **Browser attachment:** the selected Aravind profile is active and Gmail Chat navigation has
    been confirmed. Playwright still cannot attach to the visible Chrome instance; keep its managed
@@ -192,6 +230,9 @@ The screenshot is saved at
 - **Next:** live-session validation of the task loop and shared `gemini-4-live` planner.
 
 ## Known limitations
+- Intent confidence is a model self-assessment, not a calibrated probability. Missing or low
+  scores fail closed and the restatement is retained for clarification, but high confidence is
+  not proof that the model interpreted the request correctly.
 - The shared `gemini-4-live` planner can still misread the current page or choose an incorrect
   coordinate; screenshot-based target refinement and fresh-screen completion checks mitigate this,
   but additional live workflows are needed to measure reliability.
@@ -201,3 +242,19 @@ The screenshot is saved at
 - Voice lock validation needs real recorded clips; `fifi voice-check` currently reports "skipped".
 - Voice lock default is `permissive` (audio always forwarded); switch to `always` in config.yaml
   for owner-only enforcement once the voiceprint is well enrolled.
+
+## Gmail Chat live verification follow-up (2026-12-14)
+The next live attempt showed why the task could still pause: Chrome retained a generic Gmail title
+while Gmail Chat Home was already active. CUA's broad actionable matcher selected the invokable
+`Chat content` document at the center of the page instead of the sidebar Chat hyperlink, and the
+recorded pixel diff was 0.0. The planner therefore treated a redundant click as a failed navigation.
+
+CUA click grounding now excludes whole-document nodes and prefers the short Chat link label.
+Before forcing a Gmail Chat click, the planner checks whether an accessible Chat content document
+occupies the main browser viewport; an unknown state is left to the screenshot planner rather than
+treated as Inbox. After a click, a fresh inspection and semantic Chat postcondition are required.
+
+Required verification passes: Ruff, strict mypy, and 214 tests. A live task run then returned
+`DONE`, with `semantic_chat_active=True` and zero actions because Chat was already open. This
+confirms completion detection on the current Chat page, but does not yet verify a fresh
+Inbox-to-Chat click after the target-selection fix.

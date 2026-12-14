@@ -301,6 +301,7 @@ class CuaDriverBridge:
         bounds: tuple[int, int, int, int],
         *,
         editable_only: bool = False,
+        actionable_only: bool = False,
         hint_xy: tuple[int, int] | None = None,
     ) -> tuple[str, tuple[int, int]] | None:
         """Find `(element_token, (nx, ny))` in `hwnd` via Rust single-COM UIA batch walk."""
@@ -344,6 +345,39 @@ class CuaDriverBridge:
             role = " ".join(str(item.get("role") or item.get("control_type") or "").lower().split())
             if editable_only and not any(er in role for er in _EDITABLE_ROLES):
                 continue
+            if actionable_only:
+                # Whole documents can expose an "invoke" action without being
+                # the named control (for example Gmail's "Chat content" iframe).
+                if "document" in role:
+                    continue
+                actions = {
+                    str(action).lower()
+                    for action in (item.get("actions") or [])
+                    if isinstance(action, str)
+                }
+                actionable_role = any(
+                    term in role
+                    for term in (
+                        "button",
+                        "hyperlink",
+                        "link",
+                        "menuitem",
+                        "tab",
+                        "checkbox",
+                        "radio",
+                        "toggle",
+                        "listitem",
+                        "treeitem",
+                        "combobox",
+                        "textfield",
+                        "textbox",
+                        "searchfield",
+                    )
+                )
+                if not actionable_role and not actions.intersection(
+                    {"invoke", "click", "press", "select", "toggle", "expand", "collapse"}
+                ):
+                    continue
             cname = " ".join(
                 str(item.get("label") or item.get("name") or item.get("title") or "")
                 .lower()
@@ -354,10 +388,14 @@ class CuaDriverBridge:
             rank: int | None = None
             if any(cname == n for n in needles):
                 rank = 0
+            elif actionable_only and len(clean_lbl) <= 4 and any(
+                re.match(rf"^{re.escape(n)}(?:\b[\s,:-])", cname) for n in needles
+            ):
+                rank = 1
             elif not short_exact and any(
                 re.search(rf"\b{re.escape(n)}\b", cname) for n in needles if len(n) >= 4
             ):
-                rank = 1
+                rank = 2 if actionable_only and len(clean_lbl) <= 4 else 1
             elif not short_exact and any(n in cname for n in needles if len(n) >= 4):
                 rank = 2
             if rank is None:
@@ -379,6 +417,74 @@ class CuaDriverBridge:
             if best is None or score < best[0]:
                 best = (score, token, xy)
         return (best[1], best[2]) if best is not None else None
+
+    def has_main_web_document(
+        self,
+        hwnd: int,
+        label: str,
+        bounds: tuple[int, int, int, int],
+    ) -> bool | None:
+        """Check whether an accessible web document occupies the main viewport."""
+        pid = _pid_from_hwnd(hwnd)
+        if pid is None or not label.strip():
+            return None
+        data = self.call_tool(
+            "get_window_state",
+            {
+                "pid": pid,
+                "window_id": int(hwnd),
+                "query": label,
+                "tree_format": "elements",
+                "include_screenshot": False,
+                "max_elements": 80,
+                "timeout_ms": 1400,
+            },
+            timeout=2.8,
+        )
+        elements = data.get("elements") if isinstance(data, dict) else None
+        if not isinstance(elements, list):
+            return None
+        ox, oy, width, height = bounds
+        if width <= 0 or height <= 0:
+            return None
+        expected = " ".join(label.lower().split())
+        for item in elements:
+            if not isinstance(item, dict):
+                continue
+            role = " ".join(
+                str(item.get("role") or item.get("control_type") or "").lower().split()
+            )
+            name = " ".join(
+                str(item.get("label") or item.get("name") or item.get("title") or "")
+                .lower()
+                .split()
+            )
+            if role != "document" or name != expected or item.get("in_web_content") is not True:
+                continue
+            frame = item.get("frame")
+            if not isinstance(frame, dict):
+                continue
+            try:
+                x_raw: Any = frame.get("x")
+                y_raw: Any = frame.get("y")
+                w_raw: Any = frame.get("w")
+                h_raw: Any = frame.get("h")
+                x = float(frame.get("left", 0) if x_raw is None else x_raw)
+                y = float(frame.get("top", 0) if y_raw is None else y_raw)
+                w = float(frame.get("width", 0) if w_raw is None else w_raw)
+                h = float(frame.get("height", 0) if h_raw is None else h_raw)
+            except (TypeError, ValueError):
+                continue
+            if (
+                w >= width * 0.5
+                and h >= height * 0.5
+                and x < ox + width
+                and y < oy + height
+                and x + w > ox
+                and y + h > oy
+            ):
+                return True
+        return False
 
     def inspect_window_tree(self, hwnd: int, *, query: str = "", max_elements: int = 35) -> str:
         """Return compact CUA UIA markdown summary for the active window."""

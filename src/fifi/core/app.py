@@ -238,7 +238,12 @@ class FifiDesktopApp:
                     _capture_for_planner,
                     context_fn=_planner_context,
                     foreground_fn=self._fifi_harness.foreground_process_name,
+                    foreground_title_fn=self._fifi_harness.foreground_window_title,
+                    gmail_chat_active_fn=self._fifi_harness.gmail_chat_active_state,
                     target_browser=config.mcp.playwright_browser,
+                    intent_confidence_threshold=(
+                        config.computer_use.intent_confidence_threshold
+                    ),
                 ),
                 HarnessStepExecutor(self._fifi_harness),
                 log=self._log.log,
@@ -275,6 +280,9 @@ class FifiDesktopApp:
             speaker_verifier=self._speaker_verifier,
             voice_gate_mode=config.audio.speaker_verify_mode,
             orchestrator=self._orchestrator,
+            intent_confidence_threshold=(
+                config.computer_use.intent_confidence_threshold
+            ),
         )
 
         self._gesture_mon_lock = threading.Lock()

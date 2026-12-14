@@ -420,3 +420,20 @@ history.
   roundtrip returning `TextContent` + `ImageContent`, `streamable_http_app()`, CLI config output,
   plugin `cwd = pluginRoot` launcher verification, and `verify.py`).
 
+## 28. Delegate coding slices and architecture reviews to OpenCode free max-reasoning models
+- **Decision (2026-12-14):** Add repo-level `opencode.json` (`fifi-harness` MCP configured with
+  `"protocol": "2026-07-28"` for `mcp` SDK 2.3.0 / OpenCode v2.5.1 compatibility), `--client
+  opencode` on `fifi mcp --print-config`, and `.agents/skills/opencode-delegate/` (`SKILL.md` +
+  `scripts/delegate.py`) routing bounded coding (`--mode build --auto`) and read-only architecture
+  reviews (`--mode plan`) through OpenCode's free max-reasoning chain
+  (`opencode/muse-ember-1.1-free#max` -> `opencode/deepseek-v4.1-flash-free#max` ->
+  `opencode/nemotron-3.5-super-vl-free#xhigh` -> `opencode/subq-savant-1.4-free#max`).
+- **Why:** Keeps planning, invariant ownership, diff review, and `verify.py` verification cleanly in
+  Antigravity while offloading bulk implementation and second-opinion design critiques to zero-cost
+  OpenCode models; also exposes all 13 `fifi-harness` tools directly to OpenCode Desktop on the
+  live desktop session. Passing empty `stdin` (`DEVNULL`) and `--standalone --archived` avoids
+  Windows CLI hangs and keeps interactive session history clean.
+- **Validation:** Verified `opencode-cli.exe mcp list` (`fifi-harness  connected` with 13 tools),
+  `tests/test_fifi_mcp.py` (`--client opencode`), live `delegate.py` architecture review on
+  `opencode/muse-ember-1.1-free#max`, `ruff`/`mypy` on `delegate.py`, and `verify.py`.
+

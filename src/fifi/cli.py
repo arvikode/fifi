@@ -103,7 +103,13 @@ def _build_parser() -> argparse.ArgumentParser:
     mcp_p.add_argument(
         "--print-config",
         action="store_true",
-        help="Print ready-to-paste mcp_config.json JSON for Antigravity or other MCP clients.",
+        help="Print ready-to-paste MCP client JSON for Antigravity, OpenCode, or standard clients.",
+    )
+    mcp_p.add_argument(
+        "--client",
+        choices=["standard", "opencode"],
+        default="standard",
+        help="Config format used with --print-config (default: standard).",
     )
 
     mon_p = sub.add_parser("monitor", help="Inspect the latest session event log.")
@@ -432,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         from fifi.mcp_server import render_mcp_client_config, run_fifi_mcp_server
 
         transport: Literal["stdio", "streamable-http"] = args.transport
+        client_format: Literal["standard", "opencode"] = args.client
         if args.print_config:
             print(
                 json.dumps(
@@ -440,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
                         host=str(args.host),
                         port=int(args.port),
                         enable_playwright=not bool(args.no_playwright),
+                        client_format=client_format,
                     ),
                     indent=2,
                 )

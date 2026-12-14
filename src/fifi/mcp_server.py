@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import json
 import sys
 import threading
@@ -118,6 +119,7 @@ class FifiHarnessMCPServer(MCPServer):
         self._trace_pipe = trace_pipe
         self._on_close = on_close
         self._lock = threading.Lock()
+        self._closed = False
         self._step_seq = 0
         self._tools = build_mcp_tools(include_task_tools=include_task_tools)
         self._allowed_names = frozenset(t.name for t in self._tools)
@@ -146,35 +148,33 @@ class FifiHarnessMCPServer(MCPServer):
         with self._lock:
             self._step_seq += 1
             turn_idx = self._step_seq
-            self._emit_trace(
-                PlannerTraceEvent(
-                    task_id="mcp-planner",
-                    turn_index=turn_idx,
-                    phase="planned",
-                    goal=f"MCP: {name}",
-                    model="external-mcp-agent",
-                    provider="mcp",
-                    sent_summary=f"{name}({compact_text(json.dumps(args), 120)})",
-                    sent_payload_json=json.dumps({"tool": name, "args": args}, indent=2),
-                    received_short=f"STEPS: {name}",
-                    decision_kind="steps",
-                    actions=(PlannerActionTrace(tool=name, args=args, status="running"),),
-                )
+            planned_event = PlannerTraceEvent(
+                task_id="mcp-planner",
+                turn_index=turn_idx,
+                phase="planned",
+                goal=f"MCP: {name}",
+                model="external-mcp-agent",
+                provider="mcp",
+                sent_summary=f"{name}({compact_text(json.dumps(args), 120)})",
+                sent_payload_json=json.dumps({"tool": name, "args": args}, indent=2),
+                received_short=f"STEPS: {name}",
+                decision_kind="steps",
+                actions=(PlannerActionTrace(tool=name, args=args, status="running"),),
             )
             t0 = time.monotonic()
-            outcome = self._harness.execute_tool(name, args)
+            exc: Exception | None = None
+            outcome: HarnessToolOutcome | None = None
+            world_summary = ""
+            try:
+                outcome = self._harness.execute_tool(name, args)
+                world_summary = self._harness.world_summary()
+            except Exception as err:
+                exc = err
             dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
-            ok = not _looks_like_failure(outcome.text)
-            after_img = (
-                PlannerImageArtifact(
-                    label=f"After {name}",
-                    jpeg_bytes=outcome.screenshot_jpeg,
-                    width=outcome.screenshot_width,
-                    height=outcome.screenshot_height,
-                )
-                if outcome.screenshot_jpeg
-                else None
-            )
+
+        self._emit_trace(planned_event)
+        if exc is not None or outcome is None:
+            err_msg = str(exc or "Tool execution failed")
             self._emit_trace(
                 PlannerTraceEvent(
                     task_id="mcp-planner",
@@ -183,24 +183,64 @@ class FifiHarnessMCPServer(MCPServer):
                     goal=f"MCP: {name}",
                     model="external-mcp-agent",
                     provider="mcp",
-                    received_short=compact_text(outcome.text, 160),
-                    received_raw=outcome.text,
+                    received_short=compact_text(err_msg, 160),
+                    received_raw=err_msg,
+                    error=err_msg,
                     actions=(
                         PlannerActionTrace(
                             tool=name,
                             args=args,
-                            status="ok" if ok else "failed",
-                            ok=ok,
-                            output=outcome.text,
-                            world_summary=self._harness.world_summary(),
+                            status="failed",
+                            ok=False,
+                            output=err_msg,
                             duration_ms=dt_ms,
-                            after_image=after_img,
                         ),
                     ),
                     latency_ms=dt_ms,
                 )
             )
-            return outcome_to_call_result(outcome)
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"Error executing {name}: {err_msg}")],
+                is_error=True,
+            )
+
+        ok = not _looks_like_failure(outcome.text)
+        after_img = (
+            PlannerImageArtifact(
+                label=f"After {name}",
+                jpeg_bytes=outcome.screenshot_jpeg,
+                width=outcome.screenshot_width,
+                height=outcome.screenshot_height,
+            )
+            if outcome.screenshot_jpeg
+            else None
+        )
+        self._emit_trace(
+            PlannerTraceEvent(
+                task_id="mcp-planner",
+                turn_index=turn_idx,
+                phase="action_finished",
+                goal=f"MCP: {name}",
+                model="external-mcp-agent",
+                provider="mcp",
+                received_short=compact_text(outcome.text, 160),
+                received_raw=outcome.text,
+                actions=(
+                    PlannerActionTrace(
+                        tool=name,
+                        args=args,
+                        status="ok" if ok else "failed",
+                        ok=ok,
+                        output=outcome.text,
+                        world_summary=world_summary,
+                        duration_ms=dt_ms,
+                        after_image=after_img,
+                    ),
+                ),
+                latency_ms=dt_ms,
+            )
+        )
+        return outcome_to_call_result(outcome)
 
     def _emit_trace(self, event: PlannerTraceEvent) -> None:
         if not self._trace_pipe:
@@ -209,7 +249,10 @@ class FifiHarnessMCPServer(MCPServer):
             send_trace_to_pipe(event, pipe_name=self._trace_pipe)
 
     def close(self) -> None:
-        """Close harness resources when shut down."""
+        """Close harness resources idempotently when shut down."""
+        if self._closed:
+            return
+        self._closed = True
         if self._on_close is not None:
             with contextlib.suppress(Exception):
                 self._on_close()
@@ -225,8 +268,36 @@ def render_mcp_client_config(
     host: str = "127.0.0.1",
     port: int = 8765,
     enable_playwright: bool = True,
+    client_format: Literal["standard", "opencode"] = "standard",
 ) -> dict[str, Any]:
-    """Generate a portable `mcp_config.json` block pointing at this environment."""
+    """Generate a portable MCP config block for Antigravity, standard clients, or OpenCode."""
+    if client_format == "opencode":
+        if transport == "streamable-http":
+            return {
+                "mcp": {
+                    "servers": {
+                        "fifi-harness": {
+                            "type": "remote",
+                            "url": f"http://{host}:{port}/mcp",
+                        }
+                    }
+                }
+            }
+        exe = python_exe or sys.executable
+        args = ["-m", "fifi.cli", "mcp"]
+        if not enable_playwright:
+            args.append("--no-playwright")
+        return {
+            "mcp": {
+                "servers": {
+                    "fifi-harness": {
+                        "type": "local",
+                        "protocol": "2026-07-28",
+                        "command": [exe, *args],
+                    }
+                }
+            }
+        }
     if transport == "streamable-http":
         return {"mcpServers": {"fifi-harness": {"url": f"http://{host}:{port}/mcp"}}}
     exe = python_exe or sys.executable
@@ -245,29 +316,46 @@ def create_runtime_mcp_server(
     stdout_logs: bool = False,
 ) -> FifiHarnessMCPServer:
     """Create a live `FifiHarnessMCPServer` backed by Fifi's runtime stores."""
-    if not enable_playwright:
-        config.mcp.enabled = False
+    effective_config = (
+        config
+        if enable_playwright
+        else dataclasses.replace(
+            config,
+            mcp=dataclasses.replace(config.mcp, enabled=False),
+        )
+    )
     log = SessionLogger(default_stdout=stdout_logs)
-    recorder = SessionRecorder(enabled=bool(config.debug))
+    recorder = SessionRecorder(enabled=bool(effective_config.debug))
     if stdout_logs:
         log.log("[FIFI MCP] Starting FifiHarness MCP server...")
-    core = _build_core_runtime(config, log, recorder, init_planner=False)
-    core.win_events.start()
+    core = _build_core_runtime(effective_config, log, recorder, init_planner=False)
+    try:
+        core.win_events.start()
 
-    @contextlib.asynccontextmanager
-    async def _lifespan(_app: MCPServer[Any]) -> AsyncIterator[None]:
-        try:
-            yield
-        finally:
-            core.close()
+        server_ref: list[FifiHarnessMCPServer] = []
 
-    return FifiHarnessMCPServer(
-        core.harness,
-        include_task_tools=include_task_tools,
-        trace_pipe=trace_pipe,
-        on_close=core.close,
-        lifespan=_lifespan,
-    )
+        @contextlib.asynccontextmanager
+        async def _lifespan(_app: MCPServer[Any]) -> AsyncIterator[None]:
+            try:
+                yield
+            finally:
+                if server_ref:
+                    server_ref[0].close()
+                else:
+                    core.close()
+
+        server = FifiHarnessMCPServer(
+            core.harness,
+            include_task_tools=include_task_tools,
+            trace_pipe=trace_pipe,
+            on_close=core.close,
+            lifespan=_lifespan,
+        )
+        server_ref.append(server)
+        return server
+    except Exception:
+        core.close()
+        raise
 
 
 def run_fifi_mcp_server(

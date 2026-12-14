@@ -285,3 +285,10 @@ Inbox-to-Chat click after the target-selection fix.
   `scripts/launch_mcp.cmd` resolving repo `.venv` from `pluginRoot`) so any external planner or
   AI agent can invoke `FifiHarness` directly as MCP tools; also fixed unchecked `SetCursorPos()`
   return checks and `"mspaint"` -> `"paint"` Store query mapping.
+
+### OpenCode MCP integration & free-model delegation (2026-12-14)
+- Connected `fifi-harness` to OpenCode v2.5.1 via repo `opencode.json` and global OpenCode MCP
+  config (`"protocol": "2026-07-28"`), added `--client opencode` to `fifi mcp --print-config`,
+  and created `.agents/skills/opencode-delegate/` (`SKILL.md` + `scripts/delegate.py`) using
+  verified free max-reasoning models (`opencode/muse-ember-1.1-free#max`,
+  `opencode/deepseek-v4.1-flash-free#max`, `opencode/nemotron-3.5-super-vl-free#xhigh`).

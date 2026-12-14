@@ -80,10 +80,32 @@ def test_mcp_tool_catalog_and_outcome_image_encoding() -> None:
         unknown_res = await server.call_tool("nonexistent_tool", {})
         assert unknown_res.is_error is True
 
+        def _boom(_name: str, _args: dict[str, Any]) -> Any:
+            raise RuntimeError("boom")
+
+        orig_exec = harness.execute_tool
+        harness.execute_tool = _boom  # type: ignore[method-assign]
+        try:
+            err_res = await server.call_tool("inspect_screen", {})
+            assert err_res.is_error is True
+            assert isinstance(err_res.content[0], TextContent)
+            assert "boom" in err_res.content[0].text
+        finally:
+            harness.execute_tool = orig_exec  # type: ignore[method-assign]
+
+    closed_count = 0
+
+    def _on_close() -> None:
+        nonlocal closed_count
+        closed_count += 1
+
+    server._on_close = _on_close
     try:
         anyio.run(_exercise)
     finally:
         server.close()
+        server.close()
+    assert closed_count == 1
 
     no_img = outcome_to_call_result(harness_mod.HarnessToolOutcome(text="Only text"))
     assert len(no_img.content) == 1
@@ -162,6 +184,13 @@ def test_mcp_cli_config_and_win32_fixes(capsys: Any, monkeypatch: Any) -> None:
     printed = json.loads(capsys.readouterr().out)
     cmd_args = printed["mcpServers"]["fifi-harness"]["args"]
     assert cmd_args == ["-m", "fifi.cli", "mcp", "--no-playwright"]
+
+    assert main(["mcp", "--print-config", "--client", "opencode", "--no-playwright"]) == 0
+    oc_printed = json.loads(capsys.readouterr().out)
+    oc_srv = oc_printed["mcp"]["servers"]["fifi-harness"]
+    assert oc_srv["type"] == "local"
+    assert oc_srv["protocol"] == "2026-07-28"
+    assert oc_srv["command"][1:] == ["-m", "fifi.cli", "mcp", "--no-playwright"]
 
     # Workspace plugin launcher resolves repo .venv from pluginRoot cwd (cmd.exe /d /c ...).
     plugin_root = Path(__file__).resolve().parent.parent / ".agents" / "plugins" / "fifi-harness"

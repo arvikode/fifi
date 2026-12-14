@@ -1,0 +1,16 @@
+{
+  "mcp": {
+    "servers": {
+      "fifi-harness": {
+        "type": "local",
+        "protocol": "2026-07-28",
+        "command": [
+          ".venv\\Scripts\\python.exe",
+          "-m",
+          "fifi.cli",
+          "mcp"
+        ]
+      }
+    }
+  }
+}

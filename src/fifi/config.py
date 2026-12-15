@@ -274,6 +274,8 @@ class FifiConfig(BaseSettings):
                     cfg.computer_use.provider = "opencode"
                 elif low_model.startswith("ollama/"):
                     cfg.computer_use.provider = "ollama"
+                elif low_model in {"external", "antigravity", "agent"}:
+                    cfg.computer_use.provider = "external"
 
         planner_base_url = _read_env_setting(
             "PLANNER_BASE_URL", "COMPUTER_USE_BASE_URL", dotenv=dotenv

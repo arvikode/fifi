@@ -398,3 +398,14 @@ Inbox-to-Chat click after the target-selection fix.
   plus `10/10` live integration E2Es (`918.92s` total, including autonomous Live `nudge_task`
   corrections, real `play2048.co` `44.2s`, Flowchart `78.6s`, Voice->2048 `40.0s`, Paint Clock
   `18/18`, and Paint Dog `25/25`).
+
+### External Voice-to-Antigravity MCP Planner Bridge (2026-12-15)
+- Added `src/fifi/core/external_bridge.py` (`ExternalBridgePlanner`) and CLI bridge commands
+  (`fifi external-wait`, `fifi external-reply`, `fifi external-status`) so `PLANNER_PROVIDER=external`
+  (or `PLANNER_MODEL=antigravity`) keeps Gemini 4 Live handling voice I/O, 1 FPS screen observation,
+  1-step reflexes, and spoken feedback while delegating multi-step planning/execution to an external
+  MCP agent via `%LOCALAPPDATA%\fifi\cache\external_bridge\` using kernel directory/event waits.
+- Wired real-time `notify_nudge` / `notify_cancel` hooks in `TaskLoop`, safe double-tap `Esc`-only
+  takeover checks in `app.py` (ignoring cross-process MCP cursor moves), and configured `.env` to
+  `PLANNER_PROVIDER=external`. Verified via `tests/test_external_bridge.py` (`5 passed`) +
+  `verify.py`.

@@ -269,7 +269,27 @@ def _build_task_manager(
     if not config.computer_use.enabled:
         return None
     planner_factory: Callable[[], Planner] | None = None
-    if (
+    external_mode = provider_name in {"external", "antigravity", "agent"}
+    if external_mode:
+        from fifi.core.external_bridge import ExternalBridgePlanner, clear_external_bridge
+
+        clear_external_bridge()
+        model_label = config.computer_use.model.strip() or "antigravity"
+
+        def _check_external_abort() -> bool:
+            if os.environ.get("FIFI_DISABLE_MOUSE_TAKEOVER") == "1":
+                return False
+            return harness.check_user_escape_abort()
+
+        def _make_external_planner() -> Planner:
+            return ExternalBridgePlanner(
+                context_fn=_planner_context,
+                cancel_poll_fn=_check_external_abort,
+                model_label=model_label,
+            )
+
+        planner_factory = _make_external_planner
+    elif (
         provider_name in {"gemini", "gemini-live", "gemini_live"}
         and not config.computer_use.base_url.strip()
         and computer_use is not None
@@ -355,6 +375,12 @@ def _build_task_manager(
 
     def _check_mouse_takeover() -> str | None:
         if os.environ.get("FIFI_DISABLE_MOUSE_TAKEOVER") == "1":
+            return None
+        if external_mode:
+            # In external MCP mode, cursor moves come from the external MCP process.
+            if harness.check_user_escape_abort():
+                harness.reset_auto_cursor()
+                return "Paused because you double-tapped Esc — handing control back to you."
             return None
         return harness.check_user_interrupt()
 

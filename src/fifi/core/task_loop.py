@@ -269,6 +269,10 @@ class TaskLoop:
         """Abort the current task (the drive loop stops at the next safe point)."""
         self._cancel_requested = True
         self._decision = None
+        notify_cancel = getattr(self._planner, "notify_cancel", None)
+        if callable(notify_cancel):
+            with contextlib.suppress(Exception):
+                notify_cancel()
         return TaskResult(
             self._task_id,
             TaskState.CANCELLED,
@@ -287,6 +291,10 @@ class TaskLoop:
                 self._pending_nudges.append(clipped)
                 if len(self._pending_nudges) > 4:
                     self._pending_nudges = self._pending_nudges[-4:]
+        notify_nudge = getattr(self._planner, "notify_nudge", None)
+        if callable(notify_nudge):
+            with contextlib.suppress(Exception):
+                notify_nudge(clipped)
 
     def _has_pending_nudges(self) -> bool:
         with self._nudge_lock:

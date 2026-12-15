@@ -703,3 +703,29 @@ history.
   `40.0s` Score=20/Moves=8 with autonomous `nudge_task`, and `paint_dog_drawing` `25/25`
   `dark_outline=9948` `chromatic=8629`).
 
+## ADR #38: External Voice-to-Agent Planner Bridge (`PLANNER_PROVIDER=external`) (2026-12-15)
+- **Context:** When pairing Gemini 4 Live voice/vision (`fifi run`) with an external MCP agent
+  planner such as Antigravity (executing steps directly via `fifi-harness` MCP), Fifi previously
+  only supported in-process Python planners (`gemini`, `opencode`, OpenAI-compatible HTTP) and had
+  no IPC handoff from `start_task` / `nudge_task` / `resume_task` / `cancel_task` to an external
+  planner, while `TaskManager`'s local cursor takeover check (`_last_auto_cursor`) could conflict
+  with clicks originating from the separate MCP server process.
+- **Decision:** Add `src/fifi/core/external_bridge.py` (`ExternalBridgePlanner`) and CLI bridge
+  commands (`external-wait`, `external-reply`, `external-status` in `src/fifi/cli.py`):
+  1. **Atomic File + Kernel-Event IPC:** Under `%LOCALAPPDATA%\fifi\cache\external_bridge\`,
+     `ExternalBridgePlanner` publishes monotonic `seq` + `session_id` payloads in `request.json`,
+     forwards mid-task `nudge_task` feedback and `cancel_task` immediately via `TaskLoop` hooks
+     (`notify_nudge`, `notify_cancel`), and waits cleanly via Windows `FindFirstChangeNotificationW`
+     + manual-reset event `WaitForMultipleObjects` (0% CPU, zero busy-polling).
+  2. **Bi-Directional Live Voice Integration:** `external-reply` writes `progress` / `done` /
+     `needs_user` / `failed` / `cancelled` into `reply.json` and returns latest `nudges` and
+     `cancelled` flags; `progress` emits `PlannerTraceEvent` silent context into `GeminiLiveAgent`,
+     `needs_user` pauses for voice answers and wakes `external-wait --after-seq` on `resume_task`,
+     and `done` triggers Gemini Live's visual verification + spoken reply.
+  3. **Safe External Cursor Handling (`src/fifi/core/app.py`, `src/fifi/config.py`):** Enabled
+     `PLANNER_PROVIDER=external` (inferred automatically for `PLANNER_MODEL` in
+     `{"external", "antigravity", "agent"}`) and switched takeover checks to double-tap `Esc` only
+     so MCP cursor movements never trigger false human takeover pauses.
+- **Validation:** Verified offline unit + CLI roundtrip suite `tests/test_external_bridge.py`
+  (`5 passed`) and full `verify.py` (`ruff`, `mypy --strict`, offscreen `pytest`).
+

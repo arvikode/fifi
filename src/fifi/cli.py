@@ -164,6 +164,46 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument(
         "--scenarios", type=Path, default=Path("evals/scenarios")
     )
+
+    ew_p = sub.add_parser(
+        "external-wait",
+        help="Wait for an incoming task or resume from Gemini Live (PLANNER_PROVIDER=external).",
+    )
+    ew_p.add_argument(
+        "--after-seq",
+        type=int,
+        default=None,
+        help="Only return when request seq exceeds this sequence number.",
+    )
+    ew_p.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="Maximum seconds to wait cleanly (default: 600).",
+    )
+    ew_p.add_argument("--dir", type=Path, default=None, help="Optional bridge directory override.")
+
+    er_p = sub.add_parser(
+        "external-reply",
+        help="Send progress or completion back to Fifi Voice (PLANNER_PROVIDER=external).",
+    )
+    er_p.add_argument("--seq", type=int, default=None, help="Target request seq number.")
+    er_p.add_argument(
+        "--status",
+        choices=["progress", "done", "needs_user", "ask_user", "failed", "cancelled"],
+        default="done",
+        help="Decision status for Fifi's active task (default: done).",
+    )
+    er_p.add_argument("--summary", default="", help="Compact result or progress summary.")
+    er_p.add_argument("--question", default="", help="Question to ask user when needs_user.")
+    er_p.add_argument("--options", nargs="*", default=[], help="Optional answer choices.")
+    er_p.add_argument("--dir", type=Path, default=None, help="Optional bridge directory override.")
+
+    es_p = sub.add_parser(
+        "external-status",
+        help="Inspect current external planner bridge request and reply JSON.",
+    )
+    es_p.add_argument("--dir", type=Path, default=None, help="Optional bridge directory override.")
     return parser
 
 
@@ -430,6 +470,37 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_redact([Path(p) for p in args.paths])
     if args.command == "eval":
         return _cmd_eval(Path(args.scenarios))
+    if args.command == "external-wait":
+        from fifi.core.external_bridge import wait_for_external_request
+
+        req = wait_for_external_request(
+            after_seq=args.after_seq,
+            timeout=float(args.timeout),
+            bridge_dir=args.dir,
+        )
+        if req is None:
+            print(json.dumps({"timeout": True}))
+            return 2
+        print(json.dumps(req, ensure_ascii=True, indent=2))
+        return 0
+    if args.command == "external-reply":
+        from fifi.core.external_bridge import send_external_reply
+
+        out = send_external_reply(
+            status=str(args.status),
+            summary=str(args.summary),
+            seq=args.seq,
+            question=str(args.question),
+            options=list(args.options),
+            bridge_dir=args.dir,
+        )
+        print(json.dumps(out, ensure_ascii=True, indent=2))
+        return 0
+    if args.command == "external-status":
+        from fifi.core.external_bridge import read_external_state
+
+        print(json.dumps(read_external_state(bridge_dir=args.dir), ensure_ascii=True, indent=2))
+        return 0
     if args.command == "planner-debug":
         return FifiPlannerDebugApp(config, verbose=bool(args.long)).run(
             headless=bool(args.headless)

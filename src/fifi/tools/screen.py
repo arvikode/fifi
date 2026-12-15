@@ -520,20 +520,45 @@ def send_unicode_text(text: str, *, press_enter: bool = False) -> bool:
         return False
 
 
+_EXTENDED_VIRTUAL_KEYS: frozenset[int] = frozenset(
+    {
+        0x21,
+        0x22,
+        0x23,
+        0x24,
+        0x25,
+        0x26,
+        0x27,
+        0x28,
+        0x2D,
+        0x2E,
+        0x5B,
+        0x5C,
+        0x5D,
+        0x6F,
+    }
+)
+
+
 def send_hotkey(*vk_codes: int) -> bool:
-    """Press and release a Win32 virtual-key chord (e.g. Ctrl+Tab or Escape)."""
+    """Press and release a Win32 virtual-key chord with hardware scan & extended flags."""
     if sys.platform != "win32" or not vk_codes:
         return False
     try:
+        user32 = ctypes.windll.user32
         events: list[_INPUT] = []
         for vk in vk_codes:
-            events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))))
+            scan = int(user32.MapVirtualKeyW(vk, 0))
+            ext = 0x0001 if vk in _EXTENDED_VIRTUAL_KEYS else 0
+            events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(vk, scan, ext, 0, 0))))
         for vk in reversed(vk_codes):
-            events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0x0002, 0, 0))))
+            scan = int(user32.MapVirtualKeyW(vk, 0))
+            ext = 0x0001 if vk in _EXTENDED_VIRTUAL_KEYS else 0
+            events.append(
+                _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(vk, scan, ext | 0x0002, 0, 0)))
+            )
         arr = (_INPUT * len(events))(*events)
-        return int(ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))) == len(
-            events
-        )
+        return int(user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))) == len(events)
     except Exception:
         return False
 

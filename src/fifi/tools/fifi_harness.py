@@ -14,6 +14,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -31,7 +32,7 @@ from fifi.core.planner import ActionLedger
 from fifi.core.postconditions import WorldProbe, check_postcondition, strip_harness_context
 from fifi.core.recorder import SessionRecorder
 from fifi.core.skills import SkillKnowledgeStore, adapt_skills_context_for_fifi
-from fifi.core.task_loop import ActionStep, StepEvidence
+from fifi.core.task_loop import ActionStep, StepEvidence, is_repeatable_click_label
 from fifi.core.task_manager import TaskManager
 from fifi.core.world_state import ElementNode, TabNode, WorldStateTracker
 from fifi.providers.base import ToolDefinition
@@ -733,6 +734,15 @@ def get_cursor_pos() -> tuple[int, int] | None:
     return None
 
 
+def get_escape_pressed() -> bool:
+    """Return True if physical `Esc` was pressed since the previous check on Windows."""
+    if sys.platform != "win32":
+        return False
+    with contextlib.suppress(Exception):
+        return bool(int(ctypes.windll.user32.GetAsyncKeyState(0x1B)) & 0x0001)
+    return False
+
+
 def _classify_field_role(text: str) -> str | None:
     low = " ".join(text.strip().lower().split())
     if not low:
@@ -1248,23 +1258,43 @@ def _switch_chrome_tab_via_uia(
             )
 
     if len(matches) == 1:
-        hwnd, tab_name, tab_node = matches[0]
+        hwnd, tab_name, _tab_node = matches[0]
         with contextlib.suppress(Exception):
             _focus_hwnd(hwnd)
         try:
             import uiautomation as auto
 
             with auto.UIAutomationInitializerInThread():
-                sel = tab_node.GetSelectionItemPattern()
-                if sel is not None:
-                    sel.Select()
-                    return f"Switched Chrome tab to '{tab_name}'."
-                rc = tab_node.BoundingRectangle
-                if rc and rc.width() > 4 and rc.height() > 4:
-                    cx = int((rc.left + rc.right) // 2)
-                    cy = int((rc.top + rc.bottom) // 2)
-                    if click_fn(cx, cy, "left", 1):
-                        return f"Switched Chrome tab to '{tab_name}'."
+                root = auto.ControlFromHandle(hwnd)
+                if root is not None:
+                    q_walk: list[tuple[Any, int]] = [(root, 0)]
+                    seen = 0
+                    while q_walk and seen < 600:
+                        nd, dp = q_walk.pop(0)
+                        seen += 1
+                        ct = str(getattr(nd, "ControlTypeName", "") or "")
+                        cn = str(getattr(nd, "Name", "") or "").strip()
+                        if ct == "TabItemControl" and cn == tab_name:
+                            sel = nd.GetSelectionItemPattern()
+                            if sel is not None:
+                                sel.Select()
+                                return f"Switched Chrome tab to '{tab_name}'."
+                            rc = nd.BoundingRectangle
+                            if rc and rc.width() > 4 and rc.height() > 4:
+                                cx = int((rc.left + rc.right) // 2)
+                                cy = int((rc.top + rc.bottom) // 2)
+                                if click_fn(cx, cy, "left", 1):
+                                    return f"Switched Chrome tab to '{tab_name}'."
+                        elif dp < 14 and ct not in {
+                            "DocumentControl",
+                            "ToolBarControl",
+                            "ScrollBarControl",
+                            "StatusBarControl",
+                            "MenuBarControl",
+                        }:
+                            with contextlib.suppress(Exception):
+                                for ch in nd.GetChildren():
+                                    q_walk.append((ch, dp + 1))
         except Exception:
             pass
 
@@ -1754,6 +1784,7 @@ class FifiHarness:
         guardrail: GuardrailPolicy | None = None,
         recorder: SessionRecorder | None = None,
         cursor_pos_fn: Callable[[], tuple[int, int] | None] | None = None,
+        esc_pressed_fn: Callable[[], bool] | None = None,
         on_target_highlight: Callable[[int, int, int, int, str], None] | None = None,
     ) -> None:
         self._mcp = mcp_bridge
@@ -1796,9 +1827,15 @@ class FifiHarness:
         self._cursor_pos_fn: Callable[[], tuple[int, int] | None] | None = (
             cursor_pos_fn if cursor_pos_fn is not None else default_cursor_fn
         )
+        default_esc_fn = get_escape_pressed if click_fn is None else None
+        self._esc_pressed_fn: Callable[[], bool] | None = (
+            esc_pressed_fn if esc_pressed_fn is not None else default_esc_fn
+        )
         self._target_highlight_cb = on_target_highlight
         self._last_auto_cursor: tuple[int, int] | None = None
         self._auto_cursor_at: float = 0.0
+        self._last_auto_esc_at: float = 0.0
+        self._user_esc_timestamps: deque[float] = deque(maxlen=4)
         self._http_client: httpx.Client | None = (
             httpx.Client(timeout=6.5)
             if live_api_key and vision_refine_fn is None
@@ -1889,9 +1926,13 @@ class FifiHarness:
                 self._auto_cursor_at = time.monotonic()
 
     def reset_auto_cursor(self) -> None:
-        """Clear tracked automated cursor position when starting/resuming a task."""
+        """Clear tracked automated cursor & Esc interrupt state for a fresh turn/task."""
         self._last_auto_cursor = None
         self._auto_cursor_at = 0.0
+        self._user_esc_timestamps.clear()
+        if self._esc_pressed_fn is not None:
+            with contextlib.suppress(Exception):
+                self._esc_pressed_fn()  # flush prior edge bit
 
     def check_user_mouse_takeover(self, threshold_px: int = 110) -> tuple[int, int] | None:
         """Return `(x, y)` if the user manually moved the mouse since Fifi's last input."""
@@ -1908,6 +1949,32 @@ class FifiHarness:
             ax, ay = self._last_auto_cursor
             if math.hypot(cur[0] - ax, cur[1] - ay) >= float(threshold_px):
                 return cur
+        return None
+
+    def check_user_escape_abort(self, window_sec: float = 1.5) -> bool:
+        """Return True on double-tap Escape while Fifi was not sending Escape itself."""
+        if self._esc_pressed_fn is None:
+            return False
+        now = time.monotonic()
+        if (now - self._last_auto_esc_at) <= 1.0:
+            return False
+        with contextlib.suppress(Exception):
+            if not self._esc_pressed_fn():
+                return False
+        self._user_esc_timestamps.append(now)
+        while self._user_esc_timestamps and (now - self._user_esc_timestamps[0]) > window_sec:
+            self._user_esc_timestamps.popleft()
+        return len(self._user_esc_timestamps) >= 2
+
+    def check_user_interrupt(self) -> str | None:
+        """Detect physical mouse takeover or double-tap Esc abort during task execution."""
+        if self.check_user_escape_abort():
+            self.reset_auto_cursor()
+            return "Paused because you double-tapped Esc — handing control back to you."
+        moved = self.check_user_mouse_takeover()
+        if moved is not None:
+            self.reset_auto_cursor()
+            return f"Paused because you moved the mouse to {moved} — handing control back to you."
         return None
 
     def register_own_hwnd(self, hwnd: int) -> None:
@@ -2550,6 +2617,9 @@ class FifiHarness:
         action_key = f"{name}:{json.dumps(params, sort_keys=True, default=str)}"
         state_fp = f"{self._world.fingerprint()}:ve{self._visual_epoch}"
         is_repeated_call = action_key == self._last_guarded_action_key
+        repeatable_click = name == "click_screen" and is_repeatable_click_label(
+            str(params.get("label") or "")
+        )
         skip_repeat_block = (
             (name == "press_hotkey" and _is_repeatable_hotkey(str(params.get("keys") or "")))
             or (name == "click_screen" and bool(params.get("coordinate_only", False)))
@@ -2598,8 +2668,12 @@ class FifiHarness:
         outcome = self._apply_guardrail(outcome)
         if name in self._GUARDED_TOOLS:
             if (
-                not is_repeated_call
-                and (bool(self._last_guarded_action_key) or name in {"drag_screen", "type_text"})
+                (not is_repeated_call or repeatable_click)
+                and (
+                    bool(self._last_guarded_action_key)
+                    or name in {"drag_screen", "type_text"}
+                    or repeatable_click
+                )
                 and not _looks_like_failure(outcome.text)
                 and before_jpeg is not None
                 and outcome.screenshot_jpeg is not None
@@ -3739,6 +3813,8 @@ class FifiHarness:
 
         if name == "press_hotkey":
             keys = str(params.get("keys") or "").strip()
+            if "esc" in keys.lower():
+                self._last_auto_esc_at = time.monotonic()
             msg = send_desktop_hotkey(keys)
             time.sleep(0.30)
             post = self._capture_fn()
@@ -4144,6 +4220,24 @@ class FifiHarness:
 
         if act == "switch_tab":
             clean_val = value.strip()
+            _, cur_title, cur_proc, _ = self._fg_fn()
+            if (
+                clean_val
+                and cur_proc.lower() in _BROWSER_PROCESS_HINTS
+                and clean_val.lower() not in {"next", "prev", "previous", "other"}
+                and not clean_val.isdigit()
+            ):
+                needles = _CHROME_TAB_ALIASES.get(clean_val.lower(), (clean_val.lower(),))
+                if any(n in cur_title.lower() for n in needles):
+                    post = self._capture_fn()
+                    summary = self.describe_viewport_and_apps()
+                    return HarnessToolOutcome(
+                        text=f"Switched Chrome tab to '{cur_title}'.\n{summary}",
+                        screenshot_jpeg=post.jpeg_bytes if post else None,
+                        viewport_summary=summary,
+                        screenshot_width=post.width if post else 0,
+                        screenshot_height=post.height if post else 0,
+                    )
             if clean_val.isdigit():
                 tabs = _enumerate_chrome_tabs_via_uia()
                 index = int(clean_val) - 1

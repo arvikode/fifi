@@ -259,6 +259,59 @@ def test_repeated_ungrounded_click_pauses_for_user() -> None:
     assert executor.clicks == 1
 
 
+def test_repeatable_stepper_clicks_advance_until_stall() -> None:
+    from fifi.core.task_loop import is_repeatable_click_label
+
+    assert is_repeatable_click_label("Forward 5s")
+    assert is_repeatable_click_label("Back 5s")
+    assert is_repeatable_click_label("Next Page")
+    assert is_repeatable_click_label("Zoom +")
+    assert not is_repeatable_click_label("Click Chat")
+    assert not is_repeatable_click_label("Give Feedback")
+    assert not is_repeatable_click_label("Sign Up")
+    assert not is_repeatable_click_label("Fill")
+
+    fwd = ActionStep("click_screen", {"x": 620, "y": 616, "label": "Forward 5s"})
+
+    class _ScrubPlanner:
+        def decide(
+            self, goal: str, evidence: list[StepEvidence], user_answer: str | None
+        ) -> PlannerDecision:
+            if len(evidence) >= 4:
+                return PlannerDecision("done", summary="Reached 00:20")
+            return _steps(fwd)
+
+    class _ProgressingExecutor:
+        def __init__(self, stall_after: int = 99) -> None:
+            self.clicks = 0
+            self._stall_after = stall_after
+
+        def execute(self, step: ActionStep) -> StepEvidence:
+            self.clicks += 1
+            if self.clicks >= self._stall_after:
+                return StepEvidence(
+                    step=step,
+                    ok=True,
+                    output="Clicked Forward 5s [WARN: no visual change]",
+                )
+            return StepEvidence(
+                step=step,
+                ok=True,
+                output="Visual screen change detected (diff=1.5)",
+            )
+
+    ok_exec = _ProgressingExecutor()
+    ok_res = TaskLoop(_ScrubPlanner(), ok_exec).run("scrub to 00:20")
+    assert ok_res.state is TaskState.DONE
+    assert ok_exec.clicks == 4
+
+    stall_exec = _ProgressingExecutor(stall_after=2)
+    stall_res = TaskLoop(_ScrubPlanner(), stall_exec).run("scrub past end")
+    assert stall_res.state is TaskState.FAILED
+    assert "repeated a successful click" in stall_res.summary
+    assert stall_exec.clicks == 2
+
+
 def test_repeated_ungrounded_clicks_pause_when_controls_stay_the_same() -> None:
     clicks = [
         ActionStep("click_screen", {"x": 114, "y": 314, "label": "Navigate to Gmail"}),

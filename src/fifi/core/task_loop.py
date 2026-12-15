@@ -9,6 +9,7 @@ going until the task is done, needs the user, or runs out of budget.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -143,6 +144,49 @@ class StepExecutor(Protocol):
     def execute(self, step: ActionStep) -> StepEvidence:
         """Execute a step."""
         ...
+
+
+_REPEATABLE_CLICK_WORDS: frozenset[str] = frozenset(
+    {
+        "forward",
+        "backward",
+        "rewind",
+        "next",
+        "prev",
+        "previous",
+        "skip",
+        "seek",
+        "scrub",
+        "step",
+        "zoom",
+        "scroll",
+        "page",
+        "undo",
+        "redo",
+        "increment",
+        "decrement",
+        "faster",
+        "slower",
+    }
+)
+_REPEATABLE_CLICK_EXACT: frozenset[str] = frozenset(
+    {"+", "-", ">", "<", ">>", "<<", "up", "down", "left", "right", "back"}
+)
+_REPEATABLE_TIMED_RE = re.compile(r"\b(?:back|forward|skip|seek|step)\s*\d+\s*s?\b")
+
+
+def is_repeatable_click_label(label: str) -> bool:
+    """Return True when a button label identifies a repeatable stepper or seek control."""
+    low = " ".join(label.strip().lower().split())
+    if not low:
+        return False
+    if low in _REPEATABLE_CLICK_EXACT or _REPEATABLE_TIMED_RE.search(low):
+        return True
+    tokens = re.findall(r"(?<![a-z0-9])[+\-><]{1,2}(?![a-z0-9])|[a-z]+", low)
+    return any(
+        tok in _REPEATABLE_CLICK_WORDS or tok in {"+", "-", ">", "<", ">>", "<<"}
+        for tok in tokens
+    )
 
 
 class TaskLoop:
@@ -443,6 +487,12 @@ class TaskLoop:
                 == previous.step.args.get("button", "left")
                 and step.args.get("clicks", 1) == previous.step.args.get("clicks", 1)
             )
+            # Allow repeated stepper/seek/pagination clicks while the previous step
+            # produced progress rather than a stall warning or guard stop.
+            if is_repeatable_click_label(step_label) and same_label:
+                prev_low = previous.output.lower()
+                if "no visual change" not in prev_low and "[stop:" not in prev_low:
+                    return False
             # Canvas/pixel clicks with distinct coordinates are separate targets even if
             # they reuse a generic label like "canvas point" or "fill area".
             if bool(step.args.get("coordinate_only")) and bool(
@@ -489,6 +539,12 @@ class TaskLoop:
                 == previous.step.args.get("button", "left")
                 and step.args.get("clicks", 1) == previous.step.args.get("clicks", 1)
             )
+            # Allow repeated stepper/seek/pagination clicks while the previous step
+            # produced progress rather than a stall warning or guard stop.
+            if is_repeatable_click_label(step_label) and same_label:
+                prev_low = previous.output.lower()
+                if "no visual change" not in prev_low and "[stop:" not in prev_low:
+                    return False
             # Canvas/pixel clicks with distinct coordinates are separate targets even if
             # they reuse a generic label like "canvas point" or "fill area".
             if bool(step.args.get("coordinate_only")) and bool(

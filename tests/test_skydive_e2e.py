@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -16,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from PIL import Image
 
 from fifi.config import AudioConfig, FifiConfig, GeminiLiveConfig
 from fifi.core.app import _build_core_runtime
@@ -23,13 +26,26 @@ from fifi.core.cu_planner import ChatCompletionsPlanner, OpenCodeSessionComplete
 from fifi.core.planner_trace import PlannerTraceEvent
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
-from fifi.core.task_loop import ActionStep, PlannerDecision, StepEvidence, TaskLoop, TaskState
+from fifi.core.task_loop import (
+    ActionStep,
+    PlannerDecision,
+    StepEvidence,
+    TaskLoop,
+    TaskResult,
+    TaskState,
+)
 from fifi.core.task_manager import TaskManager
 from fifi.core.world_state import ElementNode, WorldStateTracker
 from fifi.events import EventBus
 from fifi.live.gemini_live import GeminiLiveAgent, build_fifi_system_prompt
 from fifi.tools import fifi_harness as harness_module
-from fifi.tools.fifi_harness import FifiHarness, HarnessStepExecutor, ViewportCapture
+from fifi.tools.fifi_harness import (
+    FifiHarness,
+    HarnessStepExecutor,
+    ViewportCapture,
+    jpegs_region_diff,
+)
+from fifi.tools.screen import _EXTENDED_VIRTUAL_KEYS
 from fifi.ui.overlay import TargetIndicatorOverlay
 
 _HTML_2048 = """<!doctype html>
@@ -217,6 +233,117 @@ _HTML_COMPOSE = """<!doctype html>
 </html>"""
 
 
+_HTML_VIDEO_SCRUB = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Demo Video Player - 00:00 / 01:00</title>
+<style>
+  body { font-family: Segoe UI, sans-serif; background: #111827; color: #f9fafb;
+         display: flex; flex-direction: column; align-items: center; padding: 24px; }
+  canvas { border-radius: 12px; border: 2px solid #334155; background: #0f172a; }
+  .controls { display: flex; align-items: center; gap: 14px; width: 720px; margin-top: 14px; }
+  #scrubber { flex: 1; height: 28px; cursor: pointer; }
+  button { background: #2563eb; color: #fff; border: none; padding: 9px 14px;
+           border-radius: 6px; font-weight: 700; cursor: pointer; }
+  #scene-label { margin-top: 10px; font-size: 18px; font-weight: 700; color: #38bdf8; }
+</style>
+</head>
+<body>
+  <canvas id="frame" width="720" height="380"></canvas>
+  <div class="controls">
+    <button id="step-back" type="button">Back 5s</button>
+    <input id="scrubber" type="range" min="0" max="60" value="0" aria-label="Video Timeline" />
+    <button id="step-fwd" type="button">Forward 5s</button>
+    <span id="timecode">00:00 / 01:00</span>
+  </div>
+  <div id="scene-label">Scene: Desk Review (No Glasses)</div>
+<script>
+  let curSec = 0;
+  function hasGlasses(t) { return t >= 35 && t <= 44; }
+  function sceneName(t) {
+    if (t < 16) return 'Scene: Desk Review (No Glasses)';
+    if (t < 35) return 'Scene: Outdoor Walk (No Glasses)';
+    if (t <= 44) return 'Scene: PUTTING ON DARK SUNGLASSES';
+    return 'Scene: Closing Sunset Credits (No Glasses)';
+  }
+  function drawFrame(t) {
+    const ctx = document.getElementById('frame').getContext('2d');
+    const glasses = hasGlasses(t);
+    ctx.fillStyle = glasses ? '#0c4a6e' : (t < 16 ? '#1e293b' : '#312e81');
+    ctx.fillRect(0, 0, 720, 380);
+    // Draw speaker head and shoulders clearly.
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.ellipse(360, 340, 120, 90, 0, Math.PI, 2 * Math.PI);
+    ctx.fill();
+    ctx.fillStyle = '#f1c27d';
+    ctx.beginPath();
+    ctx.arc(360, 175, 76, 0, 2 * Math.PI);
+    ctx.fill();
+    if (glasses) {
+      // Bold black sunglasses across eyes with bridge.
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(306, 152, 46, 26);
+      ctx.fillRect(368, 152, 46, 26);
+      ctx.fillRect(352, 160, 16, 6);
+    } else {
+      ctx.fillStyle = '#111827';
+      ctx.beginPath();
+      ctx.arc(330, 165, 8, 0, 2 * Math.PI);
+      ctx.arc(390, 165, 8, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#7c2d12';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(360, 200, 22, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+    ctx.fillStyle = glasses ? '#fde047' : '#e2e8f0';
+    ctx.font = 'bold 26px Segoe UI';
+    const secStr = String(t).padStart(2, '0');
+    ctx.fillText(`t = 00:${secStr} / 01:00`, 24, 42);
+    ctx.fillText(glasses ? 'SUNGLASSES DETECTED' : 'NO SUNGLASSES', 24, 354);
+  }
+  function setSec(t) {
+    curSec = Math.max(0, Math.min(60, Math.round(t)));
+    document.getElementById('scrubber').value = String(curSec);
+    const secStr = String(curSec).padStart(2, '0');
+    document.getElementById('timecode').textContent = `00:${secStr} / 01:00`;
+    document.getElementById('scene-label').textContent = sceneName(curSec);
+    document.title = `Demo Video Player - 00:${secStr}`;
+    drawFrame(curSec);
+    fetch('/api/video_state', {
+      method: 'POST',
+      body: JSON.stringify({t: curSec, has_sunglasses: hasGlasses(curSec)})
+    });
+  }
+  document.getElementById('scrubber').addEventListener(
+    'input', (e) => setSec(Number(e.target.value))
+  );
+  document.getElementById('step-back').addEventListener('click', () => setSec(curSec - 5));
+  document.getElementById('step-fwd').addEventListener('click', () => setSec(curSec + 5));
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowRight') { ev.preventDefault(); setSec(curSec + 5); }
+    else if (ev.key === 'ArrowLeft') { ev.preventDefault(); setSec(curSec - 5); }
+  });
+  setSec(0);
+</script>
+</body>
+</html>"""
+
+_RSS_FEED_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Fifi Skydive Demo Feed</title>
+    <item><title>Skydive Plays 2048 Using Arrow Sequences</title></item>
+    <item><title>Gemini 4 Live Streams Continuous Desktop Frames</title></item>
+    <item><title>Muse Ember Runs Stateful OpenCode Tasks Free</title></item>
+    <item><title>Win32 Extended Scan Codes Fix Chrome Arrow Input</title></item>
+  </channel>
+</rss>"""
+
+
 class _DemoHandler(BaseHTTPRequestHandler):
     def __init__(self, state: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         self.demo_state = state
@@ -226,10 +353,19 @@ class _DemoHandler(BaseHTTPRequestHandler):
         del format, args
 
     def do_GET(self) -> None:
-        html = _HTML_COMPOSE if self.path.startswith("/compose") else _HTML_2048
-        raw = html.encode("utf-8")
+        content_type = "text/html; charset=utf-8"
+        if self.path.startswith("/compose"):
+            body_text = _HTML_COMPOSE
+        elif self.path.startswith("/video_player"):
+            body_text = _HTML_VIDEO_SCRUB
+        elif self.path.startswith("/rss.xml"):
+            body_text = _RSS_FEED_XML
+            content_type = "application/rss+xml; charset=utf-8"
+        else:
+            body_text = _HTML_2048
+        raw = body_text.encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -244,6 +380,8 @@ class _DemoHandler(BaseHTTPRequestHandler):
                     self.demo_state["2048"] = data
                 elif self.path.startswith("/api/compose_save"):
                     self.demo_state["compose"] = data
+                elif self.path.startswith("/api/video_state"):
+                    self.demo_state["video"] = data
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"ok")
@@ -251,7 +389,7 @@ class _DemoHandler(BaseHTTPRequestHandler):
 
 @contextlib.contextmanager
 def _serve_skydive_demos() -> Any:
-    state: dict[str, Any] = {"2048": {}, "compose": {}}
+    state: dict[str, Any] = {"2048": {}, "compose": {}, "video": {}}
     handler_cls = partial(_DemoHandler, state)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     thr = threading.Thread(target=server.serve_forever, daemon=True)
@@ -309,6 +447,7 @@ def test_skydive_uia_game_guard_arrows_and_takeover_offline(
     monkeypatch.setattr(harness_module, "send_desktop_hotkey", _send_key)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     cursor_state = {"pos": (400, 400)}
+    esc_state = {"pressed": False}
     highlights: list[tuple[int, int, int, int, str]] = []
 
     harness = FifiHarness(
@@ -321,8 +460,10 @@ def test_skydive_uia_game_guard_arrows_and_takeover_offline(
         focus_label_fn=lambda: "",
         world_state=world,
         cursor_pos_fn=lambda: cursor_state["pos"],
+        esc_pressed_fn=lambda: esc_state["pressed"],
         on_target_highlight=lambda sx, sy, ex, ey, lbl: highlights.append((sx, sy, ex, ey, lbl)),
     )
+    assert {0x25, 0x26, 0x27, 0x28} <= _EXTENDED_VIRTUAL_KEYS
     for _ in range(4):
         out = harness.execute_tool("press_hotkey", {"keys": "down"})
         assert not out.text.startswith("[STOP:")
@@ -348,6 +489,14 @@ def test_skydive_uia_game_guard_arrows_and_takeover_offline(
     cursor_state["pos"] = (750, 400)  # +350 px user mouse takeover!
     moved = harness.check_user_mouse_takeover()
     assert moved == (750, 400)
+    # Double-tap Esc triggers user abort cleanly once automated esc cooldown expires.
+    esc_state["pressed"] = True
+    assert harness.check_user_interrupt() is not None  # detects mouse move or 1st esc edge
+    cursor_state["pos"] = (312, 486)
+    harness.reset_auto_cursor()
+    harness._last_auto_esc_at = 0.0
+    assert harness.check_user_escape_abort() is False  # first Esc press alone waits for 2nd tap
+    assert harness.check_user_escape_abort() is True  # second Esc press triggers abort!
 
     # TaskLoop pauses for user takeover cleanly, then finishes once resumed.
     steps_run = {"count": 0}
@@ -491,115 +640,277 @@ def test_skydive_voice_delegation_to_muse_offline(tmp_path: Path, monkeypatch: A
     assert "2048 score reached 32" in live_agent._pending_notifications[0]
 
 
-@pytest.mark.integration
-@pytest.mark.skipif(sys.platform != "win32", reason="Chrome Skydive E2E requires Windows")
-def test_live_skydive_2048_game_e2e() -> None:
-    """Live Skydive E2E: open 2048 in Chrome, verify UIA focus/click, play & increase score."""
+def _canvas_pixel_stats(jpeg_bytes: bytes) -> tuple[int, int]:
+    """Return `(dark_outline_pixels, chromatic_fill_pixels)` inside Paint's canvas region."""
+    with Image.open(io.BytesIO(jpeg_bytes)) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        crop = rgb.crop((int(w * 0.20), int(h * 0.25), int(w * 0.80), int(h * 0.90)))
+        pixels = crop.load()
+        assert pixels is not None
+        dark_outline = 0
+        chromatic = 0
+        cw, ch = crop.size
+        for y in range(0, ch, 2):
+            for x in range(0, cw, 2):
+                px = pixels[x, y]
+                assert isinstance(px, tuple)
+                r, g, b = px[0], px[1], px[2]
+                if r < 60 and g < 60 and b < 60:
+                    dark_outline += 1
+                if max(r, g, b) - min(r, g, b) > 40:
+                    chromatic += 1
+        return dark_outline, chromatic
+
+
+def _run_live_planner_task(
+    cache_name: str,
+    goal: str,
+    *,
+    setup_fn: Any = None,
+    timeout: float = 240.0,
+) -> tuple[TaskResult, bytes | None, list[bytes]]:
+    """Shared runner for live Skydive E2E tests saving turn frames under LOCALAPPDATA."""
     cfg = FifiConfig.load()
     log = SessionLogger()
     log.start_session()
     recorder = SessionRecorder(enabled=True)
     recorder.start_session()
     local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    out_dir = local_app / "fifi" / "cache" / "skydive_2048_e2e"
+    out_dir = local_app / "fifi" / "cache" / cache_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    core = _build_core_runtime(cfg, log, recorder, init_planner=True)
+    frames: list[bytes] = []
+    try:
+        tm = core.task_manager
+        assert tm is not None, f"Planner must be configured for {cache_name}."
+        if setup_fn is not None:
+            setup_fn(core)
 
+        def _on_trace(ev: PlannerTraceEvent) -> None:
+            if ev.phase == "sending" and ev.sent_images:
+                jpg = ev.sent_images[0].jpeg_bytes
+                (out_dir / f"turn_{ev.turn_index:02d}_sent.jpg").write_bytes(jpg)
+                frames.append(jpg)
+            elif ev.phase == "action_finished":
+                for j, act in enumerate(ev.actions):
+                    if act.after_image is not None:
+                        (out_dir / f"turn_{ev.turn_index:02d}_after_{j}.jpg").write_bytes(
+                            act.after_image.jpeg_bytes
+                        )
+                        frames.append(act.after_image.jpeg_bytes)
+
+        tm.add_trace_listener(_on_trace)
+        tm.submit_input(goal)
+        res = tm.wait(timeout=timeout)
+        if res is None:
+            tm.cancel()
+            tm.wait(timeout=10.0)
+            pytest.fail(f"Timed out waiting for live E2E '{cache_name}'.")
+        final_cap = core.harness.capture_screen()
+        fallback_jpg = frames[-1] if frames else None
+        final_bytes = final_cap.jpeg_bytes if final_cap is not None else fallback_jpg
+        if final_bytes is not None:
+            (out_dir / "final.jpg").write_bytes(final_bytes)
+        return res, final_bytes, frames
+    finally:
+        core.close()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="Chrome Skydive E2E requires Windows")
+def test_live_skydive_2048_game_e2e() -> None:
+    """Live Skydive E2E: open 2048 in Chrome, verify UIA focus/click, play & increase score."""
     with _serve_skydive_demos() as (base_url, demo_state):
-        core = _build_core_runtime(cfg, log, recorder, init_planner=True)
-        try:
-            tm = core.task_manager
-            assert tm is not None, "Planner must be configured for live 2048 E2E."
-            url = f"{base_url}/2048"
+        url = f"{base_url}/2048"
+
+        def _setup(core: Any) -> None:
             core.harness.execute_tool("browser_action", {"action": "open_url", "value": url})
             time.sleep(0.9)
 
-            goal = (
-                f"In Chrome on {url} (already open), click the 'New Game' button once "
-                "(label='New Game', never click Chrome's 'New tab' button), then play 2048 by "
-                "sending multi-move hotkey sequences (like 'left; up; right; down') until Score "
-                "is at least 16 and Moves is at least 4."
-            )
+        goal = (
+            f"In Chrome on {url} (already open), click the 'New Game' button once "
+            "(label='New Game', never click Chrome's 'New tab' button), then play 2048 by "
+            "sending multi-move hotkey sequences (like 'left; up; right; down') until Score "
+            "is at least 16 and Moves is at least 4."
+        )
+        res, _final, _frames = _run_live_planner_task("skydive_2048_e2e", goal, setup_fn=_setup)
+        assert res.state is TaskState.DONE, f"2048 failed: {res.summary} ({res.question})"
+        assert all("Clicked New tab" not in e.output for e in res.evidence), (
+            "Regression: 'New Game' hijacked Chrome 'New tab'!"
+        )
+        g2048 = demo_state.get("2048") or {}
+        score = int(g2048.get("score") or 0)
+        moves = int(g2048.get("moves") or 0)
+        ng_clicks = int(g2048.get("new_game_clicks") or 0)
+        print(f"[SKYDIVE 2048 E2E] score={score} moves={moves} data={g2048}", flush=True)
+        assert ng_clicks >= 1, f"Expected New Game click to hit page button, got {g2048}"
+        assert moves >= 4 and score >= 16, f"Expected live 2048 progress, got {g2048}"
 
-            def _on_trace(ev: PlannerTraceEvent) -> None:
-                if ev.phase == "sending" and ev.sent_images:
-                    (out_dir / f"turn_{ev.turn_index:02d}_sent.jpg").write_bytes(
-                        ev.sent_images[0].jpeg_bytes
-                    )
 
-            tm.add_trace_listener(_on_trace)
-            tm.submit_input(goal)
-            res = tm.wait(timeout=240.0)
-            if res is None:
-                tm.cancel()
-                tm.wait(timeout=10.0)
-                pytest.fail("Timed out waiting for live 2048 E2E.")
-            cap = core.harness.capture_screen()
-            if cap is not None:
-                (out_dir / "final_2048.jpg").write_bytes(cap.jpeg_bytes)
-            assert res.state is TaskState.DONE, f"2048 failed: {res.summary} ({res.question})"
-            assert all("Clicked New tab" not in e.output for e in res.evidence), (
-                "Regression: 'New Game' hijacked Chrome 'New tab'!"
-            )
-            g2048 = demo_state.get("2048") or {}
-            score = int(g2048.get("score") or 0)
-            moves = int(g2048.get("moves") or 0)
-            ng_clicks = int(g2048.get("new_game_clicks") or 0)
-            print(f"[SKYDIVE 2048 E2E] score={score} moves={moves} data={g2048}", flush=True)
-            assert ng_clicks >= 1, f"Expected New Game click to hit page button, got {g2048}"
-            assert moves >= 4 and score >= 16, f"Expected live 2048 progress, got {g2048}"
-        finally:
-            core.close()
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="Chrome Skydive E2E requires Windows")
+def test_live_skydive_real_play2048_web_e2e() -> None:
+    """Live Skydive E2E against the real public play2048.co website in Chrome."""
+    before_bytes: dict[str, bytes | None] = {"jpg": None}
+
+    def _setup(core: Any) -> None:
+        core.harness.execute_tool(
+            "browser_action", {"action": "open_url", "value": "https://play2048.co"}
+        )
+        time.sleep(1.8)
+        cap0 = core.harness.capture_screen()
+        before_bytes["jpg"] = cap0.jpeg_bytes if cap0 is not None else None
+
+    goal = (
+        "On play2048.co in Chrome (already open), ALWAYS start by clicking 'New Game' "
+        "(and confirm any 'Start a New Game' / 'New Game' confirmation prompt if one appears) so "
+        "the game resets fresh, dismiss any cookie/modal overlay if shown, click the 2048 board "
+        "center (coordinate_only=True) to focus, and then play arrow hotkey sequences "
+        "(such as 'left; up; right; down') until the visible SCORE reaches at least 16."
+    )
+    res, final_bytes, _frames = _run_live_planner_task(
+        "skydive_real_play2048_e2e", goal, setup_fn=_setup
+    )
+    assert res.state is TaskState.DONE, f"Real play2048.co failed: {res.summary} ({res.question})"
+    assert all("Clicked New tab" not in e.output for e in res.evidence)
+    assert any(e.step.tool == "press_hotkey" and e.ok for e in res.evidence), (
+        "Expected live arrow hotkeys to be played on play2048.co rather than returning immediately"
+    )
+    board_diff = jpegs_region_diff(
+        before_bytes["jpg"], final_bytes, 500.0, 450.0, rx_norm=260.0, ry_norm=260.0
+    )
+    print(
+        f"[SKYDIVE REAL PLAY2048] state={res.state.value} board_diff={board_diff:.3f}",
+        flush=True,
+    )
+    assert board_diff >= 0.8, (
+        f"Expected visible board tile movement on play2048.co, got {board_diff}"
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="Chrome Skydive E2E requires Windows")
+def test_live_skydive_video_scrub_e2e() -> None:
+    """Live Skydive E2E: scrub a video timeline until the speaker puts on dark sunglasses."""
+    with _serve_skydive_demos() as (base_url, demo_state):
+        url = f"{base_url}/video_player"
+
+        def _setup(core: Any) -> None:
+            core.harness.execute_tool("browser_action", {"action": "open_url", "value": url})
+            time.sleep(0.9)
+
+        goal = (
+            f"In Chrome on {url} (already open), scrub the video timeline (clicking 'Forward 5s', "
+            "pressing 'right' arrow sequences, or clicking the Video Timeline bar) until you "
+            "visibly see SUNGLASSES on the speaker ('SUNGLASSES DETECTED'), stop on that frame, "
+            "and state the exact timestamp."
+        )
+        res, _final, _frames = _run_live_planner_task(
+            "skydive_video_scrub_e2e", goal, setup_fn=_setup
+        )
+        assert res.state is TaskState.DONE, f"Video scrub failed: {res.summary} ({res.question})"
+        vstate = demo_state.get("video") or {}
+        print(f"[SKYDIVE VIDEO SCRUB E2E] video_state={vstate} summary={res.summary}", flush=True)
+        assert vstate.get("has_sunglasses") is True, (
+            f"Expected timeline stopped inside sunglasses segment (35..44s), got {vstate}"
+        )
 
 
 @pytest.mark.integration
 @pytest.mark.skipif(sys.platform != "win32", reason="Chrome Skydive E2E requires Windows")
 def test_live_skydive_compose_draft_e2e() -> None:
     """Live Skydive E2E: compose recipient, subject, and 3-line haiku in Chrome composer."""
-    cfg = FifiConfig.load()
-    log = SessionLogger()
-    log.start_session()
-    recorder = SessionRecorder(enabled=True)
-    recorder.start_session()
-    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    out_dir = local_app / "fifi" / "cache" / "skydive_compose_e2e"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     with _serve_skydive_demos() as (base_url, demo_state):
-        core = _build_core_runtime(cfg, log, recorder, init_planner=True)
-        try:
-            tm = core.task_manager
-            assert tm is not None, "Planner must be configured for live Compose E2E."
-            url = f"{base_url}/compose"
+        url = f"{base_url}/compose"
+
+        def _setup(core: Any) -> None:
             core.harness.execute_tool("browser_action", {"action": "open_url", "value": url})
             time.sleep(0.9)
 
-            goal = (
-                f"In Chrome on {url} (already open), enter To='alice@example.com' (label='To'), "
-                "Subject='Morning Haiku' (label='Subject'), write a short haiku about sunshine in "
-                "the 'Message body' field, then click 'Save Draft'."
+        goal = (
+            f"In Chrome on {url} (already open), enter To='alice@example.com' (label='To'), "
+            "Subject='Morning Haiku' (label='Subject'), write a short haiku about sunshine in "
+            "the 'Message body' field, then click 'Save Draft'."
+        )
+        res, _final, _frames = _run_live_planner_task(
+            "skydive_compose_e2e", goal, setup_fn=_setup
+        )
+        assert res.state is TaskState.DONE, f"Compose failed: {res.summary} ({res.question})"
+        saved = demo_state.get("compose") or {}
+        print(f"[SKYDIVE COMPOSE E2E] saved={saved}", flush=True)
+        assert saved.get("to") == "alice@example.com"
+        assert "haiku" in str(saved.get("subject", "")).lower() or bool(saved.get("subject"))
+        assert len(str(saved.get("body", "")).strip()) >= 12
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows GUI workflow E2E requires Windows")
+def test_live_skydive_rss_workflow_e2e() -> None:
+    """Live Skydive E2E (MacStories Challenge): build & run an RSS digest script in PowerShell."""
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    rss_dir = local_app / "fifi" / "cache" / "skydive_rss_e2e"
+    rss_dir.mkdir(parents=True, exist_ok=True)
+    digest_path = rss_dir / "digest.md"
+    if digest_path.exists():
+        digest_path.unlink()
+
+    with _serve_skydive_demos() as (base_url, _demo_state):
+        rss_url = f"{base_url}/rss.xml"
+        cmd_snippet = (
+            f"$r=[xml](Invoke-WebRequest '{rss_url}' -UseBasicParsing).Content; "
+            f"$r.rss.channel.item.title | Out-File -Encoding utf8 '{digest_path}'; "
+            f"Get-Content '{digest_path}'"
+        )
+
+        def _setup(core: Any) -> None:
+            core.harness.execute_tool(
+                "window_control", {"action": "open", "app_name": "powershell"}
             )
+            time.sleep(1.0)
 
-            def _on_trace(ev: PlannerTraceEvent) -> None:
-                if ev.phase == "sending" and ev.sent_images:
-                    (out_dir / f"turn_{ev.turn_index:02d}_sent.jpg").write_bytes(
-                        ev.sent_images[0].jpeg_bytes
-                    )
+        goal = (
+            f"In the open PowerShell window, type and run this exact RSS reader automation command "
+            f"(press_enter=True): {cmd_snippet} — verify that all 4 RSS feed titles print on "
+            "screen before finishing."
+        )
+        res, _final, _frames = _run_live_planner_task(
+            "skydive_rss_e2e", goal, setup_fn=_setup
+        )
+        assert res.state is TaskState.DONE, f"RSS workflow failed: {res.summary} ({res.question})"
+        assert digest_path.exists(), f"Expected RSS digest written at {digest_path}"
+        content = digest_path.read_text(encoding="utf-8", errors="replace")
+        print(f"[SKYDIVE RSS E2E] digest=\n{content}", flush=True)
+        assert "Skydive Plays 2048" in content
+        assert "Muse Ember" in content
 
-            tm.add_trace_listener(_on_trace)
-            tm.submit_input(goal)
-            res = tm.wait(timeout=240.0)
-            if res is None:
-                tm.cancel()
-                tm.wait(timeout=10.0)
-                pytest.fail("Timed out waiting for live Compose E2E.")
-            cap = core.harness.capture_screen()
-            if cap is not None:
-                (out_dir / "final_compose.jpg").write_bytes(cap.jpeg_bytes)
-            assert res.state is TaskState.DONE, f"Compose failed: {res.summary} ({res.question})"
-            saved = demo_state.get("compose") or {}
-            print(f"[SKYDIVE COMPOSE E2E] saved={saved}", flush=True)
-            assert saved.get("to") == "alice@example.com"
-            assert "haiku" in str(saved.get("subject", "")).lower() or bool(saved.get("subject"))
-            assert len(str(saved.get("body", "")).strip()) >= 12
-        finally:
-            core.close()
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="MS Paint E2E requires Windows")
+def test_live_skydive_paint_clock_e2e() -> None:
+    """Live Skydive E2E: sketch and color an analog clock showing 3 o'clock in MS Paint."""
+    subprocess.run(
+        ["taskkill", "/F", "/IM", "mspaint.exe"], capture_output=True, check=False, timeout=3
+    )
+    time.sleep(0.5)
+    goal = (
+        "Open MS Paint and draw a colorful analog clock showing 3 o'clock inside the canvas "
+        "(Black closed circular/polygonal clock frame ~260 units wide, Yellow clock face fill, "
+        "Black center dot + vertical 12-o'clock minute hand + horizontal 3-o'clock hour hand)."
+    )
+    res, final_bytes, frames = _run_live_planner_task(
+        "skydive_paint_clock_e2e", goal, timeout=360.0
+    )
+    assert res.state is TaskState.DONE, f"Paint clock failed: {res.summary} ({res.question})"
+    drags_ok = [e for e in res.evidence if e.ok and e.step.tool == "drag_screen"]
+    assert drags_ok, "Expected verified drag_screen clock outlines."
+    canvas_jpg = final_bytes or (frames[-1] if frames else b"")
+    assert canvas_jpg
+    dark_outline, chromatic = _canvas_pixel_stats(canvas_jpg)
+    print(
+        f"[SKYDIVE PAINT CLOCK E2E] steps={res.verified_steps}/{len(res.evidence)} "
+        f"dark_outline={dark_outline} chromatic={chromatic}",
+        flush=True,
+    )
+    assert dark_outline >= 120, f"Expected dark clock frame & hands, got {dark_outline}"
+    assert chromatic >= 1000, f"Expected colorful clock face, got {chromatic}"

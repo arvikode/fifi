@@ -1443,16 +1443,6 @@ def send_desktop_hotkey(*keys: str) -> str:
 
 
 def _send_single_desktop_hotkey(combo: str) -> str:
-    tp = _ensure_touchpoint_configured()
-    if tp is not None:
-        with contextlib.suppress(Exception):
-            parts = [p.strip() for p in re.split(r"[+\s]+", combo) if p.strip()]
-            if len(parts) == 1:
-                tp.press_key(parts[0])
-            else:
-                tp.hotkey(*parts)
-            return f"Pressed {combo}."
-
     parts = [p.strip().lower() for p in re.split(r"[+\s]+", combo) if p.strip()]
     vks = _parts_to_vk_codes(parts)
     if vks is not None:
@@ -1461,6 +1451,16 @@ def _send_single_desktop_hotkey(combo: str) -> str:
         if send_hotkey(*vks):
             return f"Pressed {combo}."
         return f"Could not press {combo}: OS rejected keyboard input."
+
+    tp = _ensure_touchpoint_configured()
+    if tp is not None:
+        with contextlib.suppress(Exception):
+            tp_parts = [p.strip() for p in re.split(r"[+\s]+", combo) if p.strip()]
+            if len(tp_parts) == 1:
+                tp.press_key(tp_parts[0])
+            else:
+                tp.hotkey(*tp_parts)
+            return f"Pressed {combo}."
 
     try:
         import uiautomation as auto

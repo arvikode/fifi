@@ -573,3 +573,39 @@ history.
   (`score=60`, `moves=12`, `new_game_clicks=1`), `test_live_skydive_compose_draft_e2e`, live Paint
   re-verification (`steps=20/21`, `chromatic=12515`), and `verify.py`.
 
+## ADR #35: Win32 Extended-Key Scan Codes, Repeatable Stepper Guard, and Full Skydive E2E Benchmark Suite (2026-12-15)
+- **Context:** Probing Fifi against the live public `https://play2048.co` site and building E2Es across
+  all showcase scenarios from OpenAI Skydive (`2048`, live `play2048.co`, video timeline scrubbing,
+  email haiku compose, PowerShell RSS workflow automation, and MS Paint clock + dog drawing) exposed
+  four subtle execution gaps:
+  1. **Chromium/React Arrow-Key Drop (`src/fifi/tools/screen.py`, `src/fifi/tools/desktop_harness.py`):**
+     `send_hotkey` (and `touchpoint` `SendInput`) dispatched extended navigation virtual keys (`VK_LEFT`,
+     `VK_UP`, `VK_RIGHT`, `VK_DOWN`, `Home`/`End`/`PgUp`/`PgDn`/`Insert`/`Delete`) with `wScan=0`
+     and `dwFlags=0`. Chromium ignores arrow `SendInput` events lacking `MapVirtualKeyW(vk, 0)` scan
+     codes and `KEYEVENTF_EXTENDEDKEY` (`0x0001`). Dispatching `_parts_to_vk_codes()` first via
+     `send_hotkey` with extended-key scan codes fixed both localhost `/2048` and real `play2048.co`.
+  2. **Chrome UIA `switch_tab` Same-Session Execution (`src/fifi/tools/fifi_harness.py`):**
+     Opening `UIAutomationInitializerInThread()` inside `_collect_chrome_tab_controls()` and calling
+     `.Select()` outside its `with` block left tab-switching vulnerable to cross-scope COM teardown;
+     matching active foreground tab aliases immediately and executing `SelectionItemPattern.Select()`
+     inside the active COM initializer block makes `switch_tab` reliable.
+  3. **Double-Tap `Esc` Emergency Abort (`src/fifi/tools/fifi_harness.py`, `src/fifi/core/app.py`):**
+     Added `get_escape_pressed()`, `esc_pressed_fn` hook, automated `Esc` suppression window
+     (`_last_auto_esc_at`), `check_user_escape_abort()` (double-tap `Esc` within 1.2 s), and
+     unified `check_user_interrupt()` wired into `_build_task_manager()`.
+  4. **Repeatable Stepper Control Guard (`src/fifi/core/task_loop.py`, `src/fifi/tools/fifi_harness.py`):**
+     Clicking a repeatable playback/pagination/seek button such as `'Forward 5s'` on consecutive
+     turns previously halted via `TaskLoop._repeats_successful_click` and skipped `_visual_epoch`
+     advancement on `is_repeated_call`. Added `is_repeatable_click_label()` so stepper/seek/pagination
+     controls remain repeatable while visual pixels advance, while still halting immediately on stall
+     warnings (`no visual change`) or guard `[STOP:]`.
+- **Decision:** Keep all four fixes inside `screen.py`, `desktop_harness.py`, `fifi_harness.py`,
+  `task_loop.py`, and `app.py` with clean dependency direction (`fifi_harness` imports
+  `is_repeatable_click_label` from `task_loop`), backed by offline regression unit tests and the
+  7-test live integration benchmark (`tests/test_skydive_e2e.py` + `tests/test_paint_dog_e2e.py`).
+- **Validation:** Live `pytest -m integration tests/test_skydive_e2e.py tests/test_paint_dog_e2e.py`
+  passed 7/7 (`skydive_2048` score=24/moves=8, real `play2048.co` SCORE=32 after fresh New Game reset
+  `board_diff=9.069`, `video_scrub` stopped at `t=00:35` `has_sunglasses=True`, `compose` haiku draft,
+  PowerShell `rss_workflow` -> `digest.md`, Paint analog 3 o'clock `clock` `dark_outline=9502`, Paint
+  `dog` `chromatic=9668`), offline unit tests (`task_loop`, `unified_planner`, `skydive_e2e`) + `verify.py`.
+

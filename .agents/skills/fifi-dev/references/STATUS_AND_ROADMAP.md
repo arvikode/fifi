@@ -341,3 +341,26 @@ Inbox-to-Chat click after the target-selection fix.
 - Added and verified `tests/test_skydive_e2e.py` (offline checks + live HTML5 2048 gameplay
   `score=60 / moves=12 / new_game_clicks=1` and live Compose haiku draft) alongside Paint Dog live
   re-verification (`steps=20/21`, `dark_outline=2209`, `chromatic=12515`).
+
+### Skydive Showcase Benchmark Suite & Extended-Key Navigation (2026-12-15)
+- Fixed Win32 `SendInput` arrow/navigation key dispatch (`src/fifi/tools/screen.py`,
+  `src/fifi/tools/desktop_harness.py`) using `MapVirtualKeyW` + `KEYEVENTF_EXTENDEDKEY` so Chromium
+  and React apps (`https://play2048.co`) receive arrow sequences reliably.
+- Fixed Chrome UIA `switch_tab` COM session scope and added double-tap `Esc` emergency abort unified
+  into `FifiHarness.check_user_interrupt()` (`src/fifi/tools/fifi_harness.py`, `src/fifi/core/app.py`).
+- Added shared `is_repeatable_click_label()` across `TaskLoop._repeats_successful_click` and
+  `FifiHarness._visual_epoch` so consecutive stepper/seek clicks (e.g., `'Forward 5s'`) progress cleanly
+  across changing frames while still halting on stalls.
+- Expanded `tests/test_skydive_e2e.py` to cover all flagship Skydive walkthrough demos and passed 7/7
+  live integration runs with `opencode/muse-ember-1.1-free#max`:
+  - `test_live_skydive_2048_game_e2e`: `Score=24`, `Moves=8`, `max_tile=8`, `new_game_clicks=1`
+  - `test_live_skydive_real_play2048_web_e2e`: fresh `New Game` reset on `https://play2048.co`,
+    `SCORE=32`, `board_diff=9.069`
+  - `test_live_skydive_video_scrub_e2e`: scrubbed timeline to `t=00:35 / 01:00` (`has_sunglasses=True`,
+    `SUNGLASSES DETECTED`)
+  - `test_live_skydive_compose_draft_e2e`: `alice@example.com` / `Morning Haiku` + draft saved
+  - `test_live_skydive_rss_workflow_e2e`: PowerShell fetched RSS XML, wrote & printed `digest.md`
+  - `test_live_skydive_paint_clock_e2e`: 3 o'clock yellow/black clock in MS Paint
+    (`dark_outline=9502`, `chromatic=12336`)
+  - `test_live_paint_dog_drawing_e2e`: orange/black/red dog (`steps=20/20`, `dark_outline=9917`,
+    `chromatic=9668`)

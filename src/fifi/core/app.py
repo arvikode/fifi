@@ -291,11 +291,7 @@ def _build_task_manager(
     def _check_mouse_takeover() -> str | None:
         if os.environ.get("FIFI_DISABLE_MOUSE_TAKEOVER") == "1":
             return None
-        moved = harness.check_user_mouse_takeover()
-        if moved is None:
-            return None
-        harness.reset_auto_cursor()
-        return f"Paused because you moved the mouse to {moved} — handing control back to you."
+        return harness.check_user_interrupt()
 
     manager = TaskManager(
         planner_factory,

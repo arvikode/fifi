@@ -638,3 +638,68 @@ history.
   `test_live_gemini_supervisor_and_planner_compose_e2e` (`gemini-4-live` -> `start_task` -> Chrome
   `/compose` via Muse -> draft saved, `live_frame=True`), plus full live suite + `verify.py`.
 
+## ADR #37: Debug-Run Reliability Hardening, Chrome Omnibox & DOM Click Fixes, and Faster OpenCode Vision Selection (2026-12-15)
+- **Context:** Inspecting live `fifi run --planner-debug` logs (`fifi_session.log` and OpenCode
+  SQLite sessions) and benchmarking alternate free OpenCode vision models exposed seven
+  reliability and latency issues in real desktop/browser sessions:
+  1. **Web Navigation & Key Batching (`src/fifi/providers/computer_use_gemini.py`):** Models clicked
+     the Chrome address bar or typed `ctrl+l` repeatedly across turns (failing to reach Excalidraw)
+     and played 2048 one arrow per turn at `#max` (~21s/turn). Added explicit `WEB NAVIGATION`
+     (`action="navigate"`, `url="https://..."`) and `BROWSER GAMES & KEYBOARD SEQUENCES` (`4-8`
+     `;`-separated moves per turn) guidance.
+  2. **Hung OpenCode Child Process Trees (`src/fifi/core/cu_planner.py`):** `subprocess.run` on
+     Windows left orphaned child pipe handles hanging after timeout (`opencode/hy4-flash-free`).
+     `OpenCodeSessionCompleter` now runs unpatched invocations via `subprocess.Popen` in a new
+     process group and executes `taskkill /F /T /PID` on timeout (`_ORIG_SUBPROCESS_RUN` kept
+     intact for test monkeypatches).
+  3. **Premature Warmup Nudges & Takeover Resets (`src/fifi/core/task_manager.py`,
+     `src/fifi/core/app.py`, `src/fifi/live/gemini_live.py`, `src/fifi/tools/fifi_harness.py`):**
+     Turn-1 `[WARN:]` watch checkpoints triggered early Live interrupts/nudges, pre-task cursor
+     positions triggered false `check_user_mouse_takeover()` pauses (`110 px`), and
+     `coordinate_only` board/canvas focus clicks emitted misleading `[WARN: Screen pixels look
+     unchanged]`. Added a `15.0s` `TaskManager.nudge()` cooldown, suppressed Turn-1 warnings in
+     `create_voice_task_trace_listener()`, reset `_last_auto_cursor` via `on_task_reset` on
+     `start()`/`resume()`, raised takeover threshold to `140 px`, and suppressed unchanged-pixel
+     warnings on focus surfaces (`board`/`canvas`/`focus`/`grid`/`game`/`area`).
+  4. **DOM `coordinate_only` Escalation (`src/fifi/core/task_loop.py`):** Refused ungrounded
+     clicks on Chrome DOM buttons (e.g., `/flowchart` `'Add Node'` not in shallow UIA) previously
+     triggered `WAITING_FOR_USER` even when the planner escalated on the next step to explicit
+     `coordinate_only=True`. `_repeats_ungrounded_click()` now exempts `coordinate_only=True`.
+  5. **YouTube & Chrome Omnibox Navigation (`src/fifi/tools/screen.py`,
+     `src/fifi/tools/fifi_harness.py`):** Autocomplete suggestions on YouTube could change pixels
+     without leaving the homepage, and `0.06s` after `ctrl+l` dropped `"http"` (`file:///s://...`)
+     under browser load. Added `0.06s` delay before `VK_RETURN` in `send_unicode_text()`, shared
+     `_read_chrome_address_bar()` + `_chrome_has_search_url()` verification on real Chrome HWNDs,
+     and increased `ctrl+l` + `ctrl+a` + `BackSpace` settle with automatic `file:///` scheme-drop
+     retry.
+  6. **Self-Voice Echo Suppression, Clean WS Shutdown & `.env` BOM Resilience
+     (`src/fifi/live/gemini_live.py`, `src/fifi/config.py`, `src/fifi/tools/fifi_harness.py`):**
+     Added `_is_self_echo()` 90 s transcript filter (`>= 4` words, `>= 85%` overlap or substring
+     match returning `error="self_echo"`), widened post-TTS mic zeroing (`0.65s`), tightened
+     Rule 1 tool-before-speech ordering, bounded `_receiver()` `ws.recv()` with `timeout=0.25` so
+     `GeminiLiveAgent.stop()` tears down WebSockets promptly instead of leaking connections until
+     server `1008` timeout, recorded `_record_auto_cursor()` after `scroll_screen`, and parsed
+     `.env` with `utf-8-sig` + `\ufeff` key stripping so PowerShell BOM headers never blank
+     `VOICE_API_KEY`.
+  7. **Model Selection Benchmark (`.env`):** Empirical timing showed
+     `opencode/muse-ember-1.1-free#medium` at `7.61s` (2048), `9.97s` (Paint), `7.88s` (URL
+     navigation) — ~2x faster than `#max` (`20.59s`), with zero timeouts, whereas `#medium` variants
+     for `hy4-flash-free`, `mimo-v2.6-flash-free`, and `subq-savant-1.4-free` returned `Variant
+     unavailable`, `deepseek-v4.1-flash-free` timed out on Paint (`35–45s`), and bare
+     `hy4-flash-free` hung stdout past timeout. Switched default `.env` `PLANNER_MODEL` to
+     `opencode/muse-ember-1.1-free#medium`.
+- **Decision:** Keep `opencode/muse-ember-1.1-free#medium` as the default `PLANNER_MODEL` in
+  `.env`, enforce all six reliability guards across `cu_planner.py`, `task_loop.py`,
+  `task_manager.py`, `fifi_harness.py`, `gemini_live.py`, and `config.py`, and expand
+  `tests/test_skydive_e2e.py`, `tests/test_task_loop.py`, and `tests/test_fifi_live.py` with
+  debug-mirrored offline and live integration coverage (`/flowchart`, YouTube search + Voice->2048).
+- **Validation:** Verified `verify.py` (`ruff`, `mypy --strict` across 55 files, `250 passed` in
+  `45.53s`) and full 10-test live integration E2E suite (`10 passed in 918.92s` cleanly:
+  `skydive_2048` Score=20/Moves=6, `real_play2048` `44.2s` SCORE=24, `video_scrub` `t=00:35`
+  `has_sunglasses=True`, `compose_draft`, `rss_workflow` 4 titles, `paint_clock` `18/18`
+  `dark_outline=10252` `chromatic=12448`, `gemini_supervisor_and_planner_compose` with autonomous
+  `nudge_task`, `debug_run_navigation_from_other_tab_flowchart` `78.6s` `Nodes=2/Arrows=1`,
+  `debug_run_voice_youtube_search_and_2048_speed` `dua lipa - youtube - google chrome` + Voice->2048
+  `40.0s` Score=20/Moves=8 with autonomous `nudge_task`, and `paint_dog_drawing` `25/25`
+  `dark_outline=9948` `chromatic=8629`).
+

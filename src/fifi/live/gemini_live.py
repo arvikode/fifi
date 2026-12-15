@@ -120,6 +120,34 @@ def _should_suppress_reply(
     )
 
 
+def _is_self_echo(
+    transcript: str,
+    spoken_history: Sequence[tuple[str, float]],
+    now: float,
+    *,
+    window: float = 90.0,
+) -> bool:
+    """Return True when a live transcript echoes one of Fifi's own recent replies."""
+    t_norm = _normalize_reply(transcript)
+    t_words = t_norm.split()
+    if len(t_words) < 4:
+        return False
+    t_set = set(t_words)
+    for prior_reply, at in reversed(spoken_history):
+        if now - at > window:
+            break
+        if not prior_reply:
+            continue
+        if t_norm == prior_reply or t_norm in prior_reply or prior_reply in t_norm:
+            return True
+        r_set = set(prior_reply.split())
+        shared = len(t_set & r_set)
+        overlap = shared / float(max(1, min(len(t_set), len(r_set))))
+        if shared >= 4 and overlap >= 0.85:
+            return True
+    return False
+
+
 _SUCCESS_CLAIM_RE = re.compile(
     r"\b(done|closed|opened|filled|saved|sent|switched|typed|completed|"
     r"success(?:ful(?:ly)?)?|placed|drew|created|set)\b",
@@ -273,9 +301,9 @@ def build_fifi_system_prompt(
         f"Local time: {now_str}.\n"
         f"{extra_ctx}\n"
         "CORE BEHAVIOR RULES:\n"
-        "1. CALM HUMAN VOICE & SINGLE SUMMARY: Execute multi-step actions silently first, then "
-        "give ONE calm, concise 1-2 sentence summary once finished. Never repeat or rephrase a "
-        "completion summary you already delivered for the same action.\n"
+        "1. CALM HUMAN VOICE & SINGLE SUMMARY: Never start speaking before running tool calls — "
+        "invoke ALL needed tools silently FIRST, then give ONE calm 1-2 sentence summary after "
+        "finished. Never repeat or rephrase a completion summary you already delivered.\n"
         f"2. INTENT GATE: Before every tool call, restate the user's intended outcome and report "
         f"intent_confidence from 0 to 100. Do not execute action tools below "
         f"{round(intent_confidence_threshold * 100)}/100. If the request has multiple plausible "
@@ -300,14 +328,15 @@ def build_fifi_system_prompt(
         "memory_or_notes, single URL or single arrow key move). Whenever the user asks for any "
         "multi-step, spatial, or stateful workflow (drawing in Paint, playing games like 2048 "
         "beyond one move, multi-step Gmail compose/search, filling forms, or retrying after a "
-        "failed click), IMMEDIATELY call `start_task(goal=...)` with the complete goal, briefly "
-        "say you started it, and watch continuously via the live screen video + `[LIVE TASK "
-        "PROGRESS]` updates. Stay quiet during healthy progress; ONLY call "
-        "`nudge_task(feedback=...)` silently if you visibly see a wrong window/tab, blocking "
-        "popup/error, or missed target. When `[BACKGROUND TASK UPDATE]` reports `DONE`, "
-        "sanity-check your latest live screen frame before confirming (only call `start_task` "
-        "again if the requested outcome is still visibly missing); relay questions via "
-        "`resume_task` naturally.\n"
+        "failed click), IMMEDIATELY call `start_task(goal=...)` with the complete goal "
+        "proactively — NEVER ask permission to start a background task — briefly say you started "
+        "it, and watch continuously via the live screen video + `[LIVE TASK PROGRESS]` updates. "
+        "Stay quiet through the first 2+ turns (~25s) while the planner starts up; DO NOT call "
+        "`nudge_task` on an initial board/focus click unless a blocking popup/error or wrong app "
+        "persists across steps. When `[BACKGROUND TASK UPDATE]` reports `DONE`, sanity-check "
+        "your latest live screen frame before confirming (only call `start_task` again if the "
+        "requested outcome is still visibly missing); relay questions via `resume_task` "
+        "naturally.\n"
         "6. GMAIL, GAMES & PAINT DIRECTLY: When calling `type_text`, ALWAYS pass the exact field "
         "`label` ('To', 'Subject', 'Message body', 'Search') so UIA hits editable fields cleanly "
         "(use `press_enter=False` for Subject/Message body, `press_enter=True` after `To`). Use "
@@ -400,6 +429,7 @@ class GeminiLiveAgent:
         self._last_action_at = 0.0
         self._last_reply_at = 0.0
         self._recent_replies: list[tuple[str, str, float]] = []
+        self._spoken_history: list[tuple[str, float]] = []
         self._last_reply_prompt_key = ""
         self._actions_since_reply = 0
         self._active_model = live_config.model
@@ -412,6 +442,7 @@ class GeminiLiveAgent:
         self._tool_running = False
         self._resumption_handle: str | None = None
         self._turn_failure_text = ""
+        self._turn_suppressed_echo = False
         self._clarification_pending = False
         self._clarification_question = ""
         self._pending_notifications: deque[str] = deque(maxlen=16)
@@ -777,7 +808,7 @@ class GeminiLiveAgent:
 
                         if (
                             not is_speaking_now
-                            and (now - self._audio_tail_at) < 0.35
+                            and (now - self._audio_tail_at) < 0.65
                             and not likely_user_voice
                         ):
                             zero_frame = True
@@ -874,8 +905,11 @@ class GeminiLiveAgent:
 
             async def _receiver() -> None:
                 try:
-                    while not self._stop_event.is_set():
-                        raw = await ws.recv()
+                    while not self._stop_event.is_set() and not session_done.is_set():
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
+                        except TimeoutError:
+                            continue
                         pkt = json.loads(raw)
                         await self.handle_server_packet(pkt, send_q)
                 finally:
@@ -935,6 +969,12 @@ class GeminiLiveAgent:
         if not full_user:
             return
         self._user_tx_parts.clear()
+        now = time.monotonic()
+        if _is_self_echo(full_user, self._spoken_history, now):
+            self._turn_suppressed_echo = True
+            self._log.log(f"[FIFI IGNORED ECHO | live] {full_user}")
+            return
+        self._turn_suppressed_echo = False
         self._last_prompt = full_user
         self._clarification_pending = False
         self._clarification_question = ""
@@ -1056,6 +1096,10 @@ class GeminiLiveAgent:
                 self._recent_replies = [
                     item for item in self._recent_replies if now - item[2] <= 15.0
                 ]
+                self._spoken_history.append((_normalize_reply(reply), now))
+                self._spoken_history = [
+                    item for item in self._spoken_history if now - item[1] <= 90.0
+                ][-12:]
                 self._log.log(f"[FIFI REPLY | {self._active_model}] {reply}")
                 self._recorder.record_event(
                     "reply",
@@ -1085,6 +1129,7 @@ class GeminiLiveAgent:
                     StateChangedEvent(AgentState.IDLE, "Fifi live — speak anytime")
                 )
             self._turn_failure_text = ""
+            self._turn_suppressed_echo = False
 
     def _honest_reply(self, reply: str) -> str:
         """Replace a success claim with the real failure when the last tool failed."""
@@ -1150,6 +1195,18 @@ class GeminiLiveAgent:
                 cid = str(call.get("id") or "")
                 cname = str(call.get("name") or "")
                 cargs = dict(call.get("args") or {})
+                if self._turn_suppressed_echo:
+                    responses.append(
+                        {
+                            "id": cid,
+                            "name": cname,
+                            "response": {
+                                "result": "Ignored tool call triggered by speaker self-echo.",
+                                "error": "self_echo",
+                            },
+                        }
+                    )
+                    continue
                 if self._clarification_pending:
                     question = self._clarification_question or (
                         "Please clarify what action you want."

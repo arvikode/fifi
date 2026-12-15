@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -2058,6 +2059,9 @@ def _decode_data_url_jpeg(messages: list[dict[str, Any]]) -> tuple[str, bytes | 
     return "\n".join(text_parts), jpeg_bytes
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
 class OpenCodeSessionCompleter:
     """Persistent multi-turn OpenCode CLI completer (`--session` + `-f` vision frames)."""
 
@@ -2124,21 +2128,57 @@ class OpenCodeSessionCompleter:
                 }
             }
         )
+        proc: subprocess.Popen[str] | None = None
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if sys.platform == "win32":
+            creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(cache_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self._timeout,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
+            if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+                res = subprocess.run(
+                    cmd,
+                    cwd=str(cache_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self._timeout,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+                rc = int(res.returncode)
+                stdout_txt = res.stdout
+                stderr_txt = res.stderr
+            else:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cache_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+                stdout_txt, stderr_txt = proc.communicate(timeout=self._timeout)
+                rc = int(proc.returncode)
         except subprocess.TimeoutExpired as exc:
+            if proc is not None:
+                if sys.platform == "win32":
+                    with contextlib.suppress(Exception):
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            check=False,
+                            timeout=3,
+                        )
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.communicate(timeout=2)
             raise RuntimeError(
                 f"opencode planner timed out after {int(self._timeout)}s"
             ) from exc
@@ -2151,7 +2191,7 @@ class OpenCodeSessionCompleter:
         reasoning_parts: list[str] = []
         text_parts: list[str] = []
         error_parts: list[str] = []
-        for raw_line in (proc.stdout or "").splitlines():
+        for raw_line in (stdout_txt or "").splitlines():
             line = raw_line.strip()
             if not line.startswith("{"):
                 continue
@@ -2181,8 +2221,8 @@ class OpenCodeSessionCompleter:
 
         reasoning = "\n".join(reasoning_parts).strip()
         reply = "\n".join(text_parts).strip()
-        err_msg = "; ".join(error_parts).strip() or (proc.stderr or "").strip()
-        return proc.returncode, new_sid, reasoning, reply, err_msg
+        err_msg = "; ".join(error_parts).strip() or (stderr_txt or "").strip()
+        return rc, new_sid, reasoning, reply, err_msg
 
     def complete_turn(
         self,

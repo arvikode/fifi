@@ -39,6 +39,7 @@ class TaskManager:
         log: Callable[[str], None] | None = None,
         on_trace: PlannerTraceSink | None = None,
         mouse_takeover_fn: Callable[[], str | None] | None = None,
+        on_task_reset: Callable[[], None] | None = None,
     ) -> None:
         self._planner_factory = planner_factory
         self._executor = executor
@@ -50,6 +51,7 @@ class TaskManager:
         if on_trace is not None:
             self._trace_listeners.append(on_trace)
         self._mouse_takeover_fn = mouse_takeover_fn
+        self._on_task_reset = on_task_reset
         self._thread: threading.Thread | None = None
         self._loop: TaskLoop | None = None
         self._result: TaskResult | None = None
@@ -57,6 +59,7 @@ class TaskManager:
         self._task_id = ""
         self._seq = 0
         self._cancel_wanted = False
+        self._last_nudge_at = 0.0
 
     def add_trace_listener(self, listener: PlannerTraceSink) -> Callable[[], None]:
         """Subscribe to live ``PlannerTraceEvent`` notifications and return unsubscribe."""
@@ -134,6 +137,10 @@ class TaskManager:
             self._goal = cleaned
             self._result = None
             self._cancel_wanted = False
+            self._last_nudge_at = 0.0
+            if self._on_task_reset is not None:
+                with contextlib.suppress(Exception):
+                    self._on_task_reset()
             self._thread = threading.Thread(
                 target=self._run_loop,
                 args=(loop, cleaned),
@@ -166,6 +173,9 @@ class TaskManager:
             result = self._result
             if loop is None or result is None or result.state is not TaskState.WAITING_FOR_USER:
                 return "No task is waiting for an answer."
+            if self._on_task_reset is not None:
+                with contextlib.suppress(Exception):
+                    self._on_task_reset()
             self._thread = threading.Thread(
                 target=self._resume_loop,
                 args=(loop, cleaned or "yes"),
@@ -193,12 +203,19 @@ class TaskManager:
         cleaned = " ".join(str(feedback or "").split()).strip()
         if not cleaned:
             return "No observation provided."
+        now = time.monotonic()
         with self._lock:
             loop = self._loop
             running = self._running_unlocked()
             task_id = self._task_id
-        if loop is None or not running:
-            return "No task is currently running."
+            if loop is None or not running:
+                return "No task is currently running."
+            if self._last_nudge_at > 0.0 and (now - self._last_nudge_at) < 15.0:
+                return (
+                    f"Recent observation already queued for {task_id}; wait for the "
+                    "planner turn to complete."
+                )
+            self._last_nudge_at = now
         loop.inject_nudge(cleaned)
         self._log(f"[TASK] nudge {task_id}: {cleaned[:180]}")
         return f"Queued observation for {task_id}."

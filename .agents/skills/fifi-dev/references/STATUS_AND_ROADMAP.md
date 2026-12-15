@@ -378,3 +378,23 @@ Inbox-to-Chat click after the target-selection fix.
 - Verified end-to-end with offline unit tests (`task_loop` + `skydive_e2e`) and live full-stack test
   `test_live_gemini_supervisor_and_planner_compose_e2e` (`gemini-4-live` WebSocket + continuous
   video stream + `opencode/muse-ember-1.1-free#max`).
+
+### Debug-Run Reliability Hardening, Chrome Omnibox & DOM Fixes, & `#medium` Model Speedup (2026-12-15)
+- Benchmarked free OpenCode vision models and switched default `.env` `PLANNER_MODEL` to
+  `opencode/muse-ember-1.1-free#medium` (~`7.6–10.0s/turn`, ~2x faster than `#max`, zero timeouts vs
+  `deepseek-v4.1-flash-free` / `subq-savant-1.4-free` Paint timeouts and `hy4-flash-free` pipe hangs).
+- Fixed Windows hung subprocess tree cleanup (`Popen` new process group + `taskkill /F /T /PID`),
+  explicit `navigate` + `;`-key sequence prompting (`computer_use_gemini.py`), `15s` `nudge()` cooldown
+  and Turn-1 `[WARN:]` suppression (`task_manager.py`, `app.py`), pre-task cursor reset
+  (`on_task_reset=harness.reset_auto_cursor`, `140px` takeover threshold), and focus-surface
+  unchanged-pixel warning suppression (`fifi_harness.py`).
+- Fixed `coordinate_only=True` DOM button escalation in `TaskLoop._repeats_ungrounded_click()`,
+  Chrome omnibox `ctrl+l` focus/clear timing + `file:///` scheme-drop retry + `_chrome_has_search_url()`
+  YouTube verification (`fifi_harness.py`, `screen.py`), `gemini_live.py` `_is_self_echo()` filter +
+  `0.65s` post-TTS mic zeroing, and UTF-8 BOM `.env` parsing (`utf-8-sig` in `config.py`).
+- Expanded `tests/test_skydive_e2e.py`, `tests/test_task_loop.py`, and `tests/test_fifi_live.py` with
+  debug-mirrored E2Es (`/flowchart` navigation + node/arrow creation, Dua Lipa YouTube search +
+  proactive Voice->2048 speed run) and passed `verify.py` (`250 passed`, `mypy --strict` 0 issues)
+  plus `10/10` live integration E2Es (`918.92s` total, including autonomous Live `nudge_task`
+  corrections, real `play2048.co` `44.2s`, Flowchart `78.6s`, Voice->2048 `40.0s`, Paint Clock
+  `18/18`, and Paint Dog `25/25`).

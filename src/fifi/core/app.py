@@ -98,15 +98,20 @@ def create_voice_task_trace_listener(
             out_low = (act.output or "").lower()
             anomalous = (
                 not act.ok
-                or "[warn:" in out_low
-                or "[stop:" in out_low
-                or "no click was made" in out_low
+                or (
+                    ev.turn_index >= 2
+                    and (
+                        "[warn:" in out_low
+                        or "[stop:" in out_low
+                        or "no click was made" in out_low
+                    )
+                )
             )
             now = time.monotonic()
             should_prompt = False
             if anomalous:
                 with watch_lock:
-                    if (now - last_watch_prompt_at) >= 10.0:
+                    if (now - last_watch_prompt_at) >= 18.0:
                         last_watch_prompt_at = now
                         should_prompt = True
             if should_prompt:
@@ -359,6 +364,7 @@ def _build_task_manager(
         max_steps=max(24, int(config.computer_use.max_turns)),
         log=log.log,
         mouse_takeover_fn=_check_mouse_takeover,
+        on_task_reset=harness.reset_auto_cursor,
     )
     harness.attach_task_manager(manager)
     log.log(

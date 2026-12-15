@@ -542,7 +542,7 @@ class TaskLoop:
 
     def _repeats_ungrounded_click(self, step: ActionStep) -> bool:
         """Pause when the planner repeats a click that was refused as ungrounded."""
-        if step.tool != "click_screen":
+        if step.tool != "click_screen" or bool(step.args.get("coordinate_only")):
             return False
         ungrounded = [
             item

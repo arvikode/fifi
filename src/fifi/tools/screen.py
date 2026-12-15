@@ -515,7 +515,10 @@ def send_unicode_text(text: str, *, press_enter: bool = False) -> bool:
             if int(user32.SendInput(2, pair, ctypes.sizeof(_INPUT))) != 2:
                 return False
             time.sleep(0.015)
-        return not (press_enter and not send_hotkey(0x0D))
+        if press_enter:
+            time.sleep(0.06)
+            return bool(send_hotkey(0x0D))
+        return True
     except Exception:
         return False
 

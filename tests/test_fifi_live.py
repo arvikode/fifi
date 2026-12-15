@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import io
 import json
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -906,6 +908,29 @@ def test_cua_grounding_skills_region_diff_tab_reuse_and_smooth_audio(
     )
     assert "Searched YouTube on-page via CUA" in yt_out.text
     assert ("lofi chill", True) in typed_seq
+
+    # Real Chrome HWND whose title/URL fail to advance falls back cleanly to direct search URL.
+    if sys.platform == "win32":
+        monkeypatch.setattr("fifi.tools.fifi_harness._chrome_has_search_url", lambda _h, _q: False)
+        monkeypatch.setattr(ctypes.windll.user32, "IsWindow", lambda hwnd: int(hwnd) == 22)
+        yt_caps_fb = iter([cap_pre, cap_post, cap_post])
+        yt_fb = FifiHarness(
+            skills=skills,
+            improvements=imps,
+            cua_bridge=cua,
+            capture_fn=lambda: next(yt_caps_fb, cap_post),
+            fg_fn=lambda: (22, "YouTube - Google Chrome", "chrome.exe", (0, 0, 1920, 1080)),
+            windows_fn=lambda _o, _l: ["YouTube - Google Chrome"],
+            click_fn=lambda px, py, _b, _c: clicks_seq.append((px, py)) or True,
+            focus_label_fn=lambda: "",
+        )
+        yt_fb_out = yt_fb.execute_tool(
+            "browser_action", {"action": "search_youtube", "value": "Dua Lipa"}
+        )
+        assert "Opened www.youtube.com in Chrome" in yt_fb_out.text
+        assert any(
+            "results?search_query=Dua+Lipa" in txt and enter for txt, enter in typed_seq
+        )
 
     # Inspect screen with query returns CUA UI TREE, and small text edit suppresses false [WARN].
     caps_subj = iter([cap_pre, cap_pre, cap_post])

@@ -166,7 +166,7 @@ def _parse_dotenv(env_file: Path) -> dict[str, str]:
     if not env_file.is_file():
         return {}
     entries: dict[str, str] = {}
-    for line in env_file.read_text(encoding="utf-8").splitlines():
+    for line in env_file.read_text(encoding="utf-8-sig").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -175,7 +175,7 @@ def _parse_dotenv(env_file: Path) -> dict[str, str]:
         if "=" not in stripped:
             continue
         key, raw_val = stripped.split("=", 1)
-        clean_key = key.strip()
+        clean_key = key.lstrip("\ufeff").strip()
         clean_val = _strip_dotenv_value(raw_val)
         if clean_key and clean_val:
             entries[clean_key] = clean_val

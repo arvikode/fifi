@@ -1302,6 +1302,51 @@ def _switch_chrome_tab_via_uia(
     return f"No open Chrome tab matched {query!r}. Open tabs: {titles}."
 
 
+def _read_chrome_address_bar(hwnd: int) -> str:
+    """Return the current Chrome address bar value via UIA, or empty string."""
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return ""
+            queue: list[tuple[Any, int]] = [(root, 0)]
+            seen = 0
+            while queue and seen < 400:
+                nd, dp = queue.pop(0)
+                seen += 1
+                ct = str(getattr(nd, "ControlTypeName", "") or "")
+                cn = str(getattr(nd, "Name", "") or "").lower()
+                if ct == "EditControl" and ("address" in cn or "search" in cn or "url" in cn):
+                    vp = nd.GetValuePattern()
+                    return str(getattr(vp, "Value", "") or "") if vp is not None else ""
+                if dp < 12 and ct not in {
+                    "DocumentControl",
+                    "ScrollBarControl",
+                    "StatusBarControl",
+                }:
+                    with contextlib.suppress(Exception):
+                        for ch in nd.GetChildren():
+                            queue.append((ch, dp + 1))
+    except Exception:
+        return ""
+    return ""
+
+
+def _chrome_has_search_url(hwnd: int, query: str) -> bool:
+    """Return True if Chrome's foreground address bar actually holds search results."""
+    val = _read_chrome_address_bar(hwnd).lower()
+    if not val:
+        return False
+    if "search_query=" in val or "/results" in val:
+        return True
+    tokens = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) >= 3]
+    return bool(tokens and all(tok in val for tok in tokens[:2]))
+
+
 def fifi_tool_definitions() -> list[ToolDefinition]:
     """Return the lean universal Fifi toolset (vision-grounded desktop + browser control)."""
     return [
@@ -1952,7 +1997,7 @@ class FifiHarness:
             with contextlib.suppress(Exception):
                 self._esc_pressed_fn()  # flush prior edge bit
 
-    def check_user_mouse_takeover(self, threshold_px: int = 110) -> tuple[int, int] | None:
+    def check_user_mouse_takeover(self, threshold_px: int = 140) -> tuple[int, int] | None:
         """Return `(x, y)` if the user manually moved the mouse since Fifi's last input."""
         if (
             self._cursor_pos_fn is None
@@ -3434,6 +3479,9 @@ class FifiHarness:
                     )
                     if local_btn_diff >= 0.08:
                         effective_diff = max(effective_diff, 1.2)
+            is_focus_surface = coordinate_only and any(
+                k in label.lower() for k in ("board", "canvas", "focus", "grid", "game", "area")
+            )
             already_active = False
             if (
                 ok
@@ -3446,7 +3494,13 @@ class FifiHarness:
                 already_active = True
             summary = self.describe_viewport_and_apps()
             warn_note = ""
-            if ok and fg_before == fg_after and effective_diff < 1.1 and not already_active:
+            if (
+                ok
+                and fg_before == fg_after
+                and effective_diff < 1.1
+                and not already_active
+                and not is_focus_surface
+            ):
                 warn_note = (
                     "\n[WARN: Screen pixels look unchanged after click — target likely missed. "
                     "Do NOT claim it succeeded; check screenshot or use a shortcut.]"
@@ -3567,6 +3621,7 @@ class FifiHarness:
                 self._turn_scroll_counts[direction] = done_count + 1
             px, py, _pre = self._safe_click_bounds(x_val, y_val)
             ok = self._scroll_fn(px, py, direction, amount)
+            self._record_auto_cursor()
             time.sleep(0.22)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
@@ -4188,13 +4243,39 @@ class FifiHarness:
                         send_hotkey(0x08)  # VK_BACK
                         time.sleep(0.04)
                         ok = send_unicode_text(value.strip(), press_enter=True)
-                        time.sleep(0.55)
+                        time.sleep(0.65)
                         post = self._capture_fn()
-                        if ok and (
+                        pixel_changed = (
                             pre is None
                             or post is None
                             or jpegs_mean_diff(pre.jpeg_bytes, post.jpeg_bytes) >= 0.4
-                        ):
+                        )
+                        active_yt_hwnd = int(cur_hwnd or focused_hwnd or 0)
+                        real_win = (
+                            sys.platform == "win32"
+                            and active_yt_hwnd > 0
+                            and bool(ctypes.windll.user32.IsWindow(active_yt_hwnd))
+                        )
+                        nav_confirmed = True
+                        if real_win:
+                            query_tokens = [
+                                w
+                                for w in re.findall(r"[a-z0-9]+", value.lower())
+                                if len(w) >= 3
+                            ]
+                            after_title = str(self._fg_fn()[1] or "").lower()
+                            nav_confirmed = bool(
+                                (query_tokens and any(t in after_title for t in query_tokens))
+                                or _chrome_has_search_url(active_yt_hwnd, value)
+                            )
+                            if not nav_confirmed:
+                                time.sleep(0.45)
+                                after_title = str(self._fg_fn()[1] or "").lower()
+                                nav_confirmed = bool(
+                                    (query_tokens and any(t in after_title for t in query_tokens))
+                                    or _chrome_has_search_url(active_yt_hwnd, value)
+                                )
+                        if ok and pixel_changed and nav_confirmed:
                             summary = self.describe_viewport_and_apps()
                             skill_hint = self._maybe_skill_hint(f"youtube {value}")
                             return HarnessToolOutcome(
@@ -4219,11 +4300,29 @@ class FifiHarness:
                 # Open cleanly inside the existing Chrome window without clobbering current tab.
                 send_desktop_hotkey("ctrl+t")
                 time.sleep(0.15)
-            time.sleep(0.08)
-            send_desktop_hotkey("ctrl+l")
-            time.sleep(0.06)
-            send_unicode_text(url, press_enter=True)
-            time.sleep(0.55)
+            # Give Chrome omnibox ample time to focus and clear before typing the URL.
+            for attempt in range(2):
+                time.sleep(0.08)
+                send_desktop_hotkey("ctrl+l")
+                time.sleep(0.18 if attempt == 0 else 0.26)
+                send_desktop_hotkey("ctrl+a")
+                time.sleep(0.04)
+                send_hotkey(0x08)  # VK_BACK
+                time.sleep(0.05)
+                send_unicode_text(url, press_enter=True)
+                time.sleep(0.65)
+                if url.lower().startswith("file:"):
+                    break
+                cur_hwnd, cur_title, _, _ = self._fg_fn()
+                low_title = str(cur_title or "").lower()
+                bar_val = _read_chrome_address_bar(int(cur_hwnd or focused_hwnd or 0)).lower()
+                dropped_scheme = (
+                    low_title.startswith("file:///")
+                    or bar_val.startswith("file:///")
+                    or bar_val.startswith("s://")
+                )
+                if not dropped_scheme:
+                    break
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
             host = urllib.parse.urlparse(url).netloc or url

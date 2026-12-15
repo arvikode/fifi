@@ -549,3 +549,40 @@ def test_task_loop_inject_nudge_interrupts_batch_and_forwards_feedback() -> None
         turn_number=2,
     )
     assert "LIVE SCREEN OBSERVER FEEDBACK" in rendered
+
+
+def test_coordinate_only_escalation_after_ungrounded_click_does_not_pause() -> None:
+    seen_steps: list[dict[str, object]] = []
+
+    class _EscalatingPlanner:
+        def decide(
+            self, goal: str, evidence: list[StepEvidence], user_answer: str | None
+        ) -> PlannerDecision:
+            if not evidence:
+                return _steps(
+                    ActionStep("click_screen", {"x": 198, "y": 156, "label": "Add Node"})
+                )
+            if len(evidence) == 1 and not evidence[0].ok:
+                return _steps(
+                    ActionStep(
+                        "click_screen",
+                        {"x": 198, "y": 156, "label": "Add Node button", "coordinate_only": True},
+                    )
+                )
+            return PlannerDecision("done", summary="Clicked Add Node via coordinate_only")
+
+    class _DomFallbackExecutor:
+        def execute(self, step: ActionStep) -> StepEvidence:
+            seen_steps.append(dict(step.args))
+            if step.args.get("coordinate_only"):
+                return StepEvidence(step=step, ok=True, output="coordinate click ok")
+            return StepEvidence(
+                step=step,
+                ok=False,
+                output="[VERIFY: No semantic target matched 'Add Node'; no click was made.]",
+            )
+
+    res = TaskLoop(_EscalatingPlanner(), _DomFallbackExecutor()).run("Add flowchart node")
+    assert res.state is TaskState.DONE
+    assert len(seen_steps) == 2
+    assert seen_steps[1].get("coordinate_only") is True

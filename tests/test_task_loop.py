@@ -505,3 +505,47 @@ def test_planner_decision_serializes_for_logging() -> None:
         "summary": decision.summary,
     }
     assert json.loads(json.dumps(payload))["steps"] == ["click_screen"]
+
+
+def test_task_loop_inject_nudge_interrupts_batch_and_forwards_feedback() -> None:
+    from fifi.core.cu_planner import _build_opencode_delta_prompt
+
+    seen_answers: list[str | None] = []
+    ran_tools: list[str] = []
+
+    class _NudgeAwarePlanner:
+        def decide(
+            self, goal: str, evidence: list[StepEvidence], user_answer: str | None
+        ) -> PlannerDecision:
+            seen_answers.append(user_answer)
+            if user_answer and "[LIVE OBSERVER FEEDBACK]" in user_answer:
+                return PlannerDecision("done", summary="Adjusted from observer feedback")
+            return _steps(
+                ActionStep("click_screen", {"x": 100, "y": 100, "label": "Step 1"}),
+                ActionStep("click_screen", {"x": 200, "y": 200, "label": "Stale Step 2"}),
+            )
+
+    loop_holder: list[TaskLoop] = []
+
+    class _NudgeInjectingExecutor:
+        def execute(self, step: ActionStep) -> StepEvidence:
+            ran_tools.append(str(step.args.get("label")))
+            loop_holder[0].inject_nudge("Popup modal is covering the form; close it first")
+            return StepEvidence(step=step, ok=True, output="clicked step 1")
+
+    loop = TaskLoop(_NudgeAwarePlanner(), _NudgeInjectingExecutor())
+    loop_holder.append(loop)
+    res = loop.run("Submit form")
+    assert res.state is TaskState.DONE
+    assert ran_tools == ["Step 1"]
+    assert seen_answers[-1] is not None
+    assert "Popup modal is covering the form" in seen_answers[-1]
+    rendered = _build_opencode_delta_prompt(
+        goal="Submit form",
+        evidence=[],
+        user_answer=seen_answers[-1],
+        memory_context="",
+        plan_note="",
+        turn_number=2,
+    )
+    assert "LIVE SCREEN OBSERVER FEEDBACK" in rendered

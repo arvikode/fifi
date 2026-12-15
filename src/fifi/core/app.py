@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -26,7 +27,7 @@ from fifi.core.episodic_memory import EpisodicMemoryStore
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.memory import UserMemoryStore
 from fifi.core.notes import NoteManager
-from fifi.core.planner_trace import PlannerTraceEvent
+from fifi.core.planner_trace import PlannerTraceEvent, compact_text
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
 from fifi.core.skills import SkillKnowledgeStore
@@ -75,6 +76,67 @@ _MODES: tuple[Literal["wake_word", "continuous", "push_to_talk"], ...] = (
     "continuous",
     "push_to_talk",
 )
+
+
+def create_voice_task_trace_listener(
+    live_agent: GeminiLiveAgent,
+) -> Callable[[PlannerTraceEvent], None]:
+    """Build trace listener keeping Gemini Live synced silently during active voice tasks."""
+    watch_lock = threading.Lock()
+    last_watch_prompt_at = -1000.0
+
+    def _on_voice_task_trace(ev: PlannerTraceEvent) -> None:
+        nonlocal last_watch_prompt_at
+        if not live_agent.has_active_voice_task:
+            return
+        if ev.phase == "action_finished" and ev.actions:
+            act = ev.actions[0]
+            compact_args = compact_text(json.dumps(act.args, default=str), 80)
+            step_line = (
+                f"Turn {ev.turn_index}: {act.tool}({compact_args}) -> {ev.received_short}"
+            )
+            out_low = (act.output or "").lower()
+            anomalous = (
+                not act.ok
+                or "[warn:" in out_low
+                or "[stop:" in out_low
+                or "no click was made" in out_low
+            )
+            now = time.monotonic()
+            should_prompt = False
+            if anomalous:
+                with watch_lock:
+                    if (now - last_watch_prompt_at) >= 10.0:
+                        last_watch_prompt_at = now
+                        should_prompt = True
+            if should_prompt:
+                live_agent.notify_background_event(
+                    f"[TASK WATCH CHECKPOINT] {ev.task_id} hit an issue on {step_line}. "
+                    "Check your live video stream: if a wrong window, modal, or missed target "
+                    "is visible, call nudge_task(feedback=...) immediately to steer the planner."
+                )
+            else:
+                live_agent.notify_background_context(step_line)
+            return
+        if ev.phase != "task_finished":
+            return
+        state = ev.task_state.lower()
+        if state in {"done", "failed", "cancelled"}:
+            live_agent.clear_active_voice_task()
+        if state == "waiting_for_user":
+            q = ev.question or ev.decision_summary
+            msg = f"Task {ev.task_id} paused and needs the user: {q}"
+        elif state == "done":
+            msg = (
+                f"Task {ev.task_id} DONE: {ev.decision_summary}. Sanity-check your latest live "
+                "desktop frame before confirming to the user; only re-run start_task if the "
+                "requested result is visibly missing."
+            )
+        else:
+            msg = f"Task {ev.task_id} {state.upper()}: {ev.decision_summary}"
+        live_agent.notify_background_event(msg)
+
+    return _on_voice_task_trace
 
 
 def _build_planner_context(
@@ -170,8 +232,6 @@ def _build_task_manager(
     log: SessionLogger,
 ) -> TaskManager | None:
     """Create the background TaskManager from configured CU or chat planner."""
-    from collections.abc import Callable
-
     from fifi.core.cu_planner import (
         PLANNER_PROVIDERS,
         CaptureLike,
@@ -581,21 +641,9 @@ class FifiDesktopApp:
             ),
         )
         if self._task_manager is not None:
-
-            def _on_voice_task_trace(ev: PlannerTraceEvent) -> None:
-                if ev.phase != "task_finished" or not self._live_agent.has_active_voice_task:
-                    return
-                state = ev.task_state.lower()
-                if state in {"done", "failed", "cancelled"}:
-                    self._live_agent.clear_active_voice_task()
-                if state == "waiting_for_user":
-                    q = ev.question or ev.decision_summary
-                    msg = f"Task {ev.task_id} paused and needs the user: {q}"
-                else:
-                    msg = f"Task {ev.task_id} {state.upper()}: {ev.decision_summary}"
-                self._live_agent.notify_background_event(msg)
-
-            self._task_manager.add_trace_listener(_on_voice_task_trace)
+            self._task_manager.add_trace_listener(
+                create_voice_task_trace_listener(self._live_agent)
+            )
 
         self._gesture_mon_lock = threading.Lock()
         self._last_low_light_log_at = -1000.0

@@ -609,3 +609,32 @@ history.
   PowerShell `rss_workflow` -> `digest.md`, Paint analog 3 o'clock `clock` `dark_outline=9502`, Paint
   `dog` `chromatic=9668`), offline unit tests (`task_loop`, `unified_planner`, `skydive_e2e`) + `verify.py`.
 
+## ADR #36: Asynchronous Gemini Live Observer-Supervisor & Nudge Feedback Channel (2026-12-15)
+- **Context:** While `opencode/muse-ember-1.1-free#max` executes `TaskLoop` reliably via static
+  per-turn captures and Windows UIA, Gemini 4 Live already receives a continuous desktop video
+  stream (`realtimeInput.video`). Blocking every planner step to synchronously ask Gemini Live for a
+  verbal verdict would double turn latency and force unwanted audio speech on an `AUDIO`-modality
+  WebSocket, while dropping `_vision_pump` cadence to 3.5 s during quiet execution left Live blind to
+  mid-task UI transitions, and 2-minute video+audio sessions risked cutoff without compression.
+- **Decision:** Keep Muse Ember fast and synchronous for step execution, and wire Gemini 4 Live as
+  an asynchronous, wait-free **"Watch & Nudge" supervisor**:
+  1. **Long-Session Compression & Continuous Watching (`src/fifi/live/gemini_live.py`):** Enabled
+     `"contextWindowCompression": {"slidingWindow": {}}` on `BidiGenerateContent` setup and kept
+     `_vision_pump` ticking at ~1 FPS on visual diffs (`jpegs_mean_diff >= 0.45`) throughout active
+     `start_task` execution (`_voice_task_active`).
+  2. **Silent Context Progress vs Anomaly Checkpoints (`src/fifi/core/app.py`, `src/fifi/live/gemini_live.py`):**
+     Added `encode_client_content_text(..., turn_complete=False)` via
+     `GeminiLiveAgent.notify_background_context(...)` and `create_voice_task_trace_listener(...)` so
+     routine steps update Live's session context silently with zero audio chatter, while errors or
+     `[WARN:`/`[STOP:` warnings emit rate-limited watch checkpoints (`turn_complete=True`). At `DONE`,
+     Live is prompted to sanity-check its live stream before confirming.
+  3. **Mid-Task Feedback Injection (`src/fifi/core/task_loop.py`, `src/fifi/core/task_manager.py`,
+     `src/fifi/tools/fifi_harness.py`, `src/fifi/core/cu_planner.py`):** Added `nudge_task(feedback=...)`
+     (exempt from user-intent blocking), `TaskManager.nudge()`, `TaskLoop.inject_nudge()`, immediate
+     batch break on pending nudges, and shared `_format_user_or_observer_note()` rendering
+     `LIVE SCREEN OBSERVER FEEDBACK` across both Gemini and OpenCode planners.
+- **Validation:** Offline `test_task_loop_inject_nudge_interrupts_batch_and_forwards_feedback`,
+  `test_live_observer_supervisor_nudge_and_silent_progress_offline`, full-stack live
+  `test_live_gemini_supervisor_and_planner_compose_e2e` (`gemini-4-live` -> `start_task` -> Chrome
+  `/compose` via Muse -> draft saved, `live_frame=True`), plus full live suite + `verify.py`.
+

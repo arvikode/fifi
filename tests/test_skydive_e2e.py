@@ -21,7 +21,7 @@ import pytest
 from PIL import Image
 
 from fifi.config import AudioConfig, FifiConfig, GeminiLiveConfig
-from fifi.core.app import _build_core_runtime
+from fifi.core.app import _build_core_runtime, create_voice_task_trace_listener
 from fifi.core.cu_planner import ChatCompletionsPlanner, OpenCodeSessionCompleter
 from fifi.core.planner_trace import PlannerTraceEvent
 from fifi.core.recorder import SessionRecorder
@@ -36,8 +36,12 @@ from fifi.core.task_loop import (
 )
 from fifi.core.task_manager import TaskManager
 from fifi.core.world_state import ElementNode, WorldStateTracker
-from fifi.events import EventBus
-from fifi.live.gemini_live import GeminiLiveAgent, build_fifi_system_prompt
+from fifi.events import AgentState, EventBus, ResponseEvent, StateChangedEvent
+from fifi.live.gemini_live import (
+    GeminiLiveAgent,
+    build_fifi_system_prompt,
+    encode_client_content_text,
+)
 from fifi.tools import fifi_harness as harness_module
 from fifi.tools.fifi_harness import (
     FifiHarness,
@@ -914,3 +918,229 @@ def test_live_skydive_paint_clock_e2e() -> None:
     )
     assert dark_outline >= 120, f"Expected dark clock frame & hands, got {dark_outline}"
     assert chromatic >= 1000, f"Expected colorful clock face, got {chromatic}"
+
+
+def test_live_observer_supervisor_nudge_and_silent_progress_offline(
+    tmp_path: Path,
+) -> None:
+    """Verify silent context updates, compression payload, & autonomous Live nudge_task."""
+    nudge_seen: list[str] = []
+    click_started = threading.Event()
+    step_gate = threading.Event()
+    turn_idx = 0
+
+    def _cap_frame() -> ViewportCapture:
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 180), (245, 245, 245)).save(buf, format="JPEG", quality=80)
+        return ViewportCapture(buf.getvalue(), 0, 0, 320, 180)
+
+    def _completer(messages: list[dict[str, Any]]) -> str:
+        nonlocal turn_idx
+        turn_idx += 1
+        user_txt = str(messages[-1].get("content") or "")
+        if "LIVE SCREEN OBSERVER FEEDBACK" in user_txt:
+            nudge_seen.append(user_txt)
+            return json.dumps(
+                {
+                    "action": "done",
+                    "reason": "Fixed course via Live nudge.",
+                    "intent_confidence": 96,
+                    "understood_intent": "Finish 2048",
+                }
+            )
+        if turn_idx == 1:
+            return json.dumps(
+                {
+                    "action": "click",
+                    "x": 400,
+                    "y": 400,
+                    "label": "Start Game",
+                    "coordinate_only": True,
+                    "reason": "Focus board",
+                    "intent_confidence": 96,
+                    "understood_intent": "Click 2048 board",
+                }
+            )
+        return json.dumps(
+            {
+                "action": "done",
+                "reason": "Completed without nudge.",
+                "intent_confidence": 96,
+                "understood_intent": "Finish 2048",
+            }
+        )
+
+    def _blocking_click(*_a: Any) -> bool:
+        click_started.set()
+        step_gate.wait(timeout=3.0)
+        return True
+
+    harness = FifiHarness(
+        capture_fn=_cap_frame,
+        fg_fn=lambda: (7, "2048 Game - Chrome", "chrome.exe", (0, 0, 1280, 720)),
+        windows_fn=lambda _o, _l: ["2048 Game - Chrome"],
+        click_fn=_blocking_click,
+        uia_target_fn=lambda *_a: None,
+        focus_label_fn=lambda: "",
+    )
+    tm = TaskManager(
+        lambda: ChatCompletionsPlanner(_completer, _cap_frame, model_name="muse"),
+        HarnessStepExecutor(harness),
+    )
+    harness.attach_task_manager(tm)
+    live_agent = GeminiLiveAgent(
+        live_config=GeminiLiveConfig(api_key="test-key"),
+        audio_config=AudioConfig(speaker_verify_enabled=False),
+        harness=harness,
+        bus=EventBus(),
+        log=SessionLogger(path=tmp_path / "sup.log", default_stdout=False),
+        recorder=SessionRecorder(enabled=False),
+    )
+    setup = live_agent.build_setup_payload("gemini-4-live")["setup"]
+    assert setup["contextWindowCompression"] == {"slidingWindow": {}}
+    silent_pkt = json.loads(encode_client_content_text("Step ok", turn_complete=False))
+    assert silent_pkt["clientContent"]["turnComplete"] is False
+
+    tm.add_trace_listener(create_voice_task_trace_listener(live_agent))
+
+    async def _drive() -> str:
+        send_q: asyncio.Queue[str] = asyncio.Queue()
+        start_pkt = {
+            "toolCall": {
+                "functionCalls": [
+                    {
+                        "id": "st1",
+                        "name": "start_task",
+                        "args": {
+                            "goal": "Play 2048",
+                            "intent_confidence": 96,
+                            "understood_intent": "Play 2048",
+                            "clarification_question": "",
+                        },
+                    }
+                ]
+            }
+        }
+        await live_agent.handle_server_packet(start_pkt, send_q)
+        assert click_started.wait(timeout=3.0)
+        nudge_pkt = {
+            "toolCall": {
+                "functionCalls": [
+                    {
+                        "id": "nd1",
+                        "name": "nudge_task",
+                        "args": {"feedback": "Board not focused; click center first"},
+                    }
+                ]
+            }
+        }
+        await live_agent.handle_server_packet(nudge_pkt, send_q)
+        step_gate.set()
+        res = tm.wait(timeout=5.0)
+        assert res is not None and res.state is TaskState.DONE
+        out_items: list[str] = []
+        while not send_q.empty():
+            out_items.append(await send_q.get())
+        return "\n".join(out_items)
+
+    tool_log = asyncio.run(_drive())
+    assert "Queued observation" in tool_log
+    assert nudge_seen and "Board not focused" in nudge_seen[0]
+    assert not live_agent.has_active_voice_task
+    assert len(live_agent._pending_context_notes) >= 1
+    assert any("DONE:" in note for note in live_agent._pending_notifications)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="Live Voice+Planner E2E requires Windows")
+def test_live_gemini_supervisor_and_planner_compose_e2e() -> None:
+    """Full live Gemini 4 Live (eyes/voice) + Muse Ember (planner) supervision E2E."""
+    cfg = FifiConfig.load()
+    if not cfg.live.api_key.strip():
+        pytest.skip("GEMINI_API_KEY / VOICE_API_KEY not configured for live Gemini test.")
+
+    class _NullPlayer:
+        def __init__(self, sample_rate: int, stop_event: threading.Event) -> None:
+            self.sample_rate = sample_rate
+            self.stop_event = stop_event
+
+        @property
+        def has_queued_audio(self) -> bool:
+            return False
+
+        def start(self) -> None:
+            return
+
+        def push(self, _pcm_mono: Any) -> None:
+            return
+
+        def finish_and_close(self) -> None:
+            return
+
+    with _serve_skydive_demos() as (base_url, demo_state):
+        url = f"{base_url}/compose"
+        log = SessionLogger()
+        log.start_session()
+        rec = SessionRecorder(enabled=False)
+        core = _build_core_runtime(cfg, log, rec, init_planner=True)
+        bus = EventBus()
+        replies: list[str] = []
+        connected_evt = threading.Event()
+        bus.subscribe(
+            StateChangedEvent,
+            lambda ev: connected_evt.set()
+            if (ev.state is AgentState.IDLE and "Fifi live" in ev.detail)
+            else None,
+        )
+        bus.subscribe(ResponseEvent, lambda ev: replies.append(ev.reply))
+        live_agent = GeminiLiveAgent(
+            live_config=cfg.live,
+            audio_config=cfg.audio,
+            harness=core.harness,
+            bus=bus,
+            log=log,
+            recorder=rec,
+            memory=core.memory,
+            skills=core.skills,
+            mic=None,
+            voice_gate_mode="off",
+            playback_factory=_NullPlayer,  # type: ignore[arg-type]
+            intent_confidence_threshold=cfg.computer_use.intent_confidence_threshold,
+        )
+        try:
+            tm = core.task_manager
+            assert tm is not None
+            tm.add_trace_listener(create_voice_task_trace_listener(live_agent))
+            core.harness.execute_tool("browser_action", {"action": "open_url", "value": url})
+            time.sleep(0.9)
+
+            live_agent.start()
+            assert connected_evt.wait(timeout=15.0), "Gemini Live failed to connect in 15s"
+            live_agent.notify_background_event(
+                f"[USER REQUEST] Please start a background task now via start_task with goal: "
+                f"\"In Chrome on {url} (already open), enter To='bob@example.com' (label='To'), "
+                "Subject='Live Check' (label='Subject'), write a brief 2-line greeting about "
+                "mountains in 'Message body', then click 'Save Draft'.\""
+            )
+
+            deadline = time.monotonic() + 240.0
+            while time.monotonic() < deadline and not tm.current_task_id:
+                time.sleep(0.25)
+            assert tm.current_task_id, "Gemini Live did not invoke start_task within deadline."
+            res = tm.wait(timeout=max(20.0, deadline - time.monotonic()))
+            assert res is not None and res.state is TaskState.DONE, (
+                f"Live supervised task failed: {res}"
+            )
+            saved = demo_state.get("compose") or {}
+            print(
+                f"[LIVE SUPERVISOR + PLANNER] saved={saved} "
+                f"live_frame={core.harness._last_live_jpeg is not None}",
+                flush=True,
+            )
+            assert saved.get("to") == "bob@example.com", f"Unexpected saved compose: {saved}"
+            assert saved.get("subject") == "Live Check"
+            assert len(str(saved.get("body") or "").strip()) >= 8
+            assert core.harness._last_live_jpeg is not None
+        finally:
+            live_agent.stop()
+            core.close()

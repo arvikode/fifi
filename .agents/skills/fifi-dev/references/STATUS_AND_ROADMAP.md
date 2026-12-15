@@ -364,3 +364,17 @@ Inbox-to-Chat click after the target-selection fix.
     (`dark_outline=9502`, `chromatic=12336`)
   - `test_live_paint_dog_drawing_e2e`: orange/black/red dog (`steps=20/20`, `dark_outline=9917`,
     `chromatic=9668`)
+
+### Async Gemini 4 Live Observer-Supervisor & Nudge Feedback Channel (2026-12-15)
+- Enabled `contextWindowCompression` (`slidingWindow`) in `build_setup_payload()` so continuous
+  audio + screen video sessions stay connected across multi-minute background tasks.
+- Kept `_vision_pump` active at ~1 FPS on pixel diffs (`>= 0.45`) while `_voice_task_active` is True,
+  and added silent `turnComplete=False` step progress streaming (`notify_background_context` /
+  `create_voice_task_trace_listener`) plus rate-limited anomaly watch checkpoints and final
+  live-screen sanity check prompts on `DONE`.
+- Added asynchronous observer feedback channel (`nudge_task` harness tool -> `TaskManager.nudge()` ->
+  `TaskLoop.inject_nudge()` -> `_format_user_or_observer_note()`) bypassing the user-intent gate so
+  Live can steer an active planner mid-task without slowing healthy runs.
+- Verified end-to-end with offline unit tests (`task_loop` + `skydive_e2e`) and live full-stack test
+  `test_live_gemini_supervisor_and_planner_compose_e2e` (`gemini-4-live` WebSocket + continuous
+  video stream + `opencode/muse-ember-1.1-free#max`).

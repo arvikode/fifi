@@ -1691,6 +1691,24 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
             description="Cancel the running background task.",
             parameters={"type": "object", "properties": {}},
         ),
+        ToolDefinition(
+            name="nudge_task",
+            description=(
+                "Silently send a factual real-time screen observation or correction to the "
+                "active background planner task (e.g., wrong window/tab active, popup blocking "
+                "progress, or missed click) without narrating aloud."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "feedback": {
+                        "type": "string",
+                        "description": "Concise factual observation of what needs adjustment.",
+                    }
+                },
+                "required": ["feedback"],
+            },
+        ),
     ]
 
 
@@ -3846,7 +3864,7 @@ class FifiHarness:
         if name == "fill_from_vault":
             return self._handle_fill_from_vault(params)
 
-        if name in {"start_task", "task_status", "resume_task", "cancel_task"}:
+        if name in {"start_task", "task_status", "resume_task", "cancel_task", "nudge_task"}:
             return self._handle_task_tool(name, params)
 
         if name == "calculator_math":
@@ -4430,6 +4448,15 @@ class FifiHarness:
             return HarnessToolOutcome(text=manager.status())
         if name == "resume_task":
             return HarnessToolOutcome(text=manager.resume(str(params.get("answer") or "")))
+        if name == "nudge_task":
+            msg = manager.nudge(str(params.get("feedback") or ""))
+            if msg.startswith("Queued observation"):
+                return HarnessToolOutcome(
+                    text=(
+                        f"{msg} Continue watching quietly unless blocked or finished."
+                    )
+                )
+            return HarnessToolOutcome(text=msg)
         return HarnessToolOutcome(text=manager.cancel())
 
     def _handle_window_control(

@@ -188,6 +188,21 @@ class TaskManager:
         self._log(f"[TASK] cancel requested for {task_id}")
         return f"Cancel requested for {task_id}."
 
+    def nudge(self, feedback: str) -> str:
+        """Forward real-time observer feedback into the currently running task loop."""
+        cleaned = " ".join(str(feedback or "").split()).strip()
+        if not cleaned:
+            return "No observation provided."
+        with self._lock:
+            loop = self._loop
+            running = self._running_unlocked()
+            task_id = self._task_id
+        if loop is None or not running:
+            return "No task is currently running."
+        loop.inject_nudge(cleaned)
+        self._log(f"[TASK] nudge {task_id}: {cleaned[:180]}")
+        return f"Queued observation for {task_id}."
+
     def wait(self, timeout: float | None = None) -> TaskResult | None:
         """Block until the background task finishes (used by tests and shutdown)."""
         deadline = None if timeout is None else time.monotonic() + timeout

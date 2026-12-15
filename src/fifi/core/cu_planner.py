@@ -1100,7 +1100,7 @@ class ComputerUsePlanner(_VisualPlannerBase):
         if plan_note.strip():
             lines.append(f"PLANNER SCRATCHPAD (your prior plan): {plan_note.strip()}")
         if user_answer:
-            lines.append(f"USER ANSWER: {user_answer}")
+            lines.append(_format_user_or_observer_note(user_answer))
         lines.append(
             "Choose ONE next action. If the task is finished, set is_complete. "
             "Report intent_confidence from 0 to 100 and understood_intent on every action. "
@@ -1109,6 +1109,18 @@ class ComputerUsePlanner(_VisualPlannerBase):
             "and do not act."
         )
         return "\n".join(lines)
+
+
+def _format_user_or_observer_note(user_answer: str) -> str:
+    """Render user answers distinctly from continuous Live vision observer feedback."""
+    cleaned = user_answer.strip()
+    prefix = "[LIVE OBSERVER FEEDBACK]"
+    if prefix in cleaned:
+        return (
+            "LIVE SCREEN OBSERVER FEEDBACK (from real-time vision stream — "
+            f"adjust next step cleanly): {cleaned}"
+        )
+    return f"USER ANSWER: {cleaned}"
 
 
 # ── OpenAI-compatible planner providers (NVIDIA / OpenRouter / OpenCode) ──────
@@ -1308,7 +1320,7 @@ def _build_opencode_delta_prompt(
     if memory_context.strip():
         lines.append(f"CURRENT CONTEXT:\n{memory_context.strip()}")
     if user_answer:
-        lines.append(f"USER ANSWER: {user_answer}")
+        lines.append(_format_user_or_observer_note(user_answer))
     lines.append(
         "Inspect the attached current screenshot, continue from your previous session progress, "
         "do NOT invoke workspace tools, and return ONLY ONE JSON action object:\n"

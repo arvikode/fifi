@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -217,6 +218,8 @@ class TaskLoop:
         self._replans = 0
         self._turn_index = 0
         self._cancel_requested = False
+        self._nudge_lock = threading.Lock()
+        self._pending_nudges: list[str] = []
 
     @property
     def task_id(self) -> str:
@@ -231,6 +234,8 @@ class TaskLoop:
         self._replans = 0
         self._turn_index = 0
         self._cancel_requested = False
+        with self._nudge_lock:
+            self._pending_nudges.clear()
         self._emit_trace(
             PlannerTraceEvent(
                 task_id=self._task_id,
@@ -271,6 +276,30 @@ class TaskLoop:
             evidence=list(self._evidence),
         )
 
+    def inject_nudge(self, feedback: str) -> None:
+        """Queue an asynchronous live-observer note for the planner's next decision."""
+        cleaned = " ".join(str(feedback or "").split()).strip()
+        if not cleaned:
+            return
+        clipped = compact_text(cleaned, 320)
+        with self._nudge_lock:
+            if not self._pending_nudges or self._pending_nudges[-1] != clipped:
+                self._pending_nudges.append(clipped)
+                if len(self._pending_nudges) > 4:
+                    self._pending_nudges = self._pending_nudges[-4:]
+
+    def _has_pending_nudges(self) -> bool:
+        with self._nudge_lock:
+            return bool(self._pending_nudges)
+
+    def _drain_nudges(self) -> list[str]:
+        with self._nudge_lock:
+            if not self._pending_nudges:
+                return []
+            items = list(self._pending_nudges)
+            self._pending_nudges.clear()
+            return items
+
     def event(self, result: TaskResult) -> TaskEvent:
         """Convert a result into the compact event the Live layer speaks."""
         return TaskEvent(
@@ -296,13 +325,20 @@ class TaskLoop:
         user_answer: str | None,
     ) -> PlannerDecision:
         self._turn_index += 1
+        nudges = self._drain_nudges()
+        effective_answer = user_answer
+        if nudges:
+            nudge_note = f"[LIVE OBSERVER FEEDBACK] {'; '.join(nudges)}"
+            effective_answer = (
+                f"{user_answer}\n{nudge_note}" if user_answer else nudge_note
+            )
         if isinstance(self._planner, TraceablePlanner):
             self._planner.set_trace_context(
                 self._task_id,
                 self._turn_index,
                 self._on_trace,
             )
-        decision = self._planner.decide(goal, evidence, user_answer)
+        decision = self._planner.decide(goal, evidence, effective_answer)
         if not isinstance(self._planner, TraceablePlanner):
             actions = tuple(
                 PlannerActionTrace(
@@ -319,7 +355,7 @@ class TaskLoop:
                     turn_index=self._turn_index,
                     phase="planned",
                     goal=goal,
-                    user_answer=user_answer,
+                    user_answer=effective_answer,
                     sent_summary=f"Goal: {compact_text(goal, 120)} | evidence={len(evidence)}",
                     thinking_short=compact_text(decision.summary, 160),
                     thinking_full=decision.summary,
@@ -360,6 +396,8 @@ class TaskLoop:
             for step in decision.steps:
                 if self._cancel_requested:
                     return self._result(TaskState.CANCELLED, "Cancelled.")
+                if self._has_pending_nudges():
+                    break
                 if self._mouse_takeover_fn is not None:
                     takeover_reason = self._mouse_takeover_fn()
                     if takeover_reason:

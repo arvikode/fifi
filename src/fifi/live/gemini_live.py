@@ -187,13 +187,13 @@ def encode_realtime_video(jpeg_bytes: bytes) -> str:
     )
 
 
-def encode_client_content_text(text: str) -> str:
-    """Serialize a proactive `clientContent` turn (e.g. task updates) for Gemini Live."""
+def encode_client_content_text(text: str, *, turn_complete: bool = True) -> str:
+    """Serialize a proactive `clientContent` turn or silent context note for Gemini Live."""
     return json.dumps(
         {
             "clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": text}]}],
-                "turnComplete": True,
+                "turnComplete": turn_complete,
             }
         }
     )
@@ -301,9 +301,13 @@ def build_fifi_system_prompt(
         "multi-step, spatial, or stateful workflow (drawing in Paint, playing games like 2048 "
         "beyond one move, multi-step Gmail compose/search, filling forms, or retrying after a "
         "failed click), IMMEDIATELY call `start_task(goal=...)` with the complete goal, briefly "
-        "say you started it, and relay `[BACKGROUND TASK UPDATE]` questions (`resume_task`) or "
-        "results naturally. Wait — NEVER pass raw `execute` guesswork repeatedly when `start_task` "
-        "can handle the whole workflow cleanly!\n"
+        "say you started it, and watch continuously via the live screen video + `[LIVE TASK "
+        "PROGRESS]` updates. Stay quiet during healthy progress; ONLY call "
+        "`nudge_task(feedback=...)` silently if you visibly see a wrong window/tab, blocking "
+        "popup/error, or missed target. When `[BACKGROUND TASK UPDATE]` reports `DONE`, "
+        "sanity-check your latest live screen frame before confirming (only call `start_task` "
+        "again if the requested outcome is still visibly missing); relay questions via "
+        "`resume_task` naturally.\n"
         "6. GMAIL, GAMES & PAINT DIRECTLY: When calling `type_text`, ALWAYS pass the exact field "
         "`label` ('To', 'Subject', 'Message body', 'Search') so UIA hits editable fields cleanly "
         "(use `press_enter=False` for Subject/Message body, `press_enter=True` after `To`). Use "
@@ -411,6 +415,7 @@ class GeminiLiveAgent:
         self._clarification_pending = False
         self._clarification_question = ""
         self._pending_notifications: deque[str] = deque(maxlen=16)
+        self._pending_context_notes: deque[str] = deque(maxlen=24)
         self._notify_lock = threading.Lock()
         self._voice_task_active = False
 
@@ -430,6 +435,14 @@ class GeminiLiveAgent:
             return
         with self._notify_lock:
             self._pending_notifications.append(cleaned)
+
+    def notify_background_context(self, text: str) -> None:
+        """Queue a silent step-progress note (turnComplete=False) while watching a task."""
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned:
+            return
+        with self._notify_lock:
+            self._pending_context_notes.append(cleaned)
 
     def _owner_gate_enabled(self) -> bool:
         """Whether the voice-owner gate should run for this chunk."""
@@ -590,6 +603,7 @@ class GeminiLiveAgent:
                     }
                 ]
             },
+            "contextWindowCompression": {"slidingWindow": {}},
             "tools": [
                 {"functionDeclarations": [to_gemini_tool_schema(t) for t in self._tools]}
             ],
@@ -820,12 +834,16 @@ class GeminiLiveAgent:
                         stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
                         window_changed = stamp != last_stamp
                         speech_recent = (now - self._last_speech_at) <= 6.0
+                        task_due = self._voice_task_active and (
+                            (now - last_frame_at) >= max(1.0, frame_period)
+                        )
                         idle_due = (now - last_frame_at) >= 3.5
                         active_due = speech_recent and ((now - last_frame_at) >= frame_period)
                         if (
                             not window_changed
                             and not forced
                             and not active_due
+                            and not task_due
                             and not idle_due
                         ):
                             continue
@@ -867,22 +885,32 @@ class GeminiLiveAgent:
                 try:
                     while not self._stop_event.is_set() and not session_done.is_set():
                         await asyncio.sleep(0.15)
-                        if (
-                            self._tool_running
-                            or self._awaiting_tool_reply
-                            or self._is_speaking_output()
-                        ):
+                        if self._tool_running or self._awaiting_tool_reply:
                             continue
+                        ctx_msg = ""
                         next_msg = ""
                         with self._notify_lock:
-                            if self._pending_notifications:
+                            if self._pending_context_notes:
+                                ctx_msg = self._pending_context_notes.popleft()
+                            elif (
+                                self._pending_notifications
+                                and not self._is_speaking_output()
+                            ):
                                 next_msg = self._pending_notifications.popleft()
-                        if next_msg:
+                        if ctx_msg:
                             await send_q.put(
                                 encode_client_content_text(
-                                    f"[BACKGROUND TASK UPDATE] {next_msg}"
+                                    f"[LIVE TASK PROGRESS] {ctx_msg}",
+                                    turn_complete=False,
                                 )
                             )
+                        elif next_msg:
+                            payload_text = (
+                                next_msg
+                                if next_msg.startswith("[")
+                                else f"[BACKGROUND TASK UPDATE] {next_msg}"
+                            )
+                            await send_q.put(encode_client_content_text(payload_text))
                 finally:
                     session_done.set()
 
@@ -1154,7 +1182,7 @@ class GeminiLiveAgent:
                 ).strip()
                 clarification = (
                     None
-                    if cname in {"inspect_screen", "task_status"}
+                    if cname in {"inspect_screen", "task_status", "nudge_task", "cancel_task"}
                     else clarification_for_intent(
                         confidence=intent_confidence,
                         understood_intent=understood_intent,
@@ -1211,6 +1239,8 @@ class GeminiLiveAgent:
 
                 if cname == "start_task":
                     self._voice_task_active = True
+                    with self._notify_lock:
+                        self._pending_context_notes.clear()
                 elif cname == "cancel_task":
                     self._voice_task_active = False
 

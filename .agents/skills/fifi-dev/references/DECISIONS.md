@@ -545,3 +545,31 @@ history.
 - **Validation:** Offline smoke + `pytest -m integration tests/test_paint_dog_e2e.py -s` (`state=done`,
   `steps=23/23`, `dark_outline=4332`, `chromatic=8995`) and `verify.py`.
 
+## 34. Skydive-inspired voice delegation, Chrome/game grounding, vision speed, & takeover HUD
+- **Decision (2026-12-15):** Implement five runtime reliability upgrades surfaced by the
+  `2026-12-15` live voice log (`Open 2048` / `Play 2048`) and OpenAI Skydive's desktop architecture:
+  1. **Voice → Muse (`start_task`) Delegation & Push Narration** (`gemini_live.py`, `app.py`):
+     Update `build_fifi_system_prompt()` so `gemini-4-live` keeps 1-step reflexes while delegating
+     multi-step/game/drawing/form workflows immediately to `start_task`, track active voice tasks,
+     and push `[BACKGROUND TASK UPDATE]` `clientContent` events automatically when `TaskManager`
+     finishes or asks for clarification.
+  2. **Fix Generic-Verb UIA Hijacks & Chrome Toolbar Blocking** (`world_state.py`,
+     `fifi_harness.py`): Reject multi-word matches when overlap only touches `_GENERIC_UI_PREFIXES`
+     (`"New Game"` can no longer hijack Chrome `"New tab"`), pass `(x, y)` proximity hints into
+     `WorldStateTracker.resolve_element()`, and allow Chrome web-page visual/coord fallback when
+     UIA only exposes top-bar controls (`chrome_bar_only`).
+  3. **Game-Safe Repeatable Keys, Multi-Key Sequences, & Faster Vision** (`desktop_harness.py`,
+     `fifi_harness.py`, `config.py`, `gemini_live.py`): Support `;`-separated key batches (up to
+     12 steps in `send_desktop_hotkey`), exempt repeatable navigation/undo hotkeys from `ActionLedger`
+     duplicate blocks, check center-crop diff for subtle UI updates (`min_diff = 0.015` on nav
+     keys), raise default `stream_vision_fps` to `2.0` (`max 5.0`), remove the `2.2s` post-reply
+     and speech-time vision freeze in `_vision_pump()`.
+  4. **Skydive HUD & Human Takeover Guard** (`overlay.py`, `task_loop.py`, `task_manager.py`,
+     `app.py`): Add click-through capture-excluded `TargetIndicatorOverlay` (`set_target_highlight_callback`)
+     and pause `TaskLoop` into `WAITING_FOR_USER` when physical `GetCursorPos()` moves `>= 110px`
+     away from Fifi's last automated cursor position.
+- **Validation:** Offline `tests/test_skydive_e2e.py` (UIA guard, arrows/sequences, overlay ring,
+  cursor takeover, Voice->Muse push handshake), live integration runs `test_live_skydive_2048_game_e2e`
+  (`score=60`, `moves=12`, `new_game_clicks=1`), `test_live_skydive_compose_draft_e2e`, live Paint
+  re-verification (`steps=20/21`, `chromatic=12515`), and `verify.py`.
+

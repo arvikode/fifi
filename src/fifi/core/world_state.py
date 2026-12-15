@@ -8,6 +8,7 @@ deliberately dependency-free so it can be fed from Win32/UIA, MCP, or tests.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import threading
 import time
@@ -48,6 +49,25 @@ _ELEMENT_QUERY_STOPWORDS = frozenset(
         "to",
         "tool",
         "with",
+    }
+)
+_GENERIC_UI_PREFIXES = frozenset(
+    {
+        "new",
+        "open",
+        "close",
+        "show",
+        "hide",
+        "add",
+        "edit",
+        "view",
+        "get",
+        "set",
+        "start",
+        "stop",
+        "play",
+        "next",
+        "back",
     }
 )
 _ELEMENT_SPELLING_SYNONYMS: dict[str, str] = {
@@ -328,6 +348,8 @@ class WorldStateTracker:
         *,
         role: str | None = None,
         require_bounds: bool = False,
+        hint_xy: tuple[float, float] | None = None,
+        viewport_bounds: tuple[int, int, int, int] | None = None,
     ) -> list[tuple[int, ElementNode]]:
         """Score and rank matching indexed elements, preferring concise foreground hits."""
         needle = query.strip().lower()
@@ -370,8 +392,28 @@ class WorldStateTracker:
             overlap = expanded_words & _expand_element_words(element_words)
             if not overlap:
                 continue
-            score = len(overlap) * 4
             normalized_name = " ".join(re.findall(r"[a-z0-9]+", element.name.lower()))
+            exact_phrase = normalized_query == normalized_name or (
+                bool(normalized_query) and normalized_query in element.search_text.lower()
+            )
+            if len(words) >= 2 and not exact_phrase and overlap <= _GENERIC_UI_PREFIXES:
+                # Reject generic-verb-only overlaps like "New Game" matching Chrome "New tab".
+                continue
+            dist_norm: float | None = None
+            if (
+                hint_xy is not None
+                and viewport_bounds is not None
+                and element.bounds != (0, 0, 0, 0)
+                and viewport_bounds[2] > 0
+                and viewport_bounds[3] > 0
+            ):
+                ox, oy, vw, vh = viewport_bounds
+                enx = ((element.center[0] - ox) / max(1, vw - 1)) * 1000.0
+                eny = ((element.center[1] - oy) / max(1, vh - 1)) * 1000.0
+                dist_norm = math.hypot(enx - hint_xy[0], eny - hint_xy[1])
+                if not exact_phrase and dist_norm > 280.0:
+                    continue
+            score = len(overlap) * 4
             if normalized_query == normalized_name:
                 score += 10
             elif normalized_query and normalized_query in element.search_text.lower():
@@ -381,6 +423,11 @@ class WorldStateTracker:
             else:
                 extra_name_words = len(_expand_element_words(name_words) - overlap)
                 score -= min(3, extra_name_words)
+            if dist_norm is not None:
+                if dist_norm <= 90.0:
+                    score += 3
+                elif dist_norm <= 180.0:
+                    score += 1
             if hwnd == fg_hwnd:
                 score += 1
             if element.source == "browser":
@@ -391,10 +438,20 @@ class WorldStateTracker:
         return scored
 
     def resolve_element(
-        self, query: str, *, role: str | None = None
+        self,
+        query: str,
+        *,
+        role: str | None = None,
+        hint_xy: tuple[float, float] | None = None,
+        viewport_bounds: tuple[int, int, int, int] | None = None,
     ) -> ElementNode | None:
         """Find the best matching indexed element, preferring the foreground window."""
-        scored = self.rank_elements(query, role=role)
+        scored = self.rank_elements(
+            query,
+            role=role,
+            hint_xy=hint_xy,
+            viewport_bounds=viewport_bounds,
+        )
         if not scored:
             return None
         if len(scored) > 1 and scored[0][0] == scored[1][0]:

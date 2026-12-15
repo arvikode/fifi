@@ -723,6 +723,106 @@ class _GestureGuidePopup(QFrame):
         self.closed.emit()
 
 
+def _apply_noactivate_capture_exclusion(hwnd: int, *, transparent_mouse: bool = False) -> None:
+    """Keep a floating Win32 HUD non-focusing and excluded from GDI screenshots."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        gwl_exstyle = -20
+        ws_ex_noactivate = 0x08000000
+        ws_ex_topmost = 0x00000008
+        ws_ex_transparent = 0x00000020
+        extra = ws_ex_noactivate | ws_ex_topmost | (ws_ex_transparent if transparent_mouse else 0)
+        style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+        user32.SetWindowLongW(hwnd, gwl_exstyle, style | extra)
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            wda_excludefromcapture = 0x00000011
+            with contextlib.suppress(Exception):
+                user32.SetWindowDisplayAffinity(hwnd, wda_excludefromcapture)
+    except Exception:
+        pass
+
+
+class TargetIndicatorOverlay(QWidget):
+    """Skydive-style click-through cyan target ring/arrow excluded from screen capture."""
+
+    show_target_signal = Signal(int, int, int, int, str)
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self._sx = 0
+        self._sy = 0
+        self._ex = 0
+        self._ey = 0
+        self._label = ""
+        self._origin_x = 0
+        self._origin_y = 0
+        self.setWindowTitle("Fifi Target Indicator")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self.show_target_signal.connect(self._on_show_target)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        with contextlib.suppress(Exception):
+            _apply_noactivate_capture_exclusion(int(self.winId()), transparent_mouse=True)
+
+    def _on_show_target(self, sx: int, sy: int, ex: int, ey: int, label: str) -> None:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        self._sx, self._sy, self._ex, self._ey = sx, sy, ex, ey
+        self._label = label.strip()[:36]
+        pad = 64
+        x1 = min(sx, ex) - pad
+        y1 = min(sy, ey) - pad
+        x2 = max(sx, ex) + pad
+        y2 = max(sy, ey) + pad
+        self._origin_x, self._origin_y = x1, y1
+        self.setGeometry(x1, y1, max(128, x2 - x1), max(128, y2 - y1))
+        self.show()
+        self.update()
+        self._hide_timer.start(700)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        lsx = self._sx - self._origin_x
+        lsy = self._sy - self._origin_y
+        lex = self._ex - self._origin_x
+        ley = self._ey - self._origin_y
+        if (self._sx, self._sy) != (self._ex, self._ey):
+            dash_pen = QPen(QColor(56, 189, 248, 220), 2.5, Qt.PenStyle.DashLine)
+            painter.setPen(dash_pen)
+            painter.drawLine(QPointF(lsx, lsy), QPointF(lex, ley))
+        painter.setPen(QPen(QColor(56, 189, 248, 235), 2.5))
+        painter.setBrush(QColor(56, 189, 248, 36))
+        painter.drawEllipse(QPointF(lsx, lsy), 18.0, 18.0)
+        if self._label:
+            font = QFont("Segoe UI", 8)
+            font.setBold(True)
+            painter.setFont(font)
+            fm = QFontMetrics(font)
+            tw = fm.horizontalAdvance(self._label) + 14
+            pill = QRectF(max(4.0, lsx - tw / 2.0), max(4.0, lsy + 22.0), tw, 20.0)
+            painter.setPen(QPen(QColor(56, 189, 248, 190), 1.0))
+            painter.setBrush(QColor(15, 23, 42, 205))
+            painter.drawRoundedRect(pill, 6.0, 6.0)
+            painter.setPen(QColor(224, 242, 254))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._label)
+
+
 class OverlayWindow(QWidget):
     """Resizable horizontal Apple/Gemini Live HUD with compact pill and scrollable transcript."""
 
@@ -1596,21 +1696,8 @@ class OverlayWindow(QWidget):
     def _ensure_win32_noactivate(self) -> None:
         if sys.platform != "win32":
             return
-        try:
-            hwnd = int(self.winId())
-            user32 = ctypes.windll.user32
-            gwl_exstyle = -20
-            ws_ex_noactivate = 0x08000000
-            ws_ex_topmost = 0x00000008
-            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
-            user32.SetWindowLongW(hwnd, gwl_exstyle, style | ws_ex_noactivate | ws_ex_topmost)
-            if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-                # Exclude HUD from GDI screenshots so Gemini sees unobstructed apps/tabs cleanly.
-                wda_excludefromcapture = 0x00000011
-                with contextlib.suppress(Exception):
-                    user32.SetWindowDisplayAffinity(hwnd, wda_excludefromcapture)
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            _apply_noactivate_capture_exclusion(int(self.winId()))
 
     def _register_global_hotkey(self) -> None:
         if sys.platform != "win32" or self._hotkey_registered:

@@ -26,7 +26,7 @@ class GeminiLiveConfig(BaseModel):
     )
     vision_model: str = "gemini-3.6-flash"
     voice_name: str = "Aoede"
-    stream_vision_fps: float = Field(default=1.0, gt=0.1, le=2.0)
+    stream_vision_fps: float = Field(default=2.0, gt=0.1, le=5.0)
     vision_max_width: int = Field(default=1024, ge=480, le=1920)
     vision_jpeg_quality: int = Field(default=75, ge=40, le=95)
 

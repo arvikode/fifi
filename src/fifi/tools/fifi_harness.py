@@ -689,7 +689,48 @@ _PAINT_UI_CONTROL_TOKENS = (
 _PIXEL_CHECKED_TOOLS: frozenset[str] = frozenset(
     {"click_screen", "drag_screen", "scroll_screen", "type_text", "press_hotkey"}
 )
+_REPEATABLE_HOTKEYS: frozenset[str] = frozenset(
+    {
+        "up",
+        "down",
+        "left",
+        "right",
+        "enter",
+        "return",
+        "space",
+        "tab",
+        "esc",
+        "escape",
+        "pgup",
+        "pgdn",
+        "page_up",
+        "page_down",
+        "home",
+        "end",
+        "backspace",
+        "delete",
+        "ctrl+z",
+        "ctrl+y",
+    }
+)
 _FLASH_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _is_repeatable_hotkey(keys_raw: str) -> bool:
+    """Return True when `keys_raw` holds repeatable navigation/game/undo key(s)."""
+    parts = [part.strip().lower() for part in keys_raw.split(";") if part.strip()]
+    return bool(parts) and all(part in _REPEATABLE_HOTKEYS for part in parts)
+
+
+def get_cursor_pos() -> tuple[int, int] | None:
+    """Return physical desktop cursor `(x, y)` on Windows, else None."""
+    if sys.platform != "win32":
+        return None
+    with _dpi_aware_context():
+        pt = ctypes.wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    return None
 
 
 def _classify_field_role(text: str) -> str | None:
@@ -1387,13 +1428,16 @@ def fifi_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="press_hotkey",
             description=(
-                "Send a keyboard shortcut: ctrl+z (undo mistake), ctrl+a, ctrl+t, "
-                "ctrl+w, alt+tab, f11, esc."
+                "Send a keyboard shortcut (`ctrl+z`, `ctrl+a`, `alt+tab`, `esc`) or a "
+                "semicolon-separated key sequence (`up; left; down; right`) up to 12 keys."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "keys": {"type": "string", "description": "Plus-separated shortcut keys"},
+                    "keys": {
+                        "type": "string",
+                        "description": "Plus-separated shortcut or ';'-separated sequence",
+                    },
                     "app_name": {
                         "type": "string",
                         "description": "Optional window/app to keep foreground before sending keys",
@@ -1709,6 +1753,8 @@ class FifiHarness:
         task_manager: TaskManager | None = None,
         guardrail: GuardrailPolicy | None = None,
         recorder: SessionRecorder | None = None,
+        cursor_pos_fn: Callable[[], tuple[int, int] | None] | None = None,
+        on_target_highlight: Callable[[int, int, int, int, str], None] | None = None,
     ) -> None:
         self._mcp = mcp_bridge
         self._safety = safety or SafetyConfig()
@@ -1746,6 +1792,13 @@ class FifiHarness:
         self._scroll_fn = scroll_fn or (
             lambda px, py, dr, amt: _perform_win32_scroll(px, py, direction=dr, amount=amt)
         )
+        default_cursor_fn = get_cursor_pos if click_fn is None else None
+        self._cursor_pos_fn: Callable[[], tuple[int, int] | None] | None = (
+            cursor_pos_fn if cursor_pos_fn is not None else default_cursor_fn
+        )
+        self._target_highlight_cb = on_target_highlight
+        self._last_auto_cursor: tuple[int, int] | None = None
+        self._auto_cursor_at: float = 0.0
         self._http_client: httpx.Client | None = (
             httpx.Client(timeout=6.5)
             if live_api_key and vision_refine_fn is None
@@ -1811,6 +1864,52 @@ class FifiHarness:
         """Attach the background task runner once the harness and planner both exist."""
         self._task_manager = task_manager
 
+    def set_target_highlight_callback(
+        self, cb: Callable[[int, int, int, int, str], None] | None
+    ) -> None:
+        """Register HUD callback notified with `(sx, sy, ex, ey, label)` on mouse actions."""
+        self._target_highlight_cb = cb
+
+    def _emit_target_highlight(
+        self, sx: int, sy: int, ex: int, ey: int, label: str
+    ) -> None:
+        cb = self._target_highlight_cb
+        if cb is None:
+            return
+        with contextlib.suppress(Exception):
+            cb(int(sx), int(sy), int(ex), int(ey), label[:48])
+
+    def _record_auto_cursor(self) -> None:
+        if self._cursor_pos_fn is None:
+            return
+        with contextlib.suppress(Exception):
+            pos = self._cursor_pos_fn()
+            if pos is not None:
+                self._last_auto_cursor = pos
+                self._auto_cursor_at = time.monotonic()
+
+    def reset_auto_cursor(self) -> None:
+        """Clear tracked automated cursor position when starting/resuming a task."""
+        self._last_auto_cursor = None
+        self._auto_cursor_at = 0.0
+
+    def check_user_mouse_takeover(self, threshold_px: int = 110) -> tuple[int, int] | None:
+        """Return `(x, y)` if the user manually moved the mouse since Fifi's last input."""
+        if (
+            self._cursor_pos_fn is None
+            or self._last_auto_cursor is None
+            or (time.monotonic() - self._auto_cursor_at) < 0.20
+        ):
+            return None
+        with contextlib.suppress(Exception):
+            cur = self._cursor_pos_fn()
+            if cur is None:
+                return None
+            ax, ay = self._last_auto_cursor
+            if math.hypot(cur[0] - ax, cur[1] - ay) >= float(threshold_px):
+                return cur
+        return None
+
     def register_own_hwnd(self, hwnd: int) -> None:
         if hwnd:
             self._own_hwnds.add(hwnd)
@@ -1830,6 +1929,7 @@ class FifiHarness:
             self._action_ledger.reset()
             self._visual_epoch = 0
             self._last_guarded_action_key = ""
+        self._last_auto_cursor = None
         if prompt.strip():
             self._last_user_prompt = prompt.strip()
 
@@ -2450,7 +2550,11 @@ class FifiHarness:
         action_key = f"{name}:{json.dumps(params, sort_keys=True, default=str)}"
         state_fp = f"{self._world.fingerprint()}:ve{self._visual_epoch}"
         is_repeated_call = action_key == self._last_guarded_action_key
-        if name in self._GUARDED_TOOLS:
+        skip_repeat_block = (
+            (name == "press_hotkey" and _is_repeatable_hotkey(str(params.get("keys") or "")))
+            or (name == "click_screen" and bool(params.get("coordinate_only", False)))
+        )
+        if name in self._GUARDED_TOOLS and not skip_repeat_block:
             prior = self._action_ledger.should_block(action_key, state_fp)
             if prior is not None:
                 return HarnessToolOutcome(
@@ -2826,7 +2930,11 @@ class FifiHarness:
             visual_grounding_source = ""
             if not coordinate_only and label and btn == "left" and clicks == 1 and pre is not None:
                 self._ensure_world_elements(trace_id=trace_id)
-                element = self._world.resolve_element(label)
+                element = self._world.resolve_element(
+                    label,
+                    hint_xy=(x_val, y_val),
+                    viewport_bounds=(pre.origin_x, pre.origin_y, pre.width, pre.height),
+                )
                 if (
                     element is None
                     and fg_proc.lower() == "mspaint.exe"
@@ -2866,8 +2974,23 @@ class FifiHarness:
                     item.name.strip().lower() in _FRAME_CONTROL_NAMES
                     for item in foreground_elements
                 )
+                chrome_bar_only = (
+                    is_browser
+                    and bool(foreground_elements)
+                    and pre is not None
+                    and pre.height > 0
+                    and all(
+                        item.name.strip().lower() in _FRAME_CONTROL_NAMES
+                        or (
+                            item.bounds != (0, 0, 0, 0)
+                            and ((item.center[1] - pre.origin_y) / max(1, pre.height - 1)) * 1000.0
+                            < 115.0
+                        )
+                        for item in foreground_elements
+                    )
+                )
                 allow_visual_grounding = self._vision_refine_fn is not None and (
-                    is_browser or not foreground_elements or frame_only
+                    is_browser or not foreground_elements or frame_only or chrome_bar_only
                 )
                 extra_grounding_attempted = allow_visual_grounding or (
                     not is_browser
@@ -2891,10 +3014,16 @@ class FifiHarness:
                         px, py, _ = self._safe_click_bounds(
                             target_xy[0], target_xy[1], cached_cap=pre
                         )
+                allow_page_coords_without_flash = (
+                    chrome_bar_only
+                    and self._vision_refine_fn is None
+                    and y_val >= 125.0
+                )
                 if (
                     element is None
                     and (foreground_elements or allow_visual_grounding)
                     and not visual_grounding_source
+                    and not allow_page_coords_without_flash
                 ):
                     sorted_fg = sorted(
                         foreground_elements,
@@ -3096,7 +3225,9 @@ class FifiHarness:
                     _focus_hwnd(fg_hwnd)
                 time.sleep(0.05)
 
+            self._emit_target_highlight(px, py, px, py, label or "Click")
             ok = self._click_fn(px, py, btn, clicks)
+            self._record_auto_cursor()
             time.sleep(0.22)
             post = self._capture_fn()
             fg_after = self._fg_fn()[0]
@@ -3162,7 +3293,9 @@ class FifiHarness:
                     rpx, rpy, _ = self._safe_click_bounds(
                         refined_xy[0], refined_xy[1], cached_cap=pre
                     )
+                    self._emit_target_highlight(rpx, rpy, rpx, rpy, label or "Click")
                     ok = self._click_fn(rpx, rpy, btn, clicks)
+                    self._record_auto_cursor()
                     time.sleep(0.24)
                     post = self._capture_fn()
                     fg_after = self._fg_fn()[0]
@@ -3281,6 +3414,10 @@ class FifiHarness:
                 ]
             ok = True
             executed = segments[:_MAX_DRAG_SEGMENTS]
+            if executed:
+                hsx, hsy, _ = self._safe_click_bounds(executed[0][0][0], executed[0][0][1])
+                hex_, hey, _ = self._safe_click_bounds(executed[-1][1][0], executed[-1][1][1])
+                self._emit_target_highlight(hsx, hsy, hex_, hey, lbl or "Drag")
             for (raw_sx, raw_sy), (raw_ex, raw_ey) in executed:
                 sx, sy, _ = self._safe_click_bounds(raw_sx, raw_sy)
                 ex, ey, _ = self._safe_click_bounds(raw_ex, raw_ey)
@@ -3288,6 +3425,7 @@ class FifiHarness:
                     ok = False
                 if len(executed) > 1:
                     time.sleep(0.025)
+            self._record_auto_cursor()
             time.sleep(0.18)
             post = self._capture_fn()
             summary = self.describe_viewport_and_apps()
@@ -3416,7 +3554,9 @@ class FifiHarness:
                         tx, ty = float(refined_field_xy[0]), float(refined_field_xy[1])
                 used_xy = (round(tx), round(ty))
                 px, py, _ = self._safe_click_bounds(tx, ty, cached_cap=pre)
+                self._emit_target_highlight(px, py, px, py, label or "Type")
                 self._click_fn(px, py, "left", 1)
+                self._record_auto_cursor()
                 time.sleep(0.08)
 
             focused_now = self._focus_label_fn().strip()

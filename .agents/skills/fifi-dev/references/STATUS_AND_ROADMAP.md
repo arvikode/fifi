@@ -1,6 +1,6 @@
 # Project Status & Roadmap
 
-**Last updated:** 2026-12-14
+**Last updated:** 2026-12-15
 
 ## Current Status: Cloud-First Gemini Live Runtime with Tiered Action Reliability
 
@@ -331,3 +331,13 @@ Inbox-to-Chat click after the target-selection fix.
   integration test (`@pytest.mark.integration test_live_paint_dog_drawing_e2e`) verifying `23/23`
   verified Paint steps (`dark_outline=4332`, `chromatic=8995`) and saving visual artifacts under
   `%LOCALAPPDATA%\fifi\cache\paint_dog_e2e\`.
+
+### Skydive-aligned Voice delegation, Chrome/game fixes, HUD overlay, & E2Es (2026-12-15)
+- Wired `GeminiLiveAgent` `start_task` delegation + `[BACKGROUND TASK UPDATE]` push narration,
+  faster `stream_vision_fps=2.0` non-blind streaming, repeatable navigation/game keys + `;`-key
+  batches, `_GENERIC_UI_PREFIXES` + proximity UIA filtering (`"New Game"` no longer clicks
+  `"New tab"`), Chrome `chrome_bar_only` grounding, click-through `TargetIndicatorOverlay`, and
+  `check_user_mouse_takeover` auto-pause.
+- Added and verified `tests/test_skydive_e2e.py` (offline checks + live HTML5 2048 gameplay
+  `score=60 / moves=12 / new_game_clicks=1` and live Compose haiku draft) alongside Paint Dog live
+  re-verification (`steps=20/21`, `dark_outline=2209`, `chromatic=12515`).

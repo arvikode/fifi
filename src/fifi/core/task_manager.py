@@ -38,6 +38,7 @@ class TaskManager:
         max_replans: int = 6,
         log: Callable[[str], None] | None = None,
         on_trace: PlannerTraceSink | None = None,
+        mouse_takeover_fn: Callable[[], str | None] | None = None,
     ) -> None:
         self._planner_factory = planner_factory
         self._executor = executor
@@ -48,6 +49,7 @@ class TaskManager:
         self._trace_listeners: list[PlannerTraceSink] = []
         if on_trace is not None:
             self._trace_listeners.append(on_trace)
+        self._mouse_takeover_fn = mouse_takeover_fn
         self._thread: threading.Thread | None = None
         self._loop: TaskLoop | None = None
         self._result: TaskResult | None = None
@@ -126,6 +128,7 @@ class TaskManager:
                 max_steps=self._max_steps,
                 max_replans=self._max_replans,
                 on_trace=self._dispatch_trace,
+                mouse_takeover_fn=self._mouse_takeover_fn,
             )
             self._loop = loop
             self._goal = cleaned

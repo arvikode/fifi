@@ -9,6 +9,7 @@ going until the task is done, needs the user, or runs out of budget.
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal, Protocol, runtime_checkable
@@ -156,6 +157,7 @@ class TaskLoop:
         max_steps: int = 24,
         max_replans: int = 6,
         on_trace: PlannerTraceSink | None = None,
+        mouse_takeover_fn: Callable[[], str | None] | None = None,
     ) -> None:
         self._planner = planner
         self._executor = executor
@@ -163,6 +165,7 @@ class TaskLoop:
         self._max_steps = max_steps
         self._max_replans = max_replans
         self._on_trace = on_trace
+        self._mouse_takeover_fn = mouse_takeover_fn
         self._goal = ""
         self._evidence: list[StepEvidence] = []
         self._decision: PlannerDecision | None = None
@@ -313,6 +316,23 @@ class TaskLoop:
             for step in decision.steps:
                 if self._cancel_requested:
                     return self._result(TaskState.CANCELLED, "Cancelled.")
+                if self._mouse_takeover_fn is not None:
+                    takeover_reason = self._mouse_takeover_fn()
+                    if takeover_reason:
+                        q = "I noticed you moved the mouse — should I continue or cancel?"
+                        opts = ("continue", "cancel")
+                        self._decision = PlannerDecision(
+                            "needs_user",
+                            summary=takeover_reason,
+                            question=q,
+                            options=opts,
+                        )
+                        return self._result(
+                            TaskState.WAITING_FOR_USER,
+                            takeover_reason,
+                            q,
+                            opts,
+                        )
                 if self._steps_run >= self._max_steps:
                     return self._result(
                         TaskState.FAILED,

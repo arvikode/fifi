@@ -26,6 +26,7 @@ from fifi.core.episodic_memory import EpisodicMemoryStore
 from fifi.core.improvement import ImprovementEntry, ImprovementStore
 from fifi.core.memory import UserMemoryStore
 from fifi.core.notes import NoteManager
+from fifi.core.planner_trace import PlannerTraceEvent
 from fifi.core.recorder import SessionRecorder
 from fifi.core.session_log import SessionLogger
 from fifi.core.skills import SkillKnowledgeStore
@@ -55,7 +56,7 @@ from fifi.tools.screen import ScreenAwarenessEngine
 if TYPE_CHECKING:
     from fifi.providers.computer_use_gemini import GeminiComputerUseProvider
     from fifi.tools.mcp_bridge import MCPToolBridge
-from fifi.ui.overlay import OverlayWindow
+from fifi.ui.overlay import OverlayWindow, TargetIndicatorOverlay
 from fifi.ui.planner_debug import PlannerDebugWindow
 from fifi.ui.tray import FifiTray
 from fifi.vision import (
@@ -287,17 +288,36 @@ def _build_task_manager(
     if planner_factory is None:
         return None
 
+    def _check_mouse_takeover() -> str | None:
+        if os.environ.get("FIFI_DISABLE_MOUSE_TAKEOVER") == "1":
+            return None
+        moved = harness.check_user_mouse_takeover()
+        if moved is None:
+            return None
+        harness.reset_auto_cursor()
+        return f"Paused because you moved the mouse to {moved} — handing control back to you."
+
     manager = TaskManager(
         planner_factory,
         HarnessStepExecutor(harness),
         max_steps=max(24, int(config.computer_use.max_turns)),
         log=log.log,
+        mouse_takeover_fn=_check_mouse_takeover,
     )
     harness.attach_task_manager(manager)
     log.log(
         f"[FIFI TASK] Planner ready ({config.computer_use.provider}: {config.computer_use.model})."
     )
     return manager
+
+
+def _attach_target_indicator(harness: FifiHarness) -> TargetIndicatorOverlay:
+    """Create the Skydive-style click-through target indicator and bind it to harness."""
+    indicator = TargetIndicatorOverlay()
+    harness.set_target_highlight_callback(indicator.show_target_signal.emit)
+    with contextlib.suppress(Exception):
+        harness.register_own_hwnd(int(indicator.winId()))
+    return indicator
 
 
 def _wire_planner_debug_window(
@@ -564,6 +584,22 @@ class FifiDesktopApp:
                 config.computer_use.intent_confidence_threshold
             ),
         )
+        if self._task_manager is not None:
+
+            def _on_voice_task_trace(ev: PlannerTraceEvent) -> None:
+                if ev.phase != "task_finished" or not self._live_agent.has_active_voice_task:
+                    return
+                state = ev.task_state.lower()
+                if state in {"done", "failed", "cancelled"}:
+                    self._live_agent.clear_active_voice_task()
+                if state == "waiting_for_user":
+                    q = ev.question or ev.decision_summary
+                    msg = f"Task {ev.task_id} paused and needs the user: {q}"
+                else:
+                    msg = f"Task {ev.task_id} {state.upper()}: {ev.decision_summary}"
+                self._live_agent.notify_background_event(msg)
+
+            self._task_manager.add_trace_listener(_on_voice_task_trace)
 
         self._gesture_mon_lock = threading.Lock()
         self._last_low_light_log_at = -1000.0
@@ -674,6 +710,7 @@ class FifiDesktopApp:
         planner_win = PlannerDebugWindow(model_name=self._config.computer_use.model)
         _wire_planner_debug_window(planner_win, self._task_manager, self._fifi_harness)
         self._planner_debug_win = planner_win
+        target_indicator = _attach_target_indicator(self._fifi_harness)
 
         def _toggle_planner_debug() -> None:
             if planner_win.isVisible():
@@ -811,6 +848,8 @@ class FifiDesktopApp:
             return int(app.exec())
         finally:
             self._overlay = None
+            self._fifi_harness.set_target_highlight_callback(None)
+            target_indicator.close()
             planner_win.stop_ipc_server()
             planner_win.close()
             self._planner_debug_win = None
@@ -1095,6 +1134,7 @@ class FifiPlannerDebugApp:
         )
         self._window = window
         _wire_planner_debug_window(window, self._core.task_manager, self._core.harness)
+        target_indicator = _attach_target_indicator(self._core.harness)
         window.start_ipc_server()
 
         tray = FifiTray()
@@ -1128,6 +1168,8 @@ class FifiPlannerDebugApp:
             return int(app.exec())
         finally:
             self._window = None
+            self._core.harness.set_target_highlight_callback(None)
+            target_indicator.close()
             window.stop_ipc_server()
             window.close()
             self._core.close()

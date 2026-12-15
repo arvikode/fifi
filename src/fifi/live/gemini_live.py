@@ -9,6 +9,7 @@ import json
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -48,8 +49,10 @@ from fifi.providers.tts_common import CallbackAudioPlayer, StreamingCubicUpsampl
 from fifi.tools.fifi_harness import (
     FifiHarness,
     HarnessToolOutcome,
+    _is_repeatable_hotkey,
     fifi_tool_definitions,
     jpegs_mean_diff,
+    jpegs_region_diff,
 )
 
 _LIVE_WS_URI = (
@@ -184,6 +187,18 @@ def encode_realtime_video(jpeg_bytes: bytes) -> str:
     )
 
 
+def encode_client_content_text(text: str) -> str:
+    """Serialize a proactive `clientContent` turn (e.g. task updates) for Gemini Live."""
+    return json.dumps(
+        {
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": text}]}],
+                "turnComplete": True,
+            }
+        }
+    )
+
+
 def to_gemini_tool_schema(tool: ToolDefinition) -> dict[str, Any]:
     """Convert internal JSON Schema ToolDefinition into Gemini Bidi functionDeclaration."""
     raw_props = (tool.parameters or {}).get("properties") or {}
@@ -280,17 +295,26 @@ def build_fifi_system_prompt(
         "value=...)` to reuse existing Chrome tabs (`gmail`, `youtube`) without creating "
         "duplicate tabs; if multiple tabs match, ask the user which one they want. Click "
         "visible YouTube thumbnails directly with `click_screen(x, y, label=...)`.\n"
-        "5. GMAIL, FORMS & PAINT: When calling `type_text`, ALWAYS pass the exact field `label` "
-        "('To', 'Subject', 'Message body', 'Search') so `cua-driver`/UIA hits editable fields "
-        "inside the page (never Chrome toolbar/extension buttons). Use `press_enter=False` for "
-        "Subject and Message body; use `press_enter=True` after an email address in `To`. Draw "
-        "multi-stroke Paint shapes in ONE `drag_screen(..., path=...)` call.\n"
-        "6. WARM GREETINGS & REAL RULE PERSISTENCE: When the user greets you ('Hey Fifi', "
+        "5. DELEGATE MULTI-STEP TASKS TO `start_task` (PLANNER): You are fast voice/eyes for "
+        "1-step reflexes (chat, open/switch/close app, single scroll, media, calculator, "
+        "memory_or_notes, single URL or single arrow key move). Whenever the user asks for any "
+        "multi-step, spatial, or stateful workflow (drawing in Paint, playing games like 2048 "
+        "beyond one move, multi-step Gmail compose/search, filling forms, or retrying after a "
+        "failed click), IMMEDIATELY call `start_task(goal=...)` with the complete goal, briefly "
+        "say you started it, and relay `[BACKGROUND TASK UPDATE]` questions (`resume_task`) or "
+        "results naturally. Wait — NEVER pass raw `execute` guesswork repeatedly when `start_task` "
+        "can handle the whole workflow cleanly!\n"
+        "6. GMAIL, GAMES & PAINT DIRECTLY: When calling `type_text`, ALWAYS pass the exact field "
+        "`label` ('To', 'Subject', 'Message body', 'Search') so UIA hits editable fields cleanly "
+        "(use `press_enter=False` for Subject/Message body, `press_enter=True` after `To`). Use "
+        "`coordinate_only=True` for Paint canvas or HTML `<canvas>` game boards, and `;`-separated "
+        "sequences in `press_hotkey` (`up; left; down; right`) for quick multi-key game moves.\n"
+        "7. WARM GREETINGS & REAL RULE PERSISTENCE: When the user greets you ('Hey Fifi', "
         "'Fifi'), reply warmly in a short phrase (e.g., 'Hey, how can I help?') — NEVER say "
         "'Mm?' or 'Hm?'. Whenever the user corrects you or teaches a preference/workflow, "
         "IMMEDIATELY call `memory_or_notes(action='skill_save'|'rule'|'remember'|'feedback', "
         "key=..., value=...)` BEFORE saying you saved it.\n"
-        "7. VISUAL VERIFICATION, UNSAVED CLOSE SAFETY & LANGUAGE: Check screenshots/warnings "
+        "8. VISUAL VERIFICATION, UNSAVED CLOSE SAFETY & LANGUAGE: Check screenshots/warnings "
         "after actions. If text landed in the wrong box, undo (`press_hotkey('ctrl+z')` or click "
         "with `clear_first=True`) FIRST before retrying; NEVER claim success when `[WARN:` or "
         "`Could not` appears. NEVER pass `force=True` on `window_control(close)` unless the user "
@@ -386,6 +410,26 @@ class GeminiLiveAgent:
         self._turn_failure_text = ""
         self._clarification_pending = False
         self._clarification_question = ""
+        self._pending_notifications: deque[str] = deque(maxlen=16)
+        self._notify_lock = threading.Lock()
+        self._voice_task_active = False
+
+    @property
+    def has_active_voice_task(self) -> bool:
+        """Whether a background `TaskManager` run was triggered from Live voice."""
+        return self._voice_task_active
+
+    def clear_active_voice_task(self) -> None:
+        """Mark the voice-triggered background task finished/handled."""
+        self._voice_task_active = False
+
+    def notify_background_event(self, text: str) -> None:
+        """Queue a concise background task completion/pause message for Live voice."""
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned:
+            return
+        with self._notify_lock:
+            self._pending_notifications.append(cleaned)
 
     def _owner_gate_enabled(self) -> bool:
         """Whether the voice-owner gate should run for this chunk."""
@@ -767,20 +811,16 @@ class GeminiLiveAgent:
                 try:
                     while not self._stop_event.is_set() and not session_done.is_set():
                         await asyncio.sleep(0.20)
-                        if (
-                            self._tool_running
-                            or self._awaiting_tool_reply
-                            or self._is_speaking_output()
-                        ):
+                        if self._tool_running or self._awaiting_tool_reply:
                             continue
                         now = time.monotonic()
                         forced = self._force_vision_evt.is_set()
-                        if not forced and (now - self._last_reply_at) < 2.2:
+                        if not forced and (now - self._last_reply_at) < 0.35:
                             continue
                         stamp = await asyncio.to_thread(self._harness.describe_viewport_and_apps)
                         window_changed = stamp != last_stamp
-                        speech_recent = (now - self._last_speech_at) <= 4.0
-                        idle_due = (now - last_frame_at) >= 8.0
+                        speech_recent = (now - self._last_speech_at) <= 6.0
+                        idle_due = (now - last_frame_at) >= 3.5
                         active_due = speech_recent and ((now - last_frame_at) >= frame_period)
                         if (
                             not window_changed
@@ -797,8 +837,8 @@ class GeminiLiveAgent:
                                 not window_changed
                                 and not forced
                                 and last_sent_jpeg is not None
-                                and jpegs_mean_diff(last_sent_jpeg, cap.jpeg_bytes) < 1.2
-                                and (now - last_frame_at) < 12.0
+                                and jpegs_mean_diff(last_sent_jpeg, cap.jpeg_bytes) < 0.45
+                                and (now - last_frame_at) < 5.0
                             ):
                                 continue
                             last_frame_at = now
@@ -823,7 +863,32 @@ class GeminiLiveAgent:
                 finally:
                     session_done.set()
 
-            await asyncio.gather(_sender(), _mic_pump(), _vision_pump(), _receiver())
+            async def _notification_pump() -> None:
+                try:
+                    while not self._stop_event.is_set() and not session_done.is_set():
+                        await asyncio.sleep(0.15)
+                        if (
+                            self._tool_running
+                            or self._awaiting_tool_reply
+                            or self._is_speaking_output()
+                        ):
+                            continue
+                        next_msg = ""
+                        with self._notify_lock:
+                            if self._pending_notifications:
+                                next_msg = self._pending_notifications.popleft()
+                        if next_msg:
+                            await send_q.put(
+                                encode_client_content_text(
+                                    f"[BACKGROUND TASK UPDATE] {next_msg}"
+                                )
+                            )
+                finally:
+                    session_done.set()
+
+            await asyncio.gather(
+                _sender(), _mic_pump(), _vision_pump(), _notification_pump(), _receiver()
+            )
 
     async def _send_viewport_frame(self, ws: Any) -> None:
         cap = await asyncio.to_thread(self._harness.capture_screen)
@@ -1144,6 +1209,11 @@ class GeminiLiveAgent:
                 except Exception:
                     before_jpeg = None
 
+                if cname == "start_task":
+                    self._voice_task_active = True
+                elif cname == "cancel_task":
+                    self._voice_task_active = False
+
                 # ── Execute the exact tool the model requested ─────────────
                 # The tier orchestrator's CLI/Desktop/Browser tiers are still
                 # placeholders, so routing through it here would replace real
@@ -1173,8 +1243,21 @@ class GeminiLiveAgent:
                 verified = True
                 if outcome.screenshot_jpeg is not None and before_jpeg is not None:
                     try:
-                        diff = jpegs_mean_diff(before_jpeg, outcome.screenshot_jpeg)
-                        if diff < 0.05 and not _looks_like_failure(outcome.text):
+                        mean_diff = jpegs_mean_diff(before_jpeg, outcome.screenshot_jpeg)
+                        center_diff = jpegs_region_diff(
+                            before_jpeg,
+                            outcome.screenshot_jpeg,
+                            500.0,
+                            520.0,
+                            rx_norm=360.0,
+                            ry_norm=360.0,
+                        )
+                        diff = max(mean_diff, center_diff)
+                        is_nav_key = cname == "press_hotkey" and _is_repeatable_hotkey(
+                            str(action_args.get("keys") or "")
+                        )
+                        min_diff = 0.015 if is_nav_key else 0.05
+                        if diff < min_diff and not _looks_like_failure(outcome.text):
                             verified = False
                             if self._log:
                                 self._log.log(

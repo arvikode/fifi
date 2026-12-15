@@ -1419,13 +1419,30 @@ def _format_sendkeys_chord(parts: list[str]) -> str:
 
 
 def send_desktop_hotkey(*keys: str) -> str:
-    """Send a named keyboard shortcut (`ctrl+c`, `alt+tab`, `enter`, `escape`, `f11`)."""
+    """Send one shortcut (`ctrl+c`) or a `;`-separated sequence (`up; left; down; right`)."""
     if sys.platform != "win32" or not keys:
         return "Keyboard shortcuts are supported on Windows desktop only."
-    combo = "+".join(k.strip().lower() for k in keys if k.strip())
-    if not combo:
+    raw_joined = "+".join(k.strip().lower() for k in keys if k.strip())
+    if len(keys) == 1 and ";" in keys[0]:
+        seq_steps = [s.strip().lower() for s in keys[0].split(";") if s.strip()][:12]
+        if len(seq_steps) > 1:
+            results: list[str] = []
+            for idx, step_combo in enumerate(seq_steps):
+                res = _send_single_desktop_hotkey(step_combo)
+                if not res.startswith("Pressed "):
+                    return res
+                results.append(step_combo)
+                if idx + 1 < len(seq_steps):
+                    time.sleep(0.06)
+            return f"Pressed sequence {'; '.join(results)} ({len(results)} keys)."
+        if seq_steps:
+            raw_joined = seq_steps[0]
+    if not raw_joined:
         return "Which key or shortcut should I press?"
+    return _send_single_desktop_hotkey(raw_joined)
 
+
+def _send_single_desktop_hotkey(combo: str) -> str:
     tp = _ensure_touchpoint_configured()
     if tp is not None:
         with contextlib.suppress(Exception):

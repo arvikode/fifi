@@ -729,3 +729,19 @@ history.
 - **Validation:** Verified offline unit + CLI roundtrip suite `tests/test_external_bridge.py`
   (`5 passed`) and full `verify.py` (`ruff`, `mypy --strict`, offscreen `pytest`).
 
+## ADR #39: Single-Source `.env` Model Resolution Across Working Directories (2026-12-15)
+- **Context:** Running Fifi from any working directory other than the repo root caused
+  `_parse_dotenv(Path(".env"))` to miss the project's `.env`, falling back to `ComputerUseConfig`
+  hardcoded defaults (`gemini` / `gemini-4-live`). In addition, editing only `PLANNER_MODEL` in
+  `.env` while a stale `PLANNER_PROVIDER` remained caused provider/model mismatches.
+- **Decision:** Add `_resolve_dotenv_path()` and `_infer_planner_provider()` in
+  `src/fifi/config.py`:
+  1. Resolve `.env` cleanly from CWD, then `config_path.parent`, then the repository root (outside
+     pytest runs so isolated `tmp_path` tests remain clean).
+  2. Automatically infer the matching provider from unambiguous `PLANNER_MODEL` prefixes
+     (`opencode/`, `ollama/`, `external`/`antigravity`/`agent`, `nvidia/`, `openrouter/`, `gpt-*`,
+     `gemini*`) even when a stale `PLANNER_PROVIDER` remains, and clear the hardcoded default model
+     when only `PLANNER_PROVIDER` is specified without YAML/env `PLANNER_MODEL`.
+- **Validation:** Verified via `tests/test_config.py` (`test_dotenv_is_single_source_of_truth_for_models`),
+  `tests/test_unified_planner.py`, and full `verify.py`.
+

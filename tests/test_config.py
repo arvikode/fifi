@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from fifi.config import FifiConfig
 
@@ -43,3 +44,46 @@ def test_yaml_and_env_overrides(tmp_path: Path, monkeypatch: object) -> None:
     assert cfg.live.voice_name == "Puck"
     assert cfg.audio.activation_mode == "continuous"
     assert cfg.safety.allow_delete is True
+
+
+def test_dotenv_is_single_source_of_truth_for_models(tmp_path: Path, monkeypatch: Any) -> None:
+    from fifi.config import _resolve_dotenv_path
+
+    for key in (
+        "VOICE_MODEL",
+        "PLANNER_PROVIDER",
+        "PLANNER_MODEL",
+        "COMPUTER_USE_PROVIDER",
+        "COMPUTER_USE_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    app_dir = tmp_path / "app"
+    other_cwd = tmp_path / "elsewhere"
+    app_dir.mkdir()
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    env_file = app_dir / ".env"
+    # Even if a stale PLANNER_PROVIDER stays in .env, editing PLANNER_MODEL wins cleanly.
+    env_file.write_text(
+        "VOICE_MODEL=gemini-custom-voice\n"
+        "PLANNER_PROVIDER=external\n"
+        "PLANNER_MODEL=opencode/muse-ember-1.1-free#max\n",
+        encoding="utf-8",
+    )
+    cfg = FifiConfig.load(app_dir / "config.yaml")
+    assert cfg.live.model == "gemini-custom-voice"
+    assert cfg.computer_use.provider == "opencode"
+    assert cfg.computer_use.model == "opencode/muse-ember-1.1-free#max"
+
+    env_file.write_text(
+        "VOICE_MODEL=gemini-4-live\nPLANNER_MODEL=gemini-4-live\n",
+        encoding="utf-8",
+    )
+    cfg2 = FifiConfig.load(app_dir / "config.yaml")
+    assert cfg2.computer_use.provider == "gemini"
+    assert cfg2.computer_use.model == "gemini-4-live"
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    assert _resolve_dotenv_path().name == ".env"

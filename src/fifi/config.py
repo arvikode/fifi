@@ -182,13 +182,53 @@ def _parse_dotenv(env_file: Path) -> dict[str, str]:
     return entries
 
 
+def _resolve_dotenv_path(config_path: Path | None = None) -> Path:
+    """Locate `.env` in CWD, config directory, or repository root outside tests."""
+    cwd_env = Path(".env")
+    if cwd_env.is_file():
+        return cwd_env
+    if config_path is not None:
+        sibling = config_path.parent / ".env"
+        if sibling.is_file():
+            return sibling
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        repo_env = Path(__file__).resolve().parents[2] / ".env"
+        if repo_env.is_file():
+            return repo_env
+    return cwd_env
+
+
+def _infer_planner_provider(planner_model: str, provider_env: str) -> str:
+    """Derive effective planner provider when editing `PLANNER_MODEL` in `.env`."""
+    prov = provider_env.strip().lower()
+    low = planner_model.strip().lower()
+    if low.startswith("opencode/"):
+        return "opencode"
+    if low.startswith("ollama/"):
+        return "ollama"
+    if low in {"external", "antigravity", "agent"}:
+        return "external"
+    if low.startswith("openrouter/") and prov != "custom":
+        return "openrouter"
+    if low.startswith("nvidia/") and prov not in {"openrouter", "custom"}:
+        return "nvidia"
+    if (low.startswith(("gpt-", "o1", "o3", "o4")) or low.startswith("openai/")) and prov not in {
+        "openrouter",
+        "custom",
+    }:
+        return "openai"
+    if low.startswith("gemini") and prov not in {"gemini-chat", "openrouter", "custom"}:
+        return "gemini"
+    return provider_env
+
+
 def _read_env_setting(*names: str, dotenv: dict[str, str] | None = None) -> str:
     """Return the first non-empty setting from process env or `.env`."""
     for name in names:
         env_val = os.environ.get(name, "").strip()
         if env_val:
             return env_val
-    file_vals = dotenv if dotenv is not None else _parse_dotenv(Path(".env"))
+    file_vals = dotenv if dotenv is not None else _parse_dotenv(_resolve_dotenv_path())
     for name in names:
         file_val = file_vals.get(name, "").strip()
         if file_val:
@@ -244,7 +284,7 @@ class FifiConfig(BaseSettings):
             if isinstance(raw, dict):
                 yaml_data = raw
         cfg = cls(**yaml_data)
-        dotenv = _parse_dotenv(Path(".env"))
+        dotenv = _parse_dotenv(_resolve_dotenv_path(resolved))
 
         # Simple `.env` / environment overrides for voice (STT/TTS) and planner models.
         voice_model = _read_env_setting("VOICE_MODEL", dotenv=dotenv)
@@ -262,20 +302,19 @@ class FifiConfig(BaseSettings):
         )
         if planner_provider_env:
             cfg.computer_use.provider = planner_provider_env
+            yaml_cu = yaml_data.get("computer_use")
+            has_yaml_model = isinstance(yaml_cu, dict) and bool(yaml_cu.get("model"))
+            if not has_yaml_model:
+                cfg.computer_use.model = ""
 
         planner_model = _read_env_setting(
             "PLANNER_MODEL", "COMPUTER_USE_MODEL", dotenv=dotenv
         )
         if planner_model:
             cfg.computer_use.model = planner_model
-            if not planner_provider_env:
-                low_model = planner_model.strip().lower()
-                if low_model.startswith("opencode/"):
-                    cfg.computer_use.provider = "opencode"
-                elif low_model.startswith("ollama/"):
-                    cfg.computer_use.provider = "ollama"
-                elif low_model in {"external", "antigravity", "agent"}:
-                    cfg.computer_use.provider = "external"
+            inferred = _infer_planner_provider(planner_model, planner_provider_env)
+            if inferred:
+                cfg.computer_use.provider = inferred
 
         planner_base_url = _read_env_setting(
             "PLANNER_BASE_URL", "COMPUTER_USE_BASE_URL", dotenv=dotenv

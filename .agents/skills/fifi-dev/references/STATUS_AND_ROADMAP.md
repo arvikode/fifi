@@ -406,6 +406,11 @@ Inbox-to-Chat click after the target-selection fix.
   1-step reflexes, and spoken feedback while delegating multi-step planning/execution to an external
   MCP agent via `%LOCALAPPDATA%\fifi\cache\external_bridge\` using kernel directory/event waits.
 - Wired real-time `notify_nudge` / `notify_cancel` hooks in `TaskLoop`, safe double-tap `Esc`-only
-  takeover checks in `app.py` (ignoring cross-process MCP cursor moves), and configured `.env` to
-  `PLANNER_PROVIDER=external`. Verified via `tests/test_external_bridge.py` (`5 passed`) +
-  `verify.py`.
+  takeover checks in `app.py` (ignoring cross-process MCP cursor moves), and verified via
+  `tests/test_external_bridge.py` (`5 passed`) + `verify.py`.
+
+### Single-Source `.env` Model Loading & Muse Default (2026-12-15)
+- Updated `src/fifi/config.py` (`_resolve_dotenv_path`, `_infer_planner_provider`) so launching Fifi
+  from any working directory locates `.env`, editing `PLANNER_MODEL` alone in `.env` automatically
+  syncs `computer_use.provider` without stale `PLANNER_PROVIDER` conflicts, and `.env` defaults back
+  to `VOICE_MODEL=gemini-4-live` and `PLANNER_MODEL=opencode/muse-ember-1.1-free#max`.
